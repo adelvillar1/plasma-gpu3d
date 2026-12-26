@@ -1228,3 +1228,96 @@ test "Rgba16f target accepts all draws and rejects RGBA8 readback" {
         ctx.drop()
     }
 }
+
+/// v0.3: UV sub-rect sampling (one cell of a plate grid) and premultiplied
+/// Screen alpha over a transparent target (art-layer accumulation).
+test "quad UV sub-rect sampling and premultiplied Screen alpha" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let t4 = ctx.texture(pattern4().view_of(), 4u64, 4u64, true)?
+        let rt = ctx.target(15u64, 15u64)?
+
+        // (a) UV rect (0.25,0.25)-(1,1) shows texels 1..3 x 1..3 of the 4x4
+        // texture; a 15x15 quad gives 5 px per texel, so pixel centres
+        // 2.5/7.5/12.5 land exactly on texel centres.
+        let q = QuadOpts.default()
+        q.uv = UvRect { u0: 0.25, v0: 0.25, u1: 1.0, v1: 1.0 }
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_textured_quad(t4, QuadTransform.from_rect(0.0, 0.0, 15.0, 15.0), q)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        for j in 0..3u64 {
+            for i in 0..3u64 {
+                let t = texel4(i + 1u64, j + 1u64)
+                let p = px(img, 2u64 + 5u64 * i, 2u64 + 5u64 * j)
+                assert near(p, t[0], t[1], t[2], 255u8, 1u64)
+            }
+        }
+        // full-texture default still shows texel (0,0) at the top-left half.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_textured_quad(t4, QuadTransform.from_rect(0.0, 0.0, 16.0, 16.0), QuadOpts.default())?
+        rt.end_frame()?
+        let img_full = rt.readback_rgba8()?
+        let t00 = texel4(0u64, 0u64)
+        let p00 = px(img_full, 1u64, 1u64)
+        assert near(p00, t00[0], t00[1], t00[2], 255u8, 1u64)
+
+        // (a2) v0.3 free-corner quad: same sub-rect via explicit corners
+        // (TL, TR, BL, BR) matches the affine sampling texel-for-texel.
+        let rt15b = ctx.target(15u64, 15u64)?
+        rt15b.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt15b.draw_textured_quad_corners(t4, [0.0, 0.0, 15.0, 0.0, 0.0, 15.0, 15.0, 15.0], q)?
+        rt15b.end_frame()?
+        let img_c = rt15b.readback_rgba8()?
+        for j in 0..3u64 {
+            for i in 0..3u64 {
+                let t = texel4(i + 1u64, j + 1u64)
+                let p = px(img_c, 2u64 + 5u64 * i, 2u64 + 5u64 * j)
+                assert near(p, t[0], t[1], t[2], 255u8, 1u64)
+            }
+        }
+        rt15b.release()?
+
+        // (b) Screen over a transparent clear is premultiplied by texture
+        // alpha (canvas screen-over-transparent): RGB = srgb(linear(tex) * a),
+        // alpha = a; Normal over a transparent clear gives the same pixels.
+        let half = flat_tex(ctx, 200u8, 100u8, 50u8, 128u8)?
+        let rt8 = ctx.target(8u64, 8u64)?
+        let qs = QuadOpts.default()
+        qs.blend = QuadBlend.Screen
+        rt8.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt8.draw_textured_quad(half, QuadTransform.from_rect(0.0, 0.0, 8.0, 8.0), qs)?
+        rt8.end_frame()?
+        let img_s = rt8.readback_rgba8()?
+        let a = 128.0 / 255.0
+        let er = srgb8_from_linear(linear_from_srgb8(200u8) * a)
+        let eg = srgb8_from_linear(linear_from_srgb8(100u8) * a)
+        let eb = srgb8_from_linear(linear_from_srgb8(50u8) * a)
+        let ps = px(img_s, 1u64, 1u64)
+        assert near(ps, er, eg, eb, 128u8, 2u64)
+        assert ps[0] < 200u8
+        rt8.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt8.draw_textured_quad(half, QuadTransform.from_rect(0.0, 0.0, 8.0, 8.0), QuadOpts.default())?
+        rt8.end_frame()?
+        let img_n = rt8.readback_rgba8()?
+        let pn = px(img_n, 1u64, 1u64)
+        assert near(pn, er, eg, eb, 128u8, 2u64)
+
+        // (c) Screen over an opaque destination with a translucent source:
+        // dst + src_premul * (1 - dst) in linear light.
+        rt8.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt8.draw_textured_quad(half, QuadTransform.from_rect(0.0, 0.0, 8.0, 8.0), qs)?
+        rt8.end_frame()?
+        let img_o = rt8.readback_rgba8()?
+        let pr = srgb8_from_linear(linear_from_srgb8(200u8) * a * (1.0 - 0.25) + 0.25)
+        let pg = srgb8_from_linear(linear_from_srgb8(100u8) * a * (1.0 - 0.5) + 0.5)
+        let pb = srgb8_from_linear(linear_from_srgb8(50u8) * a * (1.0 - 0.75) + 0.75)
+        let po = px(img_o, 1u64, 1u64)
+        assert near(po, pr, pg, pb, 255u8, 2u64)
+        assert po[3] == 255u8
+
+        rt8.release()?
+        rt.release()?
+        ctx.drop()
+    }
+}

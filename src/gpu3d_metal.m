@@ -252,8 +252,16 @@ static NSString *const kG3DMslSource =
     "    float4 pos [[position]];\n"
     "    float2 uv;\n"
     "};\n"
+    "static inline float4 g3d_quad_shade(float4 c, float alpha, float screen) {\n"
+    "    float a = c.a * alpha;\n"
+    "    // v0.3 premultiplied screen: source is premultiplied by texture alpha x\n"
+    "    // opacity, matching canvas/WebGL screen-over-transparent semantics;\n"
+    "    // normal keeps straight RGB and lets the blend state use fragment alpha.\n"
+    "    float3 rgb = screen > 0.5 ? c.rgb * a : c.rgb;\n"
+    "    return float4(rgb, a);\n"
+    "}\n"
     "vertex G3DQuadOut g3d_quad_vs(uint vid [[vertex_id]], constant float *t [[buffer(0)]]) {\n"
-    "    // t: a, b, c, d, tx, ty, view_w, view_h, alpha, screen\n"
+    "    // t: a, b, c, d, tx, ty, view_w, view_h, alpha, screen, u0, v0, u1, v1\n"
     "    float2 uv = float2((vid == 1u || vid == 4u || vid == 5u) ? 1.0 : 0.0,\n"
     "                       (vid == 2u || vid == 3u || vid == 5u) ? 1.0 : 0.0);\n"
     "    float a = t[0], b = t[1], c = t[2], d = t[3], tx = t[4], ty = t[5];\n"
@@ -261,7 +269,7 @@ static NSString *const kG3DMslSource =
     "    float2 p = float2(a * uv.x + b * uv.y + tx, c * uv.x + d * uv.y + ty);\n"
     "    G3DQuadOut o;\n"
     "    o.pos = float4(p.x / vw * 2.0 - 1.0, 1.0 - p.y / vh * 2.0, 0.0, 1.0);\n"
-    "    o.uv = uv;\n"
+    "    o.uv = float2(t[10] + uv.x * (t[12] - t[10]), t[11] + uv.y * (t[13] - t[11]));\n"
     "    return o;\n"
     "}\n"
     "fragment float4 g3d_quad_fs(G3DQuadOut in [[stage_in]],\n"
@@ -269,10 +277,30 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> tex [[texture(0)]],\n"
     "                            sampler samp [[sampler(0)]]) {\n"
     "    float4 c = tex.sample(samp, in.uv);\n"
-    "    float alpha = t[8];\n"
-    "    float screen = t[9];\n"
-    "    float3 rgb = c.rgb * (screen > 0.5 ? alpha : 1.0);\n"
-    "    return float4(rgb, c.a * alpha);\n"
+    "    return g3d_quad_shade(c, t[8], t[9]);\n"
+    "}\n"
+    "// v0.3 free-corner textured quad (cell grids): two triangles whose four\n"
+    "// corners are exact screen pixels, avoiding affine parallelogram seams.\n"
+    "vertex G3DQuadOut g3d_quad4_vs(uint vid [[vertex_id]], constant float *t [[buffer(0)]]) {\n"
+    "    // t: TLx,TLy, TRx,TRy, BLx,BLy, BRx,BRy, view_w, view_h, alpha, screen, u0, v0, u1, v1\n"
+    "    uint ci = vid;\n"
+    "    if (vid == 3u) ci = 2u;\n"
+    "    else if (vid == 4u) ci = 1u;\n"
+    "    else if (vid == 5u) ci = 3u;\n"
+    "    float2 p = float2(t[2u * ci], t[2u * ci + 1u]);\n"
+    "    float px = (ci == 1u || ci == 3u) ? 1.0 : 0.0;\n"
+    "    float py = (ci >= 2u) ? 1.0 : 0.0;\n"
+    "    G3DQuadOut o;\n"
+    "    o.pos = float4(p.x / t[8] * 2.0 - 1.0, 1.0 - p.y / t[9] * 2.0, 0.0, 1.0);\n"
+    "    o.uv = float2(t[12] + px * (t[14] - t[12]), t[13] + py * (t[15] - t[13]));\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 g3d_quad4_fs(G3DQuadOut in [[stage_in]],\n"
+    "                             constant float *t [[buffer(0)]],\n"
+    "                             texture2d<float> tex [[texture(0)]],\n"
+    "                             sampler samp [[sampler(0)]]) {\n"
+    "    float4 c = tex.sample(samp, in.uv);\n"
+    "    return g3d_quad_shade(c, t[10], t[11]);\n"
     "}\n";
 
 static id<MTLLibrary> g3d_library(G3DContextObj *c) {
@@ -382,6 +410,38 @@ static id<MTLRenderPipelineState> g3d_quad_pso(G3DContextObj *c, uint32_t fmt_ki
     ca.alphaBlendOperation = MTLBlendOperationAdd;
     if (screen) {
         // WebGL screen: src.rgb * (1 - dst.rgb) + dst.rgb
+        ca.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationColor;
+        ca.destinationRGBBlendFactor = MTLBlendFactorOne;
+        ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    } else {
+        ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
+    return g3d_finish_pso(c, key, pd);
+}
+
+static id<MTLRenderPipelineState> g3d_quad4_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL screen) {
+    NSString *key = [NSString stringWithFormat:@"quad4:%u:%d", fmt_kind, screen ? 1 : 0];
+    id<MTLRenderPipelineState> hit = c->pipelines[key];
+    if (hit) return hit;
+    id<MTLLibrary> lib = g3d_library(c);
+    if (!lib) return nil;
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = [lib newFunctionWithName:@"g3d_quad4_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"g3d_quad4_fs"];
+    if (!pd.vertexFunction || !pd.fragmentFunction) {
+        fprintf(stderr, "gpu3d: quad4 shader functions missing\n");
+        return nil;
+    }
+    MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+    ca.pixelFormat = g3d_pixel_format(fmt_kind);
+    ca.blendingEnabled = YES;
+    ca.rgbBlendOperation = MTLBlendOperationAdd;
+    ca.alphaBlendOperation = MTLBlendOperationAdd;
+    if (screen) {
         ca.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationColor;
         ca.destinationRGBBlendFactor = MTLBlendFactorOne;
         ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -863,7 +923,8 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
 
 int64_t gpu3d_draw_quad(uint64_t ch, uint64_t tid, uint64_t texid, const float *t, size_t t_n,
                         float w, float h, float alpha, uint64_t screen,
-                        const float *clip, size_t clip_n, uint64_t use_clip) {
+                        const float *clip, size_t clip_n, uint64_t use_clip,
+                        float u0, float v0, float u1, float v1) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     int64_t err = G3D_OK;
@@ -896,12 +957,65 @@ int64_t gpu3d_draw_quad(uint64_t ch, uint64_t tid, uint64_t texid, const float *
         [tgt->enc setScissorRect:sc];
         scissored = YES;
     }
-    float vp[10] = { t[0], t[1], t[2], t[3], t[4], t[5], w, h, alpha, screen != 0 ? 1.0f : 0.0f };
+    float vp[14] = { t[0], t[1], t[2], t[3], t[4], t[5], w, h, alpha, screen != 0 ? 1.0f : 0.0f,
+                     u0, v0, u1, v1 };
     [tgt->enc setRenderPipelineState:pso];
     [tgt->enc setDepthStencilState:g3d_depth_state(c, NO)];
     [tgt->enc setCullMode:MTLCullModeNone];
-    [tgt->enc setVertexBytes:vp length:40 atIndex:0];
-    [tgt->enc setFragmentBytes:vp length:40 atIndex:0];
+    [tgt->enc setVertexBytes:vp length:56 atIndex:0];
+    [tgt->enc setFragmentBytes:vp length:56 atIndex:0];
+    [tgt->enc setFragmentTexture:tex->tex atIndex:0];
+    [tgt->enc setFragmentSamplerState:samp atIndex:0];
+    [tgt->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    if (scissored) [tgt->enc setScissorRect:full];
+    return G3D_OK;
+}
+
+// v0.3 free-corner textured quad: corners = TL, TR, BL, BR pixel pairs (8 floats).
+int64_t gpu3d_draw_quad4(uint64_t ch, uint64_t tid, uint64_t texid, const float *corners, size_t c_n,
+                         float w, float h, float alpha, uint64_t screen,
+                         const float *clip, size_t clip_n, uint64_t use_clip,
+                         float u0, float v0, float u1, float v1) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    int64_t err = G3D_OK;
+    G3DTargetObj *tgt = g3d_open_target(c, tid, &err);
+    if (!tgt) return err;
+    id o = g3d_obj_get(c, texid);
+    if (![o isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+    G3DTextureObj *tex = (G3DTextureObj *)o;
+    if (!corners || c_n < 8u || !(w > 0.0f) || !(h > 0.0f)) return G3D_E_INPUT;
+    id<MTLSamplerState> samp = g3d_sampler(c);
+    if (!samp) return G3D_E_ALLOC;
+    id<MTLRenderPipelineState> pso = g3d_quad4_pso(c, tgt->fmt_kind, screen != 0);
+    if (!pso) return G3D_E_PIPELINE;
+
+    MTLScissorRect full = { 0, 0, tgt->w, tgt->h };
+    BOOL scissored = NO;
+    if (use_clip != 0) {
+        if (!clip || clip_n < 4u) return G3D_E_INPUT;
+        double x0 = clip[0], y0 = clip[1], x1 = clip[2], y1 = clip[3];
+        if (!(x0 == x0) || !(y0 == y0) || !(x1 == x1) || !(y1 == y1)) return G3D_E_INPUT;
+        if (x1 <= x0 || y1 <= y0) return G3D_OK;
+        double fx0 = floor(x0), fy0 = floor(y0), fx1 = ceil(x1), fy1 = ceil(y1);
+        if (fx0 < 0.0) fx0 = 0.0;
+        if (fy0 < 0.0) fy0 = 0.0;
+        if (fx1 > (double)tgt->w) fx1 = (double)tgt->w;
+        if (fy1 > (double)tgt->h) fy1 = (double)tgt->h;
+        if (fx1 <= fx0 || fy1 <= fy0) return G3D_OK;
+        MTLScissorRect sc = { (NSUInteger)fx0, (NSUInteger)fy0,
+                              (NSUInteger)(fx1 - fx0), (NSUInteger)(fy1 - fy0) };
+        [tgt->enc setScissorRect:sc];
+        scissored = YES;
+    }
+    float vp[16] = { corners[0], corners[1], corners[2], corners[3],
+                     corners[4], corners[5], corners[6], corners[7],
+                     w, h, alpha, screen != 0 ? 1.0f : 0.0f, u0, v0, u1, v1 };
+    [tgt->enc setRenderPipelineState:pso];
+    [tgt->enc setDepthStencilState:g3d_depth_state(c, NO)];
+    [tgt->enc setCullMode:MTLCullModeNone];
+    [tgt->enc setVertexBytes:vp length:64 atIndex:0];
+    [tgt->enc setFragmentBytes:vp length:64 atIndex:0];
     [tgt->enc setFragmentTexture:tex->tex atIndex:0];
     [tgt->enc setFragmentSamplerState:samp atIndex:0];
     [tgt->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];

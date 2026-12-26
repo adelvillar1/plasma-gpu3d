@@ -6,10 +6,19 @@ textured meshes, affine textured quads (normal or screen blend), pixel
 readback to PNG, and an optional bridge that presents a target's texture
 inside a `pkg/ui` window.
 
-Status: **v0.2.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.3.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.3.0 adds **UV sub-rect quads** (`UvRect`, `QuadOpts.uv`; sample one cell of
+a texture/atlas without re-uploading), **free-corner quads**
+(`draw_textured_quad_corners`: four explicit corner pixels, so textured cell
+grids share exact corners and tile without affine-parallelogram seams) and
+fixes **premultiplied Screen** (the screen source is now
+`rgb * texture_alpha * opacity`, so alpha-keyed textures screen over a
+transparent target exactly like a canvas overlay; opaque textures are
+unchanged).
 
 v0.2.0 adds **round soft point sprites** (radial falloff, transparent quad
 corners; additive and over modes) and pins the **point alpha contract**
@@ -126,8 +135,9 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
 | `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `albedo.rgb * (ambient + sun_color * max(dot(N, sun_dir), 0)) + emissive + emissive_map.rgb * emissive_strength`, alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
-| `QuadOpts { alpha, blend, clip: Option<geom.Rect> }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip. |
-| `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. |
+| `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
+| `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
+| `RenderTarget.draw_textured_quad_corners(rt, tex, corners: [f32; 8], opts: QuadOpts) fails { GpuError }` (v0.3) | One textured quad from four explicit viewport-pixel corners `TL, TR, BL, BR` (`[TLx,TLy,TRx,TRy,BLx,BLy,BRx,BRy]`). UV corners `(u0,v0)`, `(u1,v0)`, `(u0,v1)`, `(u1,v1)` from `opts.uv` are interpolated across the two triangles; same alpha/blend/clip semantics as `draw_textured_quad`. The fourth corner is exact, so adjacent quads sharing corners (a projected cell grid) tile with no affine parallelogram gaps. |
 
 ### Packing, quad transforms, colour helpers (pure; `src/pack.blood`)
 
@@ -448,13 +458,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 26 tests: 26 passed (dev)
+blood test .                                                # 27 tests: 27 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-26 tests, all headless (no window except the bridge test's headless pkg/ui
+27 tests, all headless (no window except the bridge test's headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (13, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -463,7 +473,7 @@ window):
   `QuadTransform` apply/inverse/rotate/compose/singular, pixel→NDC
   and quad UV tables, orbit eye placement/clamping/NaN, camera view/projection
   (near→0, far→1), `Camera.project` and `Camera.screen_ray`, option defaults.
-- `tests/metal_tests.blood` (11, Metal headless): exact clear sRGB bytes;
+- `tests/metal_tests.blood` (12, Metal headless): exact clear sRGB bytes;
   frame/argument typed errors (zero-size, too large, begin twice, draw/end
   without begin, readback before/while frame, release while open, double
   release, dropped context, `Rgba16f` readback, bad texture length, bad cloud
@@ -517,7 +527,7 @@ gpu3d/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
     pure_tests.blood       13 pure tests
-    metal_tests.blood      11 headless Metal tests
+    metal_tests.blood      12 headless Metal tests
     bridge_tests.blood     1 headless pkg/ui bridge test
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

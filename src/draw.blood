@@ -98,11 +98,28 @@ pub enum QuadBlend {
     Screen
 }
 
+/// Texture sub-rectangle in normalised UV coordinates (v0.3): `(0,0)` is the
+/// top-left texel, `(1,1)` the bottom-right. `UvRect.full()` samples the whole
+/// texture; a sub-rect (e.g. one cell of a plate grid) maps the quad's local
+/// `(u,v)` in `[0,1]^2` onto `[u0,u1] x [v0,v1]`.
+@derive(Copy)
+pub struct UvRect {
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+}
+
+/// Full-texture UV rect `(0,0)-(1,1)`.
+pub fn UvRect.full() -> UvRect {
+    UvRect { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 }
+}
+
 /// Options for `rt.draw_textured_quad(...)`.
 @derive(Copy)
 pub struct QuadOpts {
     /// Opacity in `[0, 1]` (multiplies source alpha; for `Screen`, also the
-    /// source colour).
+    /// source colour — premultiplied so the screen source is `rgb * a * alpha`).
     pub alpha: f32
     /// `Normal` (straight-alpha over) or `Screen`.
     pub blend: QuadBlend
@@ -110,11 +127,14 @@ pub struct QuadOpts {
     /// origin, y down): fragments outside are discarded. `.None` clips only to
     /// the target bounds.
     pub clip: Option<geom.Rect>
+    /// Texture sub-rectangle sampled across the quad (`UvRect.full()` for the
+    /// whole texture; a sub-rect samples one cell of an atlas/plate).
+    pub uv: UvRect
 }
 
-/// Default quad options: opaque, normal blend, no scissor clip.
+/// Default quad options: opaque, normal blend, no scissor clip, full texture UV.
 pub fn QuadOpts.default() -> QuadOpts {
-    QuadOpts { alpha: 1.0, blend: .Normal, clip: .None }
+    QuadOpts { alpha: 1.0, blend: .Normal, clip: .None, uv: UvRect.full() }
 }
 
 /// Draws a point cloud: `cloud.count` screen-facing quads centred on each
@@ -219,7 +239,9 @@ pub fn RenderTarget.draw_mesh(
 /// Draws a textured quad in viewport pixel space through an affine 2x3
 /// transform: unit-quad `(u, v)` maps to pixel `(a*u + b*v + tx, c*u + d*v + ty)`
 /// with `(0, 0)` at the top-left of the target (y down). Texture UV `(0, 0)` is
-/// the top-left texel (Metal convention); sampling is linear with clamp-to-edge.
+/// the top-left texel (Metal convention); `opts.uv` restricts sampling to a
+/// sub-rectangle of the texture (`UvRect.full()` = whole texture); sampling is
+/// linear with clamp-to-edge.
 ///
 /// Blend mode and opacity come from `opts`; an optional `opts.clip` rectangle
 /// is applied as an integer scissor rect (rounded outward and clamped to the
@@ -258,6 +280,62 @@ pub fn RenderTarget.draw_textured_quad(
         screen,
         clip_slice,
         use_clip,
+        opts.uv.u0,
+        opts.uv.v0,
+        opts.uv.u1,
+        opts.uv.v1,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Draws a textured quad whose four screen-pixel corners are given explicitly
+/// (v0.3): `corners = [TLx, TLy, TRx, TRy, BLx, BLy, BRx, BRy]` in viewport
+/// pixels (top-left origin, y down). The unit quad's UV corners map to
+/// `(u0,v0)` (TL), `(u1,v0)` (TR), `(u0,v1)` (BL), `(u1,v1)` (BR) from
+/// `opts.uv` (`UvRect.full()` = whole texture), interpolated across the two
+/// triangles. Unlike `draw_textured_quad`'s affine 2x3 transform, the fourth
+/// corner is exact — adjacent grid cells share their corner pixels and tile
+/// without affine-parallelogram seams. Blend mode, alpha and scissor `clip`
+/// come from `opts` exactly like `draw_textured_quad`. No depth test/write.
+/// Fails `.FrameState` without an open frame, `.BadHandle` for a stale texture.
+pub fn RenderTarget.draw_textured_quad_corners(
+    rt: RenderTarget,
+    tex: Texture,
+    corners: [f32; 8],
+    opts: QuadOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let screen: u64 = match opts.blend {
+        .Normal => 0u64
+        .Screen => 1u64
+    }
+    let use_clip: u64 = 0u64
+    let clip_vals: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    if opts.clip is .Some(r) {
+        use_clip = 1u64
+        clip_vals[0] = r.x.to_f32()
+        clip_vals[1] = r.y.to_f32()
+        clip_vals[2] = (r.x + r.w).to_f32()
+        clip_vals[3] = (r.y + r.h).to_f32()
+    }
+    let no_clip: [f32] = []
+    let clip_slice: [f32] = if use_clip == 1u64 { clip_vals } else { no_clip }
+    let rc = GpuMetal.gpu3d_draw_quad4(
+        rt.ctx.handle,
+        rt.id,
+        tex.id,
+        corners,
+        rt.w.to_f32(),
+        rt.h.to_f32(),
+        opts.alpha,
+        screen,
+        clip_slice,
+        use_clip,
+        opts.uv.u0,
+        opts.uv.v0,
+        opts.uv.u1,
+        opts.uv.v1,
     )
     if rc < 0i64 {
         fail map_error(rc)
