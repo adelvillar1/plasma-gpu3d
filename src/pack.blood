@@ -7,7 +7,7 @@ pub const POINT_FLOATS: u64 = 8
 /// Floats per packed mesh vertex in the GPU vertex buffer.
 pub const MESH_VERTEX_FLOATS: u64 = 8
 /// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`).
-pub const MESH_UNIFORM_FLOATS: u64 = 96
+pub const MESH_UNIFORM_FLOATS: u64 = 104
 
 /// Packs `n` points into `8n` floats: `[x, y, z, r, g, b, a, size]` per point.
 ///
@@ -89,8 +89,8 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
     .Some(out)
 }
 
-/// Packs the 96-float lit-mesh uniform block (column-major matrices, 16-byte
-/// float4 slots) consumed by the Metal shader (v0.4.0):
+/// Packs the 104-float lit-mesh uniform block (column-major matrices, 16-byte
+/// float4 slots) consumed by the Metal shader (v0.5.0):
 ///
 /// - floats `0..16`: `model`
 /// - `16..32`: `view` (world → view; used for the eye distance behind `fog`)
@@ -104,7 +104,11 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 /// - `80..84`: `emissive_map_strength`, `alpha`, `0`, `0`
 /// - `84..88`: `tint.rgb`, `0` (linear albedo multiplier; `[1,1,1]` = none)
 /// - `88..92`: `fog_colour.rgb`, `fog.near` (0 when no fog)
-/// - `92..96`: `fog.far`, `fog_enabled` (1.0 with a `Fog`, else 0.0), `0`, `0`
+/// - `92..96`: `fog.far`, `fog_enabled` (1.0 with a `Fog`, else 0.0),
+///   `fog_pre_light` (1.0 when `Fog.pre_light`, v0.5.0), `0`
+/// - `96..100`: `hemi_sky.rgb`, `hemi_enabled` (1.0 with a `Hemi`, else 0.0;
+///   v0.5.0)
+/// - `100..104`: `hemi_ground.rgb`, `0`
 pub fn mesh_uniform_floats(
     model: geom.Mat4,
     view: geom.Mat4,
@@ -116,6 +120,7 @@ pub fn mesh_uniform_floats(
     emissive: [f32; 3],
     tint: [f32; 3],
     fog: Option<Fog>,
+    hemi: Option<Hemi>,
     emissive_map_strength: f32,
     alpha: f32,
 ) -> Vec<f32> {
@@ -164,7 +169,29 @@ pub fn mesh_uniform_floats(
             out.push(f.near)
             out.push(f.far)
             out.push(1.0)
+            if f.pre_light { out.push(1.0) } else { out.push(0.0) }
             out.push(0.0)
+        }
+        .None => {
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+        }
+    }
+    match hemi {
+        .Some(h) => {
+            out.push(h.sky[0])
+            out.push(h.sky[1])
+            out.push(h.sky[2])
+            out.push(1.0)
+            out.push(h.ground[0])
+            out.push(h.ground[1])
+            out.push(h.ground[2])
             out.push(0.0)
         }
         .None => {

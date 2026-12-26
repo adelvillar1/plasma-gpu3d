@@ -1473,3 +1473,148 @@ test "mesh tint, smoothstep aerial fog and repeat-wrapped textures" {
         ctx.drop()
     }
 }
+
+/// v0.5: hemisphere ambient (`MeshOpts.hemi`) blends sky/ground by the
+/// fragment normal's world-up component; `Fog.new_pre_light` fades the albedo
+/// before lighting (Three.js `applyAerialFade`) and dims emissive by
+/// `1 - factor`. `hemi = .None` and `Fog.new` keep the v0.4 results.
+test "hemi ambient by normal up-axis and pre-light aerial fade" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(17u64, 17u64)?
+        let white = flat_tex(ctx, 255u8, 255u8, 255u8, 255u8)?
+        let plane = plane_mesh(ctx, 0.0, 4.0, false)?
+
+        // Three strips across the view at z=0 (camera z=5, fov 90: ±5 visible):
+        // left normal +Y (sky), middle normal +Z (horizontal mix), right
+        // normal -Y (ground). 17 px: x=2.5 -> world -3.5, 8.5 -> 0, 14.5 -> +3.5.
+        let pos = Vec.with_capacity<f32>(18u64 * 3u64)
+        let nrm = Vec.with_capacity<f32>(18u64 * 3u64)
+        let uv = Vec.with_capacity<f32>(18u64 * 2u64)
+        let idx = Vec.with_capacity<u32>(24u64)
+        let xs: [f32; 4] = [-4.0, -1.4, 1.4, 4.0]
+        let ny: [f32; 3] = [1.0, 0.0, -1.0]
+        let k = 0u64
+        while k < 3u64 {
+            let b = (k * 4u64).to_u32()
+            let x0: f32 = xs[k]
+            let x1: f32 = xs[k + 1u64]
+            let vs: [f32; 8] = [x0, -4.0, x0, 4.0, x1, 4.0, x1, -4.0]
+            let v = 0u64
+            while v < 4u64 {
+                pos.push(vs[v * 2u64])
+                pos.push(vs[v * 2u64 + 1u64])
+                pos.push(0.0)
+                nrm.push(0.0)
+                nrm.push(ny[k])
+                nrm.push(0.0)
+                uv.push(0.0)
+                uv.push(0.0)
+                v += 1u64
+            }
+            idx.push(b)
+            idx.push(b + 1u32)
+            idx.push(b + 2u32)
+            idx.push(b)
+            idx.push(b + 2u32)
+            idx.push(b + 3u32)
+            k += 1u64
+        }
+        let strips = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+
+        // (a) hemi sky (0.2,0,0) / ground (0,0.4,0), no sun/ambient.
+        let oh = MeshOpts.default()
+        oh.cull_back = false
+        oh.albedo = .Some(white)
+        oh.sun_color = [0.0, 0.0, 0.0]
+        oh.ambient = [0.0, 0.0, 0.0]
+        oh.hemi = .Some(Hemi.new([0.2, 0.0, 0.0], [0.0, 0.4, 0.0]))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(strips, cam_z(5.0), oh)?
+        rt.end_frame()?
+        let img_h = rt.readback_rgba8()?
+        let up_px = px(img_h, 2u64, 8u64)
+        assert near(up_px, srgb8_from_linear(0.2), 0u8, 0u8, 255u8, 2u64)
+        let mid_px = px(img_h, 8u64, 8u64)
+        assert near(mid_px, srgb8_from_linear(0.1), srgb8_from_linear(0.2), 0u8, 255u8, 2u64)
+        let dn_px = px(img_h, 14u64, 8u64)
+        assert near(dn_px, 0u8, srgb8_from_linear(0.4), 0u8, 255u8, 2u64)
+        // (a2) hemi None: all three strips are black (no light).
+        let on = MeshOpts.default()
+        on.cull_back = false
+        on.albedo = .Some(white)
+        on.sun_color = [0.0, 0.0, 0.0]
+        on.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(strips, cam_z(5.0), on)?
+        rt.end_frame()?
+        let img_n = rt.readback_rgba8()?
+        assert near(px(img_n, 2u64, 8u64), 0u8, 0u8, 0u8, 255u8, 1u64)
+        assert near(px(img_n, 14u64, 8u64), 0u8, 0u8, 0u8, 255u8, 1u64)
+        // hemi adds to sun + ambient: up strip with sun straight up gets
+        // sun_color * 1 + sky.
+        let os = MeshOpts.default()
+        os.albedo = .Some(white)
+        os.sun_dir = geom.Vec3.new(0.0, 1.0, 0.0)
+        os.sun_color = [0.25, 0.0, 0.0]
+        os.ambient = [0.0, 0.0, 0.0]
+        os.hemi = .Some(Hemi.new([0.125, 0.0, 0.0], [0.0, 0.0, 0.0]))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(5.0), os)?
+        rt.end_frame()?
+        let img_s = rt.readback_rgba8()?
+        // plane normal +Z: sun straight up gives 0; hemi mix at n.y=0 is 0.0625
+        assert near(px(img_s, 8u64, 8u64), srgb8_from_linear(0.0625), 0u8, 0u8, 255u8, 2u64)
+
+        // (b) pre-light fog at the midpoint (eye distance sqrt(57), near D-1,
+        // far D+1 -> factor 0.5): albedo 1 mixes to (0.5, 0.625, 0.75), lit by
+        // ambient 0.5 -> (0.25, 0.3125, 0.375); emissive 0.4 dims by 0.5 ->
+        // +0.2 red = (0.45, 0.3125, 0.375).
+        let d5 = std.f64.sqrt(57.0).to_f32().to_f64()
+        let ofp = MeshOpts.default()
+        ofp.albedo = .Some(white)
+        ofp.sun_color = [0.0, 0.0, 0.0]
+        ofp.ambient = [0.5, 0.5, 0.5]
+        ofp.emissive = [0.4, 0.0, 0.0]
+        ofp.fog = .Some(Fog.new_pre_light([0.0, 0.25, 0.5], (d5 - 1.0).to_f32(), (d5 + 1.0).to_f32()))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(5.0), ofp)?
+        rt.end_frame()?
+        let img_p = rt.readback_rgba8()?
+        assert near(px(img_p, 8u64, 8u64), srgb8_from_linear(0.45), srgb8_from_linear(0.3125), srgb8_from_linear(0.375), 255u8, 2u64)
+
+        // (c) same options with post-light Fog.new: lit (1*0.5 + 0.4) mixes
+        // 0.5 toward (0, 0.25, 0.5) -> (0.45, 0.375, 0.5).
+        let ofpost = MeshOpts.default()
+        ofpost.albedo = .Some(white)
+        ofpost.sun_color = [0.0, 0.0, 0.0]
+        ofpost.ambient = [0.5, 0.5, 0.5]
+        ofpost.emissive = [0.4, 0.0, 0.0]
+        ofpost.fog = .Some(Fog.new([0.0, 0.25, 0.5], (d5 - 1.0).to_f32(), (d5 + 1.0).to_f32()))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(5.0), ofpost)?
+        rt.end_frame()?
+        let img_q = rt.readback_rgba8()?
+        assert near(px(img_q, 8u64, 8u64), srgb8_from_linear(0.45), srgb8_from_linear(0.375), srgb8_from_linear(0.5), 255u8, 2u64)
+
+        // (d) pre-light beyond far: albedo = fog colour, lit by ambient 0.5 ->
+        // (0, 0.125, 0.25), emissive fully attenuated.
+        let d10 = std.f64.sqrt(132.0).to_f32().to_f64()
+        let ofar = MeshOpts.default()
+        ofar.albedo = .Some(white)
+        ofar.sun_color = [0.0, 0.0, 0.0]
+        ofar.ambient = [0.5, 0.5, 0.5]
+        ofar.emissive = [0.4, 0.0, 0.0]
+        ofar.fog = .Some(Fog.new_pre_light([0.0, 0.25, 0.5], (d10 - 3.0).to_f32(), (d10 - 1.0).to_f32()))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(10.0), ofar)?
+        rt.end_frame()?
+        let img_far = rt.readback_rgba8()?
+        assert near(px(img_far, 8u64, 8u64), 0u8, srgb8_from_linear(0.125), srgb8_from_linear(0.25), 255u8, 2u64)
+
+        strips.release(ctx)?
+        plane.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

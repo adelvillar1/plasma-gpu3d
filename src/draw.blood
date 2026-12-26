@@ -53,9 +53,15 @@ pub struct MeshOpts {
     /// Linear RGB multiplier on the albedo (v0.4.0; `[1,1,1]` = none).
     /// Equivalent to a Three.js `material.color`; texture alpha is unchanged.
     pub tint: [f32; 3]
-    /// Optional aerial fog (v0.4.0): mixes the shaded colour toward
-    /// `fog.colour` by `smoothstep(fog.near, fog.far, eye_dist)`.
+    /// Optional aerial fog (v0.4.0): mixes toward `fog.colour` by
+    /// `smoothstep(fog.near, fog.far, eye_dist)`; see `Fog.pre_light` (v0.5.0)
+    /// for the web `applyAerialFade` order.
     pub fog: Option<Fog>
+    /// Optional hemisphere ambient (v0.5.0): the light sum gains
+    /// `mix(hemi.ground, hemi.sky, n.y * 0.5 + 0.5)` (n = normalized normal),
+    /// so an up-facing surface receives `sky` and a down-facing one `ground`.
+    /// `.None` adds nothing (v0.1–v0.4 behaviour unchanged).
+    pub hemi: Option<Hemi>
     /// Multiplier for `emissive_map` (ignored when no map is bound; a map
     /// with strength 0 adds nothing).
     pub emissive_strength: f32
@@ -72,14 +78,23 @@ pub struct MeshOpts {
     pub depth_test: bool
 }
 
-/// Linear aerial fog applied to a lit mesh per draw (v0.4.0): the shaded
-/// colour is mixed toward `colour` by `smoothstep(near, far, eye_dist)`,
-/// where `eye_dist` is the Euclidean view-space distance from the camera eye
-/// to the fragment (`length((view * model * position).xyz)`). `near`/`far`
-/// are in the same world units as the model/view; a fragment at eye distance
-/// <= near is unchanged, >= far is pure `colour`. `colour` is linear light
-/// (an `Srgba8` target encodes it on write). Fog only exists on the lit-mesh
-/// pipeline: screen-space textured quads have no view-space position.
+/// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
+/// the fade factor is `smoothstep(near, far, eye_dist)` where `eye_dist` is the
+/// Euclidean view-space distance from the camera eye to the fragment
+/// (`length((view * model * position).xyz)`). `near`/`far` are in the same
+/// world units as the model/view; a fragment at eye distance <= near has
+/// factor 0, >= far factor 1. `colour` is linear light (an `Srgba8` target
+/// encodes it on write). Fog only exists on the lit-mesh pipeline:
+/// screen-space textured quads have no view-space position.
+///
+/// Two orders are available (`pre_light`):
+/// - `false` (default, v0.4.0): the lit colour is mixed toward `colour`
+///   after shading: `mix(lit, colour, factor)`.
+/// - `true` (v0.5.0, the Three.js `applyAerialFade` order): the fade hits the
+///   surface **before** lighting — `albedo = mix(albedo, colour, factor)`
+///   (before `tint`), and emissive is attenuated by `1 - factor` — so the
+///   haze is itself lit by the sun/ambient/hemisphere and a distant roof and
+///   wall do not wash to the same flat unlit colour.
 @derive(Copy)
 pub struct Fog {
     /// Fog colour in linear RGB.
@@ -88,17 +103,44 @@ pub struct Fog {
     pub near: f32
     /// Eye distance where the fog factor is 1.
     pub far: f32
+    /// `false`: post-light mix (v0.4.0). `true`: pre-light albedo fade plus
+    /// `(1 - factor)` emissive attenuation (v0.5.0).
+    pub pre_light: bool
 }
 
-/// Builds a `Fog` from colour, near and far.
+/// Builds a post-light `Fog` (v0.4.0 behaviour) from colour, near and far.
 pub fn Fog.new(colour: [f32; 3], near: f32, far: f32) -> Fog {
-    Fog { colour: colour, near: near, far: far }
+    Fog { colour: colour, near: near, far: far, pre_light: false }
+}
+
+/// Builds a pre-light `Fog` (v0.5.0): the fade mixes the albedo toward
+/// `colour` before lighting and dims emissive by `1 - factor`.
+pub fn Fog.new_pre_light(colour: [f32; 3], near: f32, far: f32) -> Fog {
+    Fog { colour: colour, near: near, far: far, pre_light: true }
+}
+
+/// Hemisphere ambient colours for `MeshOpts.hemi` (v0.5.0), mirroring a
+/// Three.js `HemisphereLight`. Both triples are linear RGB **times intensity**
+/// (gpu3d adds them straight into the light sum; scale by `intensity / π` to
+/// match physically-based shading). The shader selects
+/// `mix(ground, sky, n.y * 0.5 + 0.5)` from the fragment's world-space normal.
+@derive(Copy)
+pub struct Hemi {
+    /// Up-facing (sky) irradiance, linear RGB × intensity.
+    pub sky: [f32; 3]
+    /// Down-facing (ground-bounce) irradiance, linear RGB × intensity.
+    pub ground: [f32; 3]
+}
+
+/// Builds hemisphere ambient colours from sky and ground irradiance.
+pub fn Hemi.new(sky: [f32; 3], ground: [f32; 3]) -> Hemi {
+    Hemi { sky: sky, ground: ground }
 }
 
 /// Default mesh options: identity model, no textures, sun straight up at
 /// `(0, 1, 0)` with white sun `[1, 1, 1]`, ambient `[0.1, 0.1, 0.1]`, no
-/// emissive, `alpha` 1, opaque (no alpha blend), back-face culling on and
-/// depth testing on.
+/// emissive, tint `[1, 1, 1]`, no fog, no hemisphere ambient, `alpha` 1,
+/// opaque (no alpha blend), back-face culling on and depth testing on.
 pub fn MeshOpts.default() -> MeshOpts {
     MeshOpts {
         model: geom.Mat4.identity(),
@@ -110,6 +152,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         emissive: [0.0, 0.0, 0.0],
         tint: [1.0, 1.0, 1.0],
         fog: .None,
+        hemi: .None,
         emissive_strength: 1.0,
         alpha: 1.0,
         blend_alpha: false,
@@ -211,12 +254,19 @@ pub fn RenderTarget.draw_points(
     }
 }
 
-/// Draws an indexed triangle mesh with Lambert sun + ambient lighting and an
-/// optional albedo/emissive texture:
+/// Draws an indexed triangle mesh with Lambert sun + ambient + optional
+/// hemisphere lighting and an optional albedo/emissive texture (v0.5.0):
 ///
-/// `color = albedo.rgb * (ambient + sun_color * max(dot(N, sun_dir), 0)) +
-///          emissive + emissive_map.rgb * emissive_strength`
+/// `light = ambient + sun_color * max(dot(N, sun_dir), 0)`
+/// `       + mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)`  (when `hemi` is `.Some`)
+/// `color = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`
 /// `alpha = albedo.a * alpha`
+///
+/// With `fog` `.Some`: the fade factor `smoothstep(near, far, eye_dist)` is
+/// applied after lighting (`pre_light = false`, v0.4.0) or — with
+/// `Fog.pre_light` (v0.5.0, the Three.js `applyAerialFade` order) — to the
+/// albedo before `tint`/lighting, with `emissive` and `emissive_map` scaled by
+/// `1 - factor`.
 ///
 /// Normals are transformed by `geom.Mat4.normal_matrix(model)` and normalized
 /// per fragment. Colours are linear; an `Srgba8` target encodes to sRGB on
@@ -258,6 +308,7 @@ pub fn RenderTarget.draw_mesh(
         opts.emissive,
         opts.tint,
         opts.fog,
+        opts.hemi,
         em_strength,
         opts.alpha,
     )

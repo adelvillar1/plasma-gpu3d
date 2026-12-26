@@ -6,10 +6,22 @@ textured meshes, affine textured quads (normal or screen blend), pixel
 readback to PNG, and an optional bridge that presents a target's texture
 inside a `pkg/ui` window.
 
-Status: **v0.4.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.5.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.5.0 adds a **hemisphere ambient** term (`Hemi { sky, ground }`,
+`MeshOpts.hemi: Option<Hemi>`; the light sum gains
+`mix(ground, sky, n.y * 0.5 + 0.5)` from the fragment normal, like a Three.js
+`HemisphereLight`) and a **pre-light aerial fade** (`Fog.pre_light`,
+`Fog.new_pre_light`: `albedo = mix(albedo, fog.colour, factor)` before `tint`
+and lighting, with emissive scaled by `1 - factor` — the Three.js
+`applyAerialFade` order; the v0.4 post-light mix stays the default). The
+lit-mesh uniform block grew from 96 to 104 floats (`hemi_sky`, `hemi_ground`,
+`fog_params.z` = pre-light flag) and `mesh_uniform_floats` takes `hemi`.
+Existing behaviour is unchanged with the default options (`hemi = .None`,
+`Fog.new`).
 
 v0.4.0 adds **per-mesh tint** (`MeshOpts.tint`, a linear albedo multiplier like
 Three.js `material.color`), **aerial fog** (`Fog { colour, near, far }`,
@@ -143,9 +155,10 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | --- | --- |
 | `PointOpts { additive, size_scale, fade, attenuate, ref_dist }`, `PointOpts.default()` | Defaults: additive true, size_scale 1, fade 1, attenuate false, ref_dist 1. |
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
-| `Fog { colour: [f32; 3], near: f32, far: f32 }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4) | Linear aerial fog for lit meshes: mixes the shaded colour toward `colour` by `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `colour` is linear RGB; eye distance <= near is unchanged, >= far is pure `colour`. |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
-| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `albedo.rgb * tint * (ambient + sun_color * max(dot(N, sun_dir), 0)) + emissive + emissive_map.rgb * emissive_strength`, then `mix(result, fog.colour, smoothstep(fog.near, fog.far, eye_dist))` when `fog` is `.Some`; alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
+| `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
+| `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
+| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0)` plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
 | `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
@@ -158,7 +171,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; the packed alpha is **`colors[3]`**; `alphas` is length-validated only (values ignored, never multiplied). `.None` on length mismatch or `n == 0`. |
 | `pack_points_uniform(positions, colors, size, alpha) -> Option<Vec<f32>>` | Same with `colors` = `3n` and shared size/alpha. |
 | `pack_mesh(positions, normals, uvs) -> Option<Vec<f32>>` | `8n` floats `[px,py,pz, nx,ny,nz, u,v]`. |
-| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, emissive_map_strength, alpha) -> Vec<f32>` | The 96-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog). |
+| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_map_strength, alpha) -> Vec<f32>` | The 104-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog; v0.5 adds `fog_params.z` pre-light flag and `hemi` sky/ground/enabled). |
 | `QuadTransform { a, b, c, d, tx, ty }` (`@derive(Copy)`) | 2×3 affine map from unit-quad `(u,v)` to viewport pixels. |
 | `QuadTransform.new(a,b,c,d,tx,ty)`, `.identity()`, `.translate(tx,ty)`, `.from_rect(x,y,w,h)`, `.rotate(rad)`, `.compose(outer, inner)` | Constructors and composition (`outer(inner(u,v))`). |
 | `QuadTransform.apply(t, u, v) -> (f32, f32)`, `.inverse(t, x, y) -> Option<(f32, f32)>` | Forward map, and pixel → unit-quad inverse (`.None` when singular). |
@@ -166,7 +179,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `quad_uv(index: u64) -> (f32, f32)` | Corner UVs of the quad's six vertices (`(0,0),(1,0),(0,1)` and `(0,1),(1,0),(1,1)`). |
 | `srgb8_from_linear(v: f32) -> u8` | Linear light → sRGB byte (clamped, NaN → 0, rounded). |
 | `linear_from_srgb8(b: u8) -> f32` | sRGB byte → linear light (exact inverse at byte granularity). |
-| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 96` | Packing constants. |
+| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 104` | Packing constants. |
 
 ### Readback (`src/readback.blood`)
 
@@ -407,11 +420,13 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   cannot be sampled by a mesh/quad).
 - `Rgba16f` targets cannot be read back or presented in v0.2 (they exist for a
   future bloom/tonemap pass; pipelines already build for them).
-- `draw_mesh` has one directional sun (Lambert) + ambient + additive emissive +
-  per-mesh linear tint + optional smoothstep aerial fog; no specular/normal
-  maps/point lights/exp2 fog. `emissive_map` is a plain RGB map scaled by
-  `emissive_strength`, not a mask. Fog exists only on the lit-mesh pipeline:
-  screen-space textured quads have no view-space position (no fog parameter).
+- `draw_mesh` has one directional sun (Lambert) + ambient + optional hemisphere
+  ambient (`MeshOpts.hemi`, v0.5) + additive emissive + per-mesh linear tint +
+  optional smoothstep aerial fog (post-light v0.4 default, or pre-light
+  `Fog.new_pre_light` v0.5); no specular/normal maps/point lights/exp2 fog.
+  `emissive_map` is a plain RGB map scaled by `emissive_strength`, not a mask.
+  Fog exists only on the lit-mesh pipeline: screen-space textured quads have no
+  view-space position (no fog parameter).
 - `draw_points` has no per-point texture, no rotation and no per-point softness:
   v0.2 round soft sprites use the fixed radial falloff
   `1 - smoothstep(0.55, 1.0, r)` (corners discarded at `r > 1`), and there is
@@ -475,13 +490,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 28 tests: 28 passed (dev)
+blood test .                                                # 29 tests: 29 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-28 tests, all headless (no window except the bridge test's headless pkg/ui
+29 tests, all headless (no window except the bridge test's headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (13, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -490,7 +505,7 @@ window):
   `QuadTransform` apply/inverse/rotate/compose/singular, pixel→NDC
   and quad UV tables, orbit eye placement/clamping/NaN, camera view/projection
   (near→0, far→1), `Camera.project` and `Camera.screen_ray`, option defaults.
-- `tests/metal_tests.blood` (12, Metal headless): exact clear sRGB bytes;
+- `tests/metal_tests.blood` (13, Metal headless): exact clear sRGB bytes;
   frame/argument typed errors (zero-size, too large, begin twice, draw/end
   without begin, readback before/while frame, release while open, double
   release, dropped context, `Rgba16f` readback, bad texture length, bad cloud
@@ -510,7 +525,10 @@ window):
   blend, clip rect scissor and empty clip, opacity, texture alpha over; row
   order, PNG signature/round-trip byte equality, determinism of a mixed
   points+mesh+quad scene across two fresh targets; `Rgba16f` draws all three
-  pipelines and rejects readback.
+  pipelines and rejects readback; v0.5 hemisphere ambient by normal up-axis
+  (sky `/` horizontal mix `/` ground strips, `.None` = no light, adds to
+  sun+ambient) and pre-light vs post-light fog (albedo fade + emissive
+  attenuation vs shaded mix, beyond-far = fog colour lit by ambient).
 - `tests/bridge_tests.blood` (1, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation

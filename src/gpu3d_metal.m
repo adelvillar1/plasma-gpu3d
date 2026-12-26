@@ -213,7 +213,9 @@ static NSString *const kG3DMslSource =
     "    float4 params;    // x = emissive map strength, y = alpha (opacity), z/w unused\n"
     "    float4 tint;      // rgb = linear albedo multiplier (v0.4.0)\n"
     "    float4 fog_color; // rgb = linear fog colour, a = fog near (v0.4.0)\n"
-    "    float4 fog_params;// x = fog far, y = 1 when fog enabled (v0.4.0)\n"
+    "    float4 fog_params;// x = fog far, y = 1 when fog enabled, z = 1 when pre-light (v0.5.0)\n"
+    "    float4 hemi_sky;  // rgb = hemisphere sky irradiance (linear), a = 1 when enabled (v0.5.0)\n"
+    "    float4 hemi_ground;// rgb = hemisphere ground irradiance (linear) (v0.5.0)\n"
     "};\n"
     "struct G3DMeshOut {\n"
     "    float4 pos [[position]];\n"
@@ -245,22 +247,38 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> emissive_tex [[texture(1)]],\n"
     "                            sampler samp [[sampler(0)]]) {\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
+    "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
+    "    bool has_fog = u.fog_params.y > 0.5;\n"
+    "    bool pre_light = u.fog_params.z > 0.5;\n"
+    "    float fogf = 0.0;\n"
+    "    if (has_fog) {\n"
+    "        float near_d = u.fog_color.a;\n"
+    "        float far_d = u.fog_params.x;\n"
+    "        float denom = max(far_d - near_d, 1e-5);\n"
+    "        float ft = clamp((in.vdist - near_d) / denom, 0.0, 1.0);\n"
+    "        fogf = smoothstep(0.0, 1.0, ft);\n"
+    "    }\n"
+    "    // v0.5.0 pre-light aerial fade (Three.js applyAerialFade order): the\n"
+    "    // haze mixes the sampled albedo before tint/lighting and attenuates\n"
+    "    // emissive by (1 - factor); v0.4.0 post-light mixes the lit colour.\n"
+    "    if (has_fog && pre_light) {\n"
+    "        albedo.rgb = mix(albedo.rgb, u.fog_color.rgb, fogf);\n"
+    "        em *= (1.0 - fogf);\n"
+    "    }\n"
     "    albedo.rgb *= u.tint.rgb;\n"
     "    float nl2 = dot(in.nrm, in.nrm);\n"
     "    float3 n = in.nrm * rsqrt(max(nl2, 1e-12));\n"
     "    float sl2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);\n"
     "    float3 l = u.sun_dir.xyz * rsqrt(max(sl2, 1e-12));\n"
     "    float ndl = max(dot(n, l), 0.0);\n"
-    "    float3 lit = albedo.rgb * (u.ambient.rgb + u.sun_color.rgb * ndl);\n"
-    "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
+    "    float3 light = u.ambient.rgb + u.sun_color.rgb * ndl;\n"
+    "    if (u.hemi_sky.a > 0.5) {\n"
+    "        light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    "    }\n"
+    "    float3 lit = albedo.rgb * light;\n"
     "    float alpha = albedo.a * u.params.y;\n"
     "    float3 outc = lit + em;\n"
-    "    if (u.fog_params.y > 0.5) {\n"
-    "        float near_d = u.fog_color.a;\n"
-    "        float far_d = u.fog_params.x;\n"
-    "        float denom = max(far_d - near_d, 1e-5);\n"
-    "        float ft = clamp((in.vdist - near_d) / denom, 0.0, 1.0);\n"
-    "        float fogf = smoothstep(0.0, 1.0, ft);\n"
+    "    if (has_fog && !pre_light) {\n"
     "        outc = mix(outc, u.fog_color.rgb, fogf);\n"
     "    }\n"
     "    return float4(outc, alpha);\n"
@@ -921,7 +939,7 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 96u) return G3D_E_INPUT;
+    if (!u || u_n < 104u) return G3D_E_INPUT;
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
     if (albedo_id == 0) {
@@ -959,8 +977,8 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:u length:384 atIndex:1];
-    [t->enc setFragmentBytes:u length:384 atIndex:1];
+    [t->enc setVertexBytes:u length:416 atIndex:1];
+    [t->enc setFragmentBytes:u length:416 atIndex:1];
     [t->enc setFragmentTexture:albedo atIndex:0];
     [t->enc setFragmentTexture:emissive atIndex:1];
     [t->enc setFragmentSamplerState:samp atIndex:0];
