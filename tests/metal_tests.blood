@@ -89,6 +89,29 @@ priv fn mix4(a: [u8; 4], b: [u8; 4], c: [u8; 4], d: [u8; 4], wx: f64, wy: f64) -
     ]
 }
 
+/// v0.2 point-sprite radial intensity at quad-local radius `r`:
+/// `1.0` inside `r <= 0.55`, smoothstep fade from 1 to 0 over `0.55..1.0`,
+/// `0.0` beyond (the shader discards `r > 1`). Mirrors `g3d_points_fs`.
+priv fn sprite_intensity(r: f64) -> f64 {
+    if r <= 0.55 {
+        1.0
+    } else if r >= 1.0 {
+        0.0
+    } else {
+        let t = (r - 0.55) / 0.45
+        let s = t * t * (3.0 - 2.0 * t)
+        1.0 - s
+    }
+}
+
+/// Quad-local radius of pixel `(x, y)` for a sprite of `size_px` pixel
+/// diameter centred at viewport coordinate `(cx, cy)` (pixel centres at +0.5).
+priv fn sprite_r(x: u64, y: u64, cx: f64, cy: f64, size_px: f64) -> f64 {
+    let dx = (x.to_f64() + 0.5 - cx) / (size_px / 2.0)
+    let dy = (y.to_f64() + 0.5 - cy) / (size_px / 2.0)
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
 /// Unit-alpha point cloud helper (single point, uniform colour/size/alpha).
 priv fn one_point(
     ctx: GpuContext,
@@ -391,6 +414,22 @@ test "additive points draw N projected quads and accumulate in linear light" {
         assert near(px(img, 36u64, 32u64), 0u8, 0u8, 0u8, 255u8, 0u64)
         assert near(px(img, 32u64, 27u64), 0u8, 0u8, 0u8, 255u8, 0u64)
         assert near(px(img, 32u64, 36u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        // v0.2 round soft sprite: quad corners are transparent (squareness gone)
+        assert near(px(img, 28u64, 28u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 35u64, 28u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 28u64, 35u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 35u64, 35u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        // and a mid-radius pixel is partially attenuated (not full colour)
+        let i_mid = sprite_intensity(sprite_r(32u64, 35u64, 32.0, 32.0, 8.0))
+        assert i_mid > 0.0 && i_mid < 0.5
+        assert near(
+            px(img, 32u64, 35u64),
+            srgb8_from_linear((0.25 * i_mid).to_f32()),
+            srgb8_from_linear((0.5 * i_mid).to_f32()),
+            srgb8_from_linear((0.75 * i_mid).to_f32()),
+            255u8,
+            2u64,
+        )
 
         // (b) two overlapping points: A + B * alphaB = (0.5, 0.625, 0.75)
         let pos2: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -488,7 +527,18 @@ test "additive points draw N projected quads and accumulate in linear light" {
         rt.draw_points(pa, cam, att)?
         rt.end_frame()?
         let img_att = rt.readback_rgba8()?
-        assert near(px(img_att, 32u64, 35u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+        // v0.2: the edge pixel (32,35) is now on the radial fade, not full
+        let i_att = sprite_intensity(sprite_r(32u64, 35u64, 32.0, 32.0, 8.0))
+        assert i_att > 0.0 && i_att < 1.0
+        assert near(px(img_att, 32u64, 32u64), 137u8, 188u8, 225u8, 255u8, 0u64)
+        assert near(
+            px(img_att, 32u64, 35u64),
+            srgb8_from_linear((0.25 * i_att).to_f32()),
+            srgb8_from_linear((0.5 * i_att).to_f32()),
+            srgb8_from_linear((0.75 * i_att).to_f32()),
+            255u8,
+            2u64,
+        )
         let att_half = PointOpts.default()
         att_half.attenuate = true
         att_half.ref_dist = 2.5
@@ -498,6 +548,193 @@ test "additive points draw N projected quads and accumulate in linear light" {
         let img_att2 = rt.readback_rgba8()?
         assert near(px(img_att2, 32u64, 32u64), 137u8, 188u8, 225u8, 255u8, 1u64)
         assert near(px(img_att2, 32u64, 35u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "round point sprite falloff is smooth and monotonic along a radius" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        let cam = cam_z(5.0)
+        let p = one_point(ctx, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 8.0, 1.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(p, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+
+        // centre pixel is full intensity
+        assert near(px(img, 32u64, 32u64), 255u8, 255u8, 255u8, 255u8, 0u64)
+        // quad corners are transparent (r > 1 discarded): squareness is gone
+        assert near(px(img, 28u64, 28u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 35u64, 28u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 28u64, 35u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 35u64, 35u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // row y = 32 from the center out: bytes follow the shader falloff and
+        // are monotonically non-increasing (strictly decreasing in the fade)
+        let prev = 255u64
+        for x in 32..37u64 {
+            let r = sprite_r(x, 32u64, 32.0, 32.0, 8.0)
+            let i = sprite_intensity(r)
+            let exp = srgb8_from_linear(i.to_f32())
+            let got = px(img, x, 32u64)
+            assert got[0] == got[1] && got[1] == got[2] && got[3] == 255u8
+            assert adiff(got[0], exp) <= 1u64
+            assert got[0].to_u64() <= prev
+            prev = got[0].to_u64()
+        }
+        let b33 = px(img, 33u64, 32u64)
+        let b34 = px(img, 34u64, 32u64)
+        let b35 = px(img, 35u64, 32u64)
+        let b36 = px(img, 36u64, 32u64)
+        assert b33[0] == 255u8
+        assert b34[0] < b33[0] && b34[0] > b35[0]
+        assert b35[0] > 0u8 && b35[0] < 128u8
+        assert b36[0] == 0u8
+        // diagonal pixel at the fade radius is partial, not full
+        let d34 = px(img, 34u64, 34u64)
+        assert d34[0] > 0u8 && d34[0] < 255u8
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "over-blend dust points keep a soft round alpha edge" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        let cam = cam_z(5.0)
+        // dust point: linear dust colour, half alpha, 8 px, normal over blend
+        let dust = one_point(ctx, 0.0, 0.0, 0.0, 0.6, 0.2, 0.1, 8.0, 0.5)?
+        let cc: [f32] = [0.6, 0.2, 0.1]
+        let bg: [f32] = [0.25, 0.5, 0.75]
+        let a = 0.5
+        let over = PointOpts.default()
+        over.additive = false
+        rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt.draw_points(dust, cam, over)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+
+        // centre: intensity 1, premultiplied over: rgb*a + bg*(1-a)
+        let exp_c = [
+            srgb8_from_linear(cc[0] * a + bg[0] * (1.0 - a)),
+            srgb8_from_linear(cc[1] * a + bg[1] * (1.0 - a)),
+            srgb8_from_linear(cc[2] * a + bg[2] * (1.0 - a)),
+        ]
+        assert near(px(img, 32u64, 32u64), exp_c[0], exp_c[1], exp_c[2], 255u8, 2u64)
+
+        // mid-radius: partial coverage cov = a * intensity, rgb*cov + bg*(1-cov)
+        let i_mid = sprite_intensity(sprite_r(32u64, 35u64, 32.0, 32.0, 8.0))
+        assert i_mid > 0.0 && i_mid < 1.0
+        let cov: f64 = a.to_f64() * i_mid
+        let exp_m = [
+            srgb8_from_linear((cc[0].to_f64() * cov + bg[0].to_f64() * (1.0 - cov)).to_f32()),
+            srgb8_from_linear((cc[1].to_f64() * cov + bg[1].to_f64() * (1.0 - cov)).to_f32()),
+            srgb8_from_linear((cc[2].to_f64() * cov + bg[2].to_f64() * (1.0 - cov)).to_f32()),
+        ]
+        assert near(px(img, 32u64, 35u64), exp_m[0], exp_m[1], exp_m[2], 255u8, 2u64)
+        let mid_px = px(img, 32u64, 35u64)
+        let centre_px = px(img, 32u64, 32u64)
+        // soft alpha edge: the mid pixel differs from both background and centre
+        assert !(mid_px[0] == centre_px[0] && mid_px[1] == centre_px[1] && mid_px[2] == centre_px[2])
+        // quad corners stay untouched background (no square dust blocks)
+        assert near(px(img, 28u64, 28u64), 137u8, 188u8, 225u8, 255u8, 0u64)
+        assert near(px(img, 35u64, 35u64), 137u8, 188u8, 225u8, 255u8, 0u64)
+        assert !(mid_px[0] == 137u8 && mid_px[1] == 188u8 && mid_px[2] == 225u8)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "colors[3] is the composited point alpha; alphas is length-validated only" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        let cam = cam_z(5.0)
+        let pos: [f32] = [0.0, 0.0, 0.0]
+        // colors[3] = 0.5 -> composited alpha is 0.5
+        let col_half: [f32] = [0.5, 0.5, 0.6, 0.5]
+        // same rgb but colors[3] = 1.0
+        let col_full: [f32] = [0.5, 0.5, 0.6, 1.0]
+        let zs: [f32] = [8.0]
+        let high: [f32] = [0.95]
+        let low: [f32] = [0.05]
+        let zero: [f32] = [0.0]
+
+        // mismatching alphas values must not change a single pixel
+        let c1 = ctx.point_cloud(pos, col_half, zs, high)?
+        let c2 = ctx.point_cloud(pos, col_half, zs, low)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(c1, cam, PointOpts.default())?
+        rt.end_frame()?
+        let i1 = rt.readback_rgba8()?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(c2, cam, PointOpts.default())?
+        rt.end_frame()?
+        let i2 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(i1.rgba) == std.hash.fnv1a(i2.rgba)
+        // centre = rgb * colors.a (0.25, 0.25, 0.30) additive, alphas ignored
+        assert near(
+            px(i1, 32u64, 32u64),
+            srgb8_from_linear(0.25),
+            srgb8_from_linear(0.25),
+            srgb8_from_linear(0.30),
+            255u8,
+            1u64,
+        )
+
+        // colors.a drives the composite even with alphas = 0 (no multiplication)
+        let c3 = ctx.point_cloud(pos, col_full, zs, zero)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(c3, cam, PointOpts.default())?
+        rt.end_frame()?
+        let i3 = rt.readback_rgba8()?
+        assert near(
+            px(i3, 32u64, 32u64),
+            srgb8_from_linear(0.5),
+            srgb8_from_linear(0.5),
+            srgb8_from_linear(0.6),
+            255u8,
+            1u64,
+        )
+        assert std.hash.fnv1a(i3.rgba) != std.hash.fnv1a(i1.rgba)
+
+        // over blend also follows colors[3]: translucent dust over background
+        let over = PointOpts.default()
+        over.additive = false
+        let c4 = ctx.point_cloud(pos, col_half, zs, zero)?
+        rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt.draw_points(c4, cam, over)?
+        rt.end_frame()?
+        let i4 = rt.readback_rgba8()?
+        // centre: rgb*0.5 + bg*0.5 = (0.375, 0.5, 0.675)
+        assert near(
+            px(i4, 32u64, 32u64),
+            srgb8_from_linear(0.375),
+            srgb8_from_linear(0.5),
+            srgb8_from_linear(0.675),
+            255u8,
+            2u64,
+        )
+        // corners unaffected: alpha 0.5, never colors.a * alphas (would be 0)
+        assert near(px(i4, 28u64, 28u64), 137u8, 188u8, 225u8, 255u8, 0u64)
+
+        // alphas length is still validated -> BadInput
+        let bad_alphas: [f32] = [1.0, 1.0]
+        let rejected = try {
+            let _ = ctx.point_cloud(pos, col_half, zs, bad_alphas)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert rejected == 1u64
 
         rt.release()?
         ctx.drop()

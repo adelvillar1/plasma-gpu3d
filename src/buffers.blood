@@ -28,7 +28,7 @@ pub struct Mesh {
     pub index_count: u64
 }
 
-/// An RGBA8 texture uploaded to the GPU (no mipmaps in v0.1: linear filtering,
+/// An RGBA8 texture uploaded to the GPU (no mipmaps in v0.2: linear filtering,
 /// clamp-to-edge sampling).
 @derive(Copy, Eq, Show)
 pub struct Texture {
@@ -46,8 +46,10 @@ pub struct Texture {
 /// Uploads a point cloud from parallel arrays: `positions` is `3n` floats
 /// `(x, y, z)`, `colors` is `4n` floats `(linear r, g, b, straight alpha)`,
 /// `sizes` is `n` floats (quad diameter in pixels at `size_scale` 1) and
-/// `alphas` is `n` floats. Fails `.BadInput` when lengths disagree, `n == 0`
-/// or `n > MAX_POINTS`.
+/// `alphas` is `n` floats. **The alpha composited for each point is
+/// `colors[3]`; `alphas` is a length-validated companion field only and its
+/// values are ignored** (never multiplied into `colors[3]`). Fails `.BadInput`
+/// when lengths disagree, `n == 0` or `n > MAX_POINTS`.
 pub fn GpuContext.point_cloud(
     ctx: GpuContext,
     positions: [f32],

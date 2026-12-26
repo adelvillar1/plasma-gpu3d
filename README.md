@@ -6,14 +6,20 @@ textured meshes, affine textured quads (normal or screen blend), pixel
 readback to PNG, and an optional bridge that presents a target's texture
 inside a `pkg/ui` window.
 
-Status: **v0.1.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.2.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
 
-- Bench numbers: [BENCH.md](BENCH.md) — 200k points 2.2–2.8 ms/frame (356–451
-  fps wall), 280k points 2.9–3.2 ms/frame (313–339 fps wall), 51,200-triangle
-  textured sphere 0.31–0.37 ms/frame (2.7–3.2k fps wall) at 1280×880 on Apple
+v0.2.0 adds **round soft point sprites** (radial falloff, transparent quad
+corners; additive and over modes) and pins the **point alpha contract**
+(`colors[3]` is the composited alpha; `alphas` is a length-validated,
+value-ignored companion). Sprite quads keep their v0.1 size/apparent diameter;
+centres keep their exact v0.1 colour.
+
+- Bench numbers: [BENCH.md](BENCH.md) — 200k points 2.2–2.9 ms/frame (342–453
+  fps wall), 280k points 2.95–3.15 ms/frame (317–339 fps wall), 51,200-triangle
+  textured sphere 0.30–0.38 ms/frame (2.6–3.4k fps wall) at 1280×880 on Apple
   M4. Gate: ≥ 30 fps.
 - Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
 
@@ -77,7 +83,7 @@ objects.
 
 | Signature | Meaning |
 | --- | --- |
-| `GpuContext.point_cloud(ctx, positions: [f32], colors: [f32], sizes: [f32], alphas: [f32]) -> PointCloud fails { GpuError }` | Upload `n` points: `positions` = `3n` `(x,y,z)`, `colors` = `4n` linear `(r,g,b,a)` straight alpha, `sizes` = `n` pixel diameters, `alphas` = `n`. |
+| `GpuContext.point_cloud(ctx, positions: [f32], colors: [f32], sizes: [f32], alphas: [f32]) -> PointCloud fails { GpuError }` | Upload `n` points: `positions` = `3n` `(x,y,z)`, `colors` = `4n` linear `(r,g,b,a)` straight alpha, `sizes` = `n` pixel diameters, `alphas` = `n`. **Composited per-point alpha is `colors[3]`**; `alphas` is a length-validated companion only (values ignored; never multiplied into `colors[3]`). |
 | `GpuContext.point_cloud_uniform(ctx, positions: [f32], colors: [f32], size: f32, alpha: f32) -> PointCloud fails { GpuError }` | Same with shared size/alpha; `colors` = `3n` linear RGB. |
 | `PointCloud.release(cloud, ctx) fails { GpuError }` | Free the point buffer. |
 | `GpuContext.mesh(ctx, positions: [f32], normals: [f32], uvs: [f32], indices: [u32]) -> Mesh fails { GpuError }` | Upload an indexed triangle mesh: `positions`/`normals` `3n`, `uvs` `2n`, `indices` non-empty multiple of 3, all `< n`. |
@@ -116,7 +122,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | Signature | Meaning |
 | --- | --- |
 | `PointOpts { additive, size_scale, fade, attenuate, ref_dist }`, `PointOpts.default()` | Defaults: additive true, size_scale 1, fade 1, attenuate false, ref_dist 1. |
-| `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. Colour `rgb`, alpha `a * fade`. Additive: `rgb*(a*fade) + dst`; non-additive: straight-alpha over. No depth test/write. |
+| `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
 | `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `albedo.rgb * (ambient + sun_color * max(dot(N, sun_dir), 0)) + emissive + emissive_map.rgb * emissive_strength`, alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
@@ -127,7 +133,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 
 | Signature | Meaning |
 | --- | --- |
-| `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; `.None` on length mismatch or `n == 0`. |
+| `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; the packed alpha is **`colors[3]`**; `alphas` is length-validated only (values ignored, never multiplied). `.None` on length mismatch or `n == 0`. |
 | `pack_points_uniform(positions, colors, size, alpha) -> Option<Vec<f32>>` | Same with `colors` = `3n` and shared size/alpha. |
 | `pack_mesh(positions, normals, uvs) -> Option<Vec<f32>>` | `8n` floats `[px,py,pz, nx,ny,nz, u,v]`. |
 | `mesh_uniform_floats(model, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, emissive_map_strength, alpha) -> Vec<f32>` | The 68-float lit-mesh uniform block (layout documented on the function). |
@@ -177,7 +183,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
   `0.25+0.5*0.5 → 0.5` etc. with `srgb8_from_linear`).
 - **`Rgba16f` targets:** `MTLPixelFormatRGBA16Float`, linear half-float values,
   no sRGB encode; usable for all draws (pipelines build for both formats), but
-  **no RGBA8 readback** and **no external presentation** in v0.1
+  **no RGBA8 readback** and **no external presentation** in v0.2
   (`.UnsupportedFormat`).
 - **Textures:** `srgb = true` uploads `RGBA8Unorm_sRGB` → sampling returns
   linear light. Albedo, emissive maps and UI art are sRGB textures;
@@ -186,12 +192,22 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
   the source sRGB texel bytes through sample→light→store (tests pin all 16
   texels of a 4×4 texture to ±1).
 - **Alpha:** texture alpha and point alpha are straight (0..1 = a/255 for
-  bytes). Additive points add `rgb * (alpha * fade)` and accumulate alpha with
-  factor one (with an opaque clear the target alpha stays 1). Normal-over
-  blends (`draw_mesh` with `blend_alpha`, `draw_quad` with `QuadBlend.Normal`)
-  use RGB `srcAlpha, oneMinusSrcAlpha` and alpha `one, oneMinusSrcAlpha` →
-  **the target stores premultiplied alpha**. `Screen` quads multiply the
-  fragment RGB by `alpha` and blend RGB with `oneMinusDestinationColor, one`.
+  bytes). **Point alpha contract (v0.2):** the per-point alpha composited is
+  `colors[3]` from `point_cloud`'s `colors` array (or the shared `alpha` for
+  `point_cloud_uniform`, and `pack_points_uniform`). `point_cloud`'s `alphas`
+  array is a length-validated companion field only: its values are **ignored**
+  and never multiplied into `colors[3]` (multiplying would square the alpha
+  for callers — such as the Milky Way consumer — that write the same value to
+  both). Additive points emit premultiplied `rgb * a * intensity` (with
+  `a = colors[3] * PointOpts.fade`) and accumulate that plus alpha with factor
+  one (with an opaque clear the target alpha stays 1). Normal-over point draws
+  emit premultiplied `(rgb * a * intensity, a * intensity)` and blend RGB
+  `one, oneMinusSourceAlpha` and alpha `one, oneMinusSourceAlpha` → **the
+  target stores premultiplied alpha**. Normal-over mesh/quad blends
+  (`draw_mesh` with `blend_alpha`, `draw_quad` with `QuadBlend.Normal`) use RGB
+  `srcAlpha, oneMinusSrcAlpha` and alpha `one, oneMinusSrcAlpha`. `Screen`
+  quads multiply the fragment RGB by `alpha` and blend RGB with
+  `oneMinusDestinationColor, one`.
 - **External presentation (`premultiplied` flag):** pkg/ui's image shader
   samples the bound `MTLTexture` as linear and either multiplies by alpha
   (`premultiplied = false`, straight texels) or not (`premultiplied = true`,
@@ -206,6 +222,38 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
   `*_sRGB` targets (matches WebGL's sRGB framebuffer behaviour and Three.js
   additive/screen math up to 8-bit rounding). Tests assert blended/textured
   pixels with tolerance 1–2; unblended clear bytes are exact.
+
+### Round soft point sprites (v0.2)
+
+Point sprites keep the v0.1 instanced screen-facing quad geometry, size
+(`size * size_scale`, optionally `ref_dist / clip_w` attenuated) and projected
+centre, so apparent point diameter is unchanged. The fragment shader passes a
+quad-local coordinate `local` in `[-1, 1]²` (the interpolated corner offset)
+from vertex to fragment and computes:
+
+```
+r         = length(local)                      // 0 at centre, 1 at rim, sqrt(2) at corners
+discard   if r > 1                             // quad corners are transparent
+intensity = 1 - smoothstep(0.55, 1.0, r)       // 1 for r <= 0.55, 0 at r = 1
+output    = (rgb * a, a) * intensity           // premultiplied; a = colors[3] * fade
+```
+
+What this means for consumers:
+
+- **Centre pixels are unchanged from v0.1:** inside `r <= 0.55` the intensity is
+  exactly 1.0, so a point at a pixel centre yields the same colour/math as
+  before (additive `rgb*a + dst`, over `rgb*a + dst*(1-a)`).
+- **Corners are transparent, edges fade smoothly:** the square quad corners
+  (`r > 1`) are discarded and the rim fades through a C¹ smoothstep with no hard
+  ring. This applies to both additive and over (`additive = false`) point
+  draws, so dust points drawn with over blending become soft round blobs
+  instead of hard square blocks.
+- **Dense overlap reads softer:** where v0.1 summed hard squares, overlapping
+  soft sprites now weight their outer area by `intensity`, so dense galaxy
+  cores read smoother with a softer falloff; at exact sprite centres the
+  additive sum is identical to v0.1.
+- The falloff is fixed (no per-point softness parameter in v0.2; API unchanged
+  apart from this documented behaviour and the alpha contract above).
 
 ## Coordinates, winding and sizes
 
@@ -232,12 +280,12 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 ## Lifetime and synchronization rules
 
 1. **One thread per context.** A `GpuContext` and its objects must be used
-   from one thread at a time (no internal locking in v0.1).
+   from one thread at a time (no internal locking in v0.2).
 2. **Frames are synchronous.** `rt.begin_frame(...)` clears colour + depth and
    opens one render encoder; draws encode into it; `rt.end_frame()` commits
    **one** command buffer and waits (`waitUntilCompleted`). After `end_frame`
    returns, the texture holds finished pixels: `readback_rgba8`, `readback_png`
-   and external presentation are safe. There is no in-flight frame in v0.1.
+   and external presentation are safe. There is no in-flight frame in v0.2.
 3. **Strict sequencing.** `draw_*`/`end_frame` without `begin_frame`,
    `begin_frame` twice, `readback_*` while open or before the first completed
    frame, `release`/`drop` while a frame is open → typed `.FrameState`
@@ -251,7 +299,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 5. **Uploads copy.** `point_cloud`, `mesh` and `texture` copy their input
    slices into Metal buffers (`MTLStorageModeShared`); the Blood Vec can be
    dropped/reused immediately. Textures are never mutated after upload; to
-   change a texture, upload a new one (no mipmaps in v0.1).
+   change a texture, upload a new one (no mipmaps in v0.2).
 6. **External presentation retains.** `present_to_window` hands the target's
    `MTLTexture` pointer to pkg/ui, which retains it only while bound (rebind or
    `Window.clear_external` releases pkg/ui's reference). gpu3d keeps its own
@@ -272,7 +320,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 9. **Live (windowed, non-headless) windows are async.** Headless tests wait,
    so mutating the bound texture in place is race-free there. A live window's
    pkg/ui render may still be sampling the texture while gpu3d rewrites it;
-   v0.1 has not been tested against a live window's present cadence. If you
+   v0.1/v0.2 has not been tested against a live window's present cadence. If you
    animate in a live window, double-buffer: keep 2–3 targets bound to separate
    slots and draw into the one not currently presented (or present a fresh
    target per frame); headless capture and modal cards (render → present →
@@ -331,15 +379,19 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   mesh draws (the point cloud is the only instanced path), no custom shaders.
 - Sampler is fixed: linear min/mag, clamp-to-edge, no mip levels. Textures are
   2D `RGBA8Unorm`/`RGBA8Unorm_sRGB`, uploaded once; no render-to-texture other
-  than the target itself (a target cannot be sampled by a mesh/quad in v0.1).
-- `Rgba16f` targets cannot be read back or presented in v0.1 (they exist for
-  the planned bloom/tonemap pass in v0.2; pipelines already build for them).
+  than the target itself (a target cannot be sampled by a mesh/quad in v0.2).
+- `Rgba16f` targets cannot be read back or presented in v0.2 (they exist for a
+  future bloom/tonemap pass; pipelines already build for them).
 - `draw_mesh` has one directional sun (Lambert) + ambient + additive emissive;
   no specular/normal maps/point lights/fog. `emissive_map` is a plain RGB map
   scaled by `emissive_strength`, not a mask.
-- `draw_points` has no per-point texture, no rotation, no soft particles, no
-  fade-by-distance; `attenuate` is a single `ref_dist` factor. Additive points
-  accumulate alpha with factor one (opaque clears keep alpha 1).
+- `draw_points` has no per-point texture, no rotation and no per-point softness:
+  v0.2 round soft sprites use the fixed radial falloff
+  `1 - smoothstep(0.55, 1.0, r)` (corners discarded at `r > 1`), and there is
+  no fade-by-distance; `attenuate` is a single `ref_dist` factor. Additive
+  points accumulate alpha with factor one (opaque clears keep alpha 1).
+- The per-point alpha composited is `colors[3]`; `point_cloud`'s `alphas` array
+  is length-validated only and its values are ignored (see the Alpha contract).
 - `draw_textured_quad` is a single quad per call; `Screen` is src*(1-dst)+dst
   on RGB with alpha over; no destination-alpha blending mode.
 - No BGRA upload (use `draw_textured_quad` presentation through the bridge for
@@ -352,8 +404,8 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   the Phase-0 spike measured 28–35 ms cold (incl. device/queue) and ~0.8–1.0 ms
   warm, with pipeline builds 0.16–0.67 ms warm (first PSO up to ~15 ms). The
   bench warms 3 frames before timing; a modal card pays this once. A precompiled
-  metallib is a v0.2 option.
-- Single-threaded per context; no async frame pipeline in v0.1 (`end_frame`
+  metallib remains a future option.
+- Single-threaded per context; no async frame pipeline in v0.2 (`end_frame`
   waits). GPU timestamps need macOS 10.15+ (returns 0.0 if the driver reports no
   span).
 
@@ -362,7 +414,7 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 Window creation, event loops, UI layout, image decoding (use `png` or
 `imaging` and `texture_from_png`), text, compute shaders, video, offscreen
 audio, WebGL/WebGPU portability (Metal on macOS only; the `ffi.macos` link
-section is the only compiled bridge), bloom/ACES tonemapping (v0.2), skeletal
+section is the only compiled bridge), bloom/ACES tonemapping, skeletal
 animation, scene graphs, and asset loading.
 
 ## Named second consumer
@@ -380,8 +432,8 @@ thumbnail renderer, a headless snapshot tool) uses the same offscreen +
 
 `examples/render_points.blood` is the package entry (`gpu3d.main`): it renders
 600 additive points into a 320×200 target and writes
-`examples/out/points_320x200.png` (2096 bytes, FNV-1a of the RGBA readback
-`1321135253967311236`; committed copy
+`examples/out/points_320x200.png` (4591 bytes, FNV-1a of the RGBA readback
+`11055441112470911195`; committed copy
 `tests/fixtures/example_points_320x200.png`).
 
 ```sh
@@ -396,27 +448,32 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 22 tests: 22 passed (dev)
+blood test .                                                # 26 tests: 26 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-22 tests, all headless (no window except the bridge test's headless pkg/ui
+26 tests, all headless (no window except the bridge test's headless pkg/ui
 window):
 
-- `tests/pure_tests.blood` (12, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
+- `tests/pure_tests.blood` (13, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
   curve and every-byte round trip, point/mesh/uniform packing layouts and
-  rejections, `QuadTransform` apply/inverse/rotate/compose/singular, pixel→NDC
+  rejections, the `colors[3]`-is-alpha / `alphas`-ignored pack contract,
+  `QuadTransform` apply/inverse/rotate/compose/singular, pixel→NDC
   and quad UV tables, orbit eye placement/clamping/NaN, camera view/projection
   (near→0, far→1), `Camera.project` and `Camera.screen_ray`, option defaults.
-- `tests/metal_tests.blood` (8, Metal headless): exact clear sRGB bytes;
+- `tests/metal_tests.blood` (11, Metal headless): exact clear sRGB bytes;
   frame/argument typed errors (zero-size, too large, begin twice, draw/end
   without begin, readback before/while frame, release while open, double
   release, dropped context, `Rgba16f` readback, bad texture length, bad cloud
   lengths, bad mesh index, singular model, stale mesh); additive points at
   projected positions, additive accumulation math, alpha and fade scaling,
-  additive vs normal over, attenuation; lit mesh texel fidelity (all 16 texels
+  additive vs normal over, attenuation; v0.2 round soft sprites (quad corners
+  transparent, mid-radius partial attenuation, smooth monotonic radial falloff
+  matched to `1 - smoothstep(0.55, 1.0, r)`), over-blend dust soft alpha edge,
+  `colors[3]`-drives-composite / mismatching `alphas` identical pixels /
+  `alphas` length rejection; lit mesh texel fidelity (all 16 texels
   through sRGB sample→encode), half sun, ambient, ndl clamp, emissive colour,
   emissive map + strength, model scale, rotated normal matrix, alpha blend to
   premultiplied target, texture-alpha over opaque clear; depth ordering both
@@ -441,7 +498,7 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.1.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.2.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -459,8 +516,8 @@ gpu3d/
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
-    pure_tests.blood       12 pure tests
-    metal_tests.blood      8 headless Metal tests
+    pure_tests.blood       13 pure tests
+    metal_tests.blood      11 headless Metal tests
     bridge_tests.blood     1 headless pkg/ui bridge test
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

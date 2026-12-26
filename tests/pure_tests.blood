@@ -56,6 +56,28 @@ test "pack_points lays out 8 floats per point and rejects bad lengths" {
     assert pack_points(empty, empty, empty, empty) is .None
 }
 
+test "pack_points keeps colors[3] as the point alpha and ignores alphas values" {
+    let positions: [f32] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    // colors[3] = 0.4, colors[7] = 0.8; alphas values deliberately disagree
+    let colors: [f32] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+    let sizes: [f32] = [7.0, 8.0]
+    let alphas_a: [f32] = [0.9, 0.25]
+    let alphas_b: [f32] = [0.0, 1.0]
+    let a = opt_floats(pack_points(positions, colors, sizes, alphas_a))
+    let b = opt_floats(pack_points(positions, colors, sizes, alphas_b))
+    assert a.len() == 16u64 && b.len() == 16u64
+    // packed alpha slots are colors[3] and colors[7], never alphas
+    assert a[6] == 0.4 && a[14] == 0.8
+    assert b[6] == 0.4 && b[14] == 0.8
+    // changing alphas values does not change a single packed float
+    for i in 0..16u64 {
+        assert a[i] == b[i]
+    }
+    // alphas length is still validated: n-1 entries -> None
+    let short_alphas: [f32] = [1.0]
+    assert pack_points(positions, colors, sizes, short_alphas) is .None
+}
+
 test "pack_points_uniform applies shared size and alpha" {
     let positions: [f32] = [1.0, 2.0, 3.0, -4.0, -5.0, -6.0]
     let colors: [f32] = [0.25, 0.5, 0.75, 1.0, 0.0, 0.5]

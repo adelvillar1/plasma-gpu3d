@@ -13,8 +13,15 @@ pub const MESH_UNIFORM_FLOATS: u64 = 68
 ///
 /// `positions` is `3n` floats `(x, y, z)`, `colors` is `4n` floats
 /// `(linear r, g, b, straight alpha)`, `sizes` is `n` floats (quad diameter in
-/// pixels at `size_scale` 1) and `alphas` is `n` floats. Returns `.None` when
-/// any length disagrees with `n` or when `n == 0`.
+/// pixels at `size_scale` 1) and `alphas` is `n` floats.
+///
+/// **Alpha contract (v0.2):** the per-point alpha stored in the packed buffer
+/// and composited by the renderer is `colors[3]` (`colors[4i + 3]`). `alphas`
+/// is a length-validated companion field only: its length must equal `n`, but
+/// its values are ignored. It is never multiplied into `colors[3]` (that would
+/// square the alpha for callers that write both, such as the Milky Way
+/// consumer). Use `pack_points_uniform` or put the alpha in `colors` directly.
+/// Returns `.None` when any length disagrees with `n` or when `n == 0`.
 pub fn pack_points(positions: [f32], colors: [f32], sizes: [f32], alphas: [f32]) -> Option<Vec<f32>> {
     let n = sizes.len()
     if n == 0u64 || positions.len() != n * 3u64 || colors.len() != n * 4u64 || alphas.len() != n {

@@ -48,7 +48,7 @@ pub enum TargetFormat {
     /// presentation into pkg/ui's `BGRA8Unorm_sRGB` surface).
     Srgba8
     /// `MTLPixelFormatRGBA16Float`: linear half-float colours; no RGBA8 readback
-    /// in v0.1 (reserved for bloom/tonemap passes).
+    /// in v0.2 (reserved for bloom/tonemap passes).
     Rgba16f
 }
 

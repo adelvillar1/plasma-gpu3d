@@ -119,8 +119,14 @@ pub fn QuadOpts.default() -> QuadOpts {
 
 /// Draws a point cloud: `cloud.count` screen-facing quads centred on each
 /// point's projection, each `size * opts.size_scale` pixels wide (optionally
-/// distance-attenuated). Colour is `rgb * (alpha * fade)` with blending chosen
-/// by `opts.additive`; no depth test or write.
+/// distance-attenuated). Fragments are round soft sprites: the quad-local
+/// radius `r = length(corner)` (corner in `[-1, 1]^2`) drives the falloff
+/// `intensity = 1 - smoothstep(0.55, 1.0, r)` (1.0 inside `r <= 0.55`, 0 at
+/// the rim; `r > 1` is discarded, so quad corners are transparent) and the
+/// premultiplied output is `(rgb * a, a) * intensity` with `a = colors[3] *
+/// opts.fade` (`colors[3]` is the per-point alpha; `point_cloud`'s `alphas`
+/// array is only length-validated). Colour is `rgb * (alpha * fade)` with
+/// blending chosen by `opts.additive`; no depth test or write.
 ///
 /// The camera is projected for the target's aspect ratio (`rt.w / rt.h`) with
 /// `Camera.view_projection`. Points behind the eye are clipped by hardware

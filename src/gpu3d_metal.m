@@ -14,7 +14,7 @@
 // to a typed gpu3d.GpuError. Diagnostics go to stderr.
 //
 // Threading: a context and the objects in it must be used from one thread at a
-// time (Blood gpu3d v0.1 is single-threaded per context). Every frame
+// time (Blood gpu3d v0.2 is single-threaded per context). Every frame
 // (gpu3d_target_end) commits one command buffer and waits for completion, so a
 // readback or an external-texture present that follows the wait sees finished
 // pixels.
@@ -153,8 +153,17 @@ static NSString *const kG3DMslSource =
     "using namespace metal;\n"
     "\n"
     "// ---- additive / over point sprites: instanced screen-facing quads ----\n"
+    "// v0.2: round soft sprites. Quad geometry/size is unchanged from v0.1; the\n"
+    "// fragment shader evaluates the quad-local radius r = length(local)\n"
+    "// (local = interpolated corner offset in [-1, 1]^2), discards r > 1 so\n"
+    "// quad corners are transparent, and applies the smooth falloff\n"
+    "//   intensity = 1 - smoothstep(0.55, 1.0, r)\n"
+    "// (1.0 for r <= 0.55 so sprite-centre pixels keep their v0.1 value, fading\n"
+    "// to 0 at the rim). Premultiplied output: (rgb * a, a) * intensity, matched\n"
+    "// by the point pipeline's blend factors (source RGB/alpha factor One).\n"
     "struct G3DPointOut {\n"
     "    float4 pos [[position]];\n"
+    "    float2 local;\n"
     "    float4 col;\n"
     "};\n"
     "vertex G3DPointOut g3d_points_vs(uint vid [[vertex_id]],\n"
@@ -177,11 +186,16 @@ static NSString *const kG3DMslSource =
     "    float2 off = corner * (size_px / vp_px) * clip.w;\n"
     "    G3DPointOut o;\n"
     "    o.pos = float4(clip.x + off.x, clip.y + off.y, clip.z, clip.w);\n"
+    "    o.local = corner;\n"
     "    o.col = float4(col.rgb, col.a * up[0].w);\n"
     "    return o;\n"
     "}\n"
     "fragment float4 g3d_points_fs(G3DPointOut in [[stage_in]]) {\n"
-    "    return in.col;\n"
+    "    float r = length(in.local);\n"
+    "    if (r > 1.0) { discard_fragment(); }\n"
+    "    float intensity = 1.0 - smoothstep(0.55, 1.0, r);\n"
+    "    float4 premul = float4(in.col.rgb * in.col.a, in.col.a);\n"
+    "    return premul * intensity;\n"
     "}\n"
     "\n"
     "// ---- lit textured mesh ----\n"
@@ -304,9 +318,12 @@ static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_
     ca.blendingEnabled = YES;
     ca.rgbBlendOperation = MTLBlendOperationAdd;
     ca.alphaBlendOperation = MTLBlendOperationAdd;
-    ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    // Point shaders output premultiplied colour (rgb * a * intensity, a * intensity),
+    // so RGB/alpha source factors are One. At intensity 1 (sprite centre) this is
+    // mathematically identical to the v0.1 straight-alpha factors.
+    ca.sourceRGBBlendFactor = MTLBlendFactorOne;
     if (additive) {
-        // Three.js AdditiveBlending: src.rgb * src.a + dst.rgb
+        // Three.js AdditiveBlending: src.rgb * src.a + dst.rgb (premultiplied here: src.rgb + dst.rgb)
         ca.destinationRGBBlendFactor = MTLBlendFactorOne;
         ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
         ca.destinationAlphaBlendFactor = MTLBlendFactorOne;

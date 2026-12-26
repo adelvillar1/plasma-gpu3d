@@ -53,7 +53,84 @@ blood run --release gpu3d.main -- --bench
 blood test . --release -k "release bench" --show-output
 ```
 
-## Results (four release runs)
+## v0.2.0 results — round soft point sprites (four release runs)
+
+v0.2.0 changes only the point fragment shader (radial falloff + corner
+discard) and the point blend factors (premultiplied output); scenes, sizes and
+bench code are unchanged. Re-measured 2026-12-25 on the same Apple M4 /
+macOS 27.2.1 / Blood 0.0.19:
+
+| Scene | wall ms avg (min–max) | GPU ms avg | fps (wall) | Gate ≥ 30 fps |
+| --- | --- | --- | --- | --- |
+| clear (baseline) | 0.28 – 0.60 | 0.007 – 0.22 | 1,662 – 3,635 | — |
+| points 200,000 | 2.21 – 2.93 (1.89 – 5.40) | 1.82 – 2.56 | 342 – 453 | PASS (~11–15×) |
+| points 280,000 | 2.95 – 3.15 (2.63 – 5.85) | 2.60 – 2.80 | 317 – 339 | PASS (~11×) |
+| mesh 51,200 tris + 256² tex | 0.30 – 0.38 (0.26 – 2.35) | 0.061 – 0.113 | 2,648 – 3,367 | PASS (~88–112×) |
+
+All runs: `gate: PASS (all scenes >= 30 fps wall at 1280x880)`. 200k / 280k
+wall averages stay in the same band as v0.1.0 (2.22–2.81 / 2.95–3.19 ms); the
+extra radius/falloff math is not measurable above run-to-run spread at these
+sprite sizes.
+
+### Raw output (v0.2.0)
+
+Run 1 (`blood run --release gpu3d.main -- --bench`):
+
+```text
+gpu3d bench (release) — offscreen headless Metal, target 1280x880
+clear target=1280x880 frames=30 wall_ms avg=0.3363055 gpu_ms avg=0.06651388830505311 fps=2973.486904020303
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.927608333333333 min=2.362625 max=5.398958 gpu_ms avg=2.5588152736114957 fps=341.5757458448734 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=3.149295866666667 min=2.653666 max=5.851333 gpu_ms avg=2.796283335192129 fps=317.53129662550174 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.3776319 min=0.293416 max=2.35375 gpu_ms avg=0.10802499406660597 fps=2648.081372362875 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Run 2:
+
+```text
+clear target=1280x880 frames=30 wall_ms avg=0.6015083333333333 gpu_ms avg=0.221483325973774 fps=1662.4873581690474
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.2080014 min=1.906333 max=3.353916 gpu_ms avg=1.8352527811657637 fps=452.8982635608836 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=2.9614402333333336 min=2.640584 max=4.285875 gpu_ms avg=2.6069694470303753 fps=337.6735376065386 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.31536673333333337 min=0.289125 max=0.45425 gpu_ms avg=0.06189999597457548 fps=3170.9114954208862 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Run 3:
+
+```text
+clear target=1280x880 frames=30 wall_ms avg=0.31142773333333335 gpu_ms avg=0.007254166606192787 fps=3211.017815583112
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.2080013 min=1.891041 max=3.430833 gpu_ms avg=1.8185166700277478 fps=452.8982840725683 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=2.9511042 min=2.625 max=4.18575 gpu_ms avg=2.6021027782311044 fps=338.8562152430944 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.29696796666666664 min=0.276083 max=0.473416 gpu_ms avg=0.06066111188071469 fps=3367.366558839848 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Run 4:
+
+```text
+clear target=1280x880 frames=30 wall_ms avg=0.27513883333333333 gpu_ms avg=0.007354171248152852 fps=3634.528750031045
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.3268818999999996 min=1.918209 max=3.9995 gpu_ms avg=1.9015569453282903 fps=429.75967108601435 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=3.0222763 min=2.656042 max=4.437667 gpu_ms avg=2.626693060544009 fps=330.87643244265917 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.37109729999999996 min=0.280875 max=2.188417 gpu_ms avg=0.11322222417220473 fps=2694.711063648267 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Release gate test (`blood test . --release -k "release bench" --show-output`):
+
+```text
+gpu3d.release bench: 200k/280k points and a 51k-triangle textured mesh hold 30 fps (depth 0, Direct) release
+  pass cases=1
+gpu3d bench (release) — offscreen headless Metal, target 1280x880
+clear target=1280x880 frames=30 wall_ms avg=0.39940406666666667 gpu_ms avg=0.06939027613649766 fps=2503.7301406211686
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.2958847666666666 min=1.928625 max=4.026625 gpu_ms avg=1.8307902830808114 fps=435.561929988269 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=3.0189236 min=2.633375 max=4.66675 gpu_ms avg=2.6489250032075993 fps=331.2438910345396 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.30564583333333334 min=0.255583 max=0.483375 gpu_ms avg=0.06110000152451297 fps=3271.7606161815825 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+```
+
+## v0.1.0 results (four release runs — retained for comparison)
 
 | Scene | wall ms avg (min–max) | GPU ms avg | fps (wall) | Gate ≥ 30 fps |
 | --- | --- | --- | --- | --- |
@@ -64,7 +141,7 @@ blood test . --release -k "release bench" --show-output
 
 All runs: `gate: PASS (all scenes >= 30 fps wall at 1280x880)`.
 
-### Raw output
+### Raw output (v0.1.0)
 
 Run 1 (`blood run --release gpu3d.main -- --bench`):
 
@@ -135,6 +212,7 @@ ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
 
 ## Gate
 
-**PASS** — 200k points ≈ 356–451 fps, 280k points ≈ 313–339 fps, 51.2k-tri
-textured mesh ≈ 2.7–3.2k fps wall at 1280×880; all well above the 30 fps
-interactive target.
+**PASS** — v0.2.0 (round soft point sprites): 200k points ≈ 342–453 fps, 280k
+points ≈ 317–339 fps, 51.2k-tri textured mesh ≈ 2.65–3.37k fps wall at
+1280×880; all well above the 30 fps interactive target. v0.1.0 baseline was
+356–451 / 313–339 fps (same band).
