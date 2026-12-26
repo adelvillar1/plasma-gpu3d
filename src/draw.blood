@@ -115,6 +115,31 @@ pub struct MeshOpts {
     /// has no effect when no AO was computed on the target, so v0.7 output is
     /// byte-identical (the sun/emissive terms are never scaled by AO).
     pub ao: bool
+    /// Alpha-cutout test (v0.10.0). When `true`, the lit-mesh fragment shader
+    /// samples the albedo texture (RGBA) and calls `discard_fragment()` when
+    /// the sampled **texture alpha** (`albedo.a`, straight linear alpha) is
+    /// below `alpha_cutoff`. The comparison uses the raw sampled alpha, not
+    /// `MeshOpts.alpha` and not `tint` (which has no alpha). Blending stays
+    /// disabled unless `blend_alpha` is also set (opaque-with-cutout is the
+    /// recommended card material). `.None` albedo binds 1×1 white (alpha 1)
+    /// so it never discards. Default `false` (v0.1–v0.9 path unchanged).
+    pub alpha_test: bool
+    /// Alpha-test threshold in `[0, 1]` (default `0.5`): fragments with
+    /// sampled linear texture alpha `< alpha_cutoff` are discarded when
+    /// `alpha_test` is `true` (the same cutoff and discard apply in
+    /// `ShadowMap.draw_mesh` and `RenderTarget.draw_mesh_depth`). Must be
+    /// finite and in `[0, 1]`; invalid values fail `.BadInput` before any GPU
+    /// work in all three draw paths. Default `0.5`.
+    pub alpha_cutoff: f32
+    /// Render both faces of the mesh (v0.10.0). When `true`, the cull mode is
+    /// `none` for this draw (even if `cull_back` is `true`) and back-facing
+    /// fragments negate the shading normal (via `[[front_facing]]`), so a
+    /// flat card is visible and lit from both sides. The flip is gated on
+    /// this flag so `double_sided = false` keeps the v0.9 back-face shading
+    /// byte-identical (including `cull_back = false` draws). The same flag
+    /// disables culling for `ShadowMap.draw_mesh` and
+    /// `RenderTarget.draw_mesh_depth`. Default `false`.
+    pub double_sided: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -200,7 +225,18 @@ pub fn MeshOpts.default() -> MeshOpts {
         cast_shadow: false,
         receive_shadow: true,
         ao: false,
+        alpha_test: false,
+        alpha_cutoff: 0.5,
+        double_sided: false,
     }
+}
+
+/// True when `cutoff` is a valid alpha-test threshold (v0.10.0): finite and
+/// in `[0, 1]` (NaN fails both comparisons). `MeshOpts.alpha_cutoff` defaults
+/// to `0.5`; the three cutout-aware draw paths reject invalid values with
+/// `.BadInput` before any GPU work.
+pub fn alpha_cutoff_valid(cutoff: f32) -> bool {
+    cutoff >= 0.0 && cutoff <= 1.0
 }
 
 /// Blend mode for `rt.draw_textured_quad(...)`.
@@ -327,6 +363,14 @@ pub fn RenderTarget.draw_points(
 /// `color = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`
 /// `alpha = albedo.a * alpha`
 ///
+/// **v0.10.0 cutout / double-sided:** when `alpha_test` is `true` the fragment
+/// is discarded when the sampled albedo texture alpha (`albedo.a`, straight
+/// linear alpha) is `< alpha_cutoff` — an opaque-with-cutout material (blend
+/// stays disabled unless `blend_alpha` is set). When `double_sided` is `true`
+/// the draw is not back-face culled regardless of `cull_back`, and
+/// back-facing fragments negate their shading normal so both faces of a card
+/// light correctly.
+///
 /// With `fog` `.Some`: the fade factor `smoothstep(near, far, eye_dist)` is
 /// applied after lighting (`pre_light = false`, v0.4.0) or — with
 /// `Fog.pre_light` (v0.5.0, the Three.js `applyAerialFade` order) — to the
@@ -346,6 +390,9 @@ pub fn RenderTarget.draw_mesh(
     let aspect = rt.w.to_f32() / rt.h.to_f32()
     let vp = cam.view_projection(aspect)
     let view = cam.view()
+    if !alpha_cutoff_valid(opts.alpha_cutoff) {
+        fail .BadInput
+    }
     let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
         .Some(nm) => nm
         .None => fail .BadInput
@@ -413,7 +460,18 @@ pub fn RenderTarget.draw_mesh(
         + (if opts.depth_test { 2u64 } else { 0u64 })
         + (if opts.blend_alpha { 4u64 } else { 0u64 })
         + (if opts.ao { 8u64 } else { 0u64 })
-    let rc = GpuMetal.gpu3d_draw_mesh(rt.ctx.handle, rt.id, mesh.id, albedo_id, emissive_id, uniforms.view_of(), flags)
+        + (if opts.alpha_test { 16u64 } else { 0u64 })
+        + (if opts.double_sided { 32u64 } else { 0u64 })
+    let rc = GpuMetal.gpu3d_draw_mesh(
+        rt.ctx.handle,
+        rt.id,
+        mesh.id,
+        albedo_id,
+        emissive_id,
+        uniforms.view_of(),
+        flags,
+        opts.alpha_cutoff,
+    )
     if rc < 0i64 {
         fail map_error(rc)
     }

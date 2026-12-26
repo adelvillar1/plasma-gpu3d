@@ -65,6 +65,71 @@ blood run --release gpu3d.main -- --bench
 blood test . --release -k "release bench" --show-output
 ```
 
+## v0.10.0 results — cutout + double-sided material (gate bench unchanged; cutout card probe)
+
+v0.10.0 adds `MeshOpts.alpha_test`/`alpha_cutoff`/`double_sided` (per-draw
+float4 at fragment buffer 2; no change to the 124-float uniform block, the
+bench scenes' textures are opaque with `alpha_test = false`, so the shader
+takes the same path plus one uniform branch skip). The gated bench scenes are
+unchanged; fresh workspace copy, release build, 30 frames + 3 warm-up, Apple M4
+/ macOS 27.2.1 / Blood 0.0.19, run 2026-12-26:
+
+| Scene | wall ms avg | GPU ms avg | fps (wall) | Gate ≥ 30 fps |
+| --- | --- | --- | --- | --- |
+| clear | 0.36 | 0.11 | 2746 | PASS |
+| points 200k | 2.50 | 2.10 | 401 | PASS |
+| points 280k | 3.07 | 2.67 | 326 | PASS |
+| mesh (51,200 tris) | 0.33 | 0.09 | 3020 | PASS |
+| hdr_post post_only (4× MSAA) | 0.94 | 0.56 | 1063 | PASS |
+| hdr_post scene+post | 1.48 | 0.78 | 678 | PASS |
+| ao_prepass | 0.32 | 0.04 | 3146 | PASS |
+| ao_pass | 0.84 | 0.40 | 1197 | PASS |
+| ao_forward | 0.40 | 0.09 | 2480 | PASS |
+| ao_scene prepass+ao+forward | 1.42 | 0.48 | 704 | PASS |
+
+### Raw output (v0.10.0, fresh workspace copy)
+
+```text
+gpu3d bench (release) — offscreen headless Metal, target 1280x880
+clear target=1280x880 frames=30 wall_ms avg=0.36410406666666667 gpu_ms avg=0.10743471599804859 fps=2746.467539225507
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.49605 min=1.9325 max=5.856125 gpu_ms avg=2.1000430531178913 fps=400.63300014022155 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=3.0653346333333333 min=2.633375 max=4.526416 gpu_ms avg=2.6654444402083755 fps=326.22865677558053 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.3311722666666667 min=0.298875 max=0.602208 gpu_ms avg=0.08684860658831894 fps=3019.576518484639 gate_30fps=true
+hdr_post post_only hdr=1280x880 msaa=4 bloom=0.55/0.8/0.85 frames=30 wall_ms avg=0.9408387666666667 gpu_ms avg=0.5601388887347033 fps=1062.8813729082804 gate_30fps=true
+hdr_post scene+post hdr=1280x880 msaa=4 tris=32768 points=1024 frames=30 wall_ms avg=1.4759528000000002 gpu_ms avg=0.7838055627265325 fps=677.5284412889083 gate_30fps=true
+ao_prepass target=1280x880 meshes=2 frames=30 wall_ms avg=0.3178153333333333 gpu_ms avg=0.038606947055086493 fps=3146.4812899734234 gate_30fps=true
+ao_pass target=1280x880 ao=640x440 samples=12 frames=30 wall_ms avg=0.8356805333333334 gpu_ms avg=0.39941805686491233 fps=1196.629525413539 gate_30fps=true
+ao_forward target=1280x880 meshes=2 frames=30 wall_ms avg=0.4032889333333333 gpu_ms avg=0.08888889569789171 fps=2479.6118052003744 gate_30fps=true
+ao_scene prepass+ao+forward target=1280x880 frames=30 ao_diff_px=13177 wall_ms avg=1.4195263 gpu_ms avg=0.47624167636968195 fps=704.4603541336289 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+### Cutout cards vs opaque cost (scratch release probe, not in the gate)
+
+Probe (temporary `tests/tmp_cutout_bench.blood`, removed after recording): one
+mesh of 576 overlapping world-space card quads (1,152 tris, 0.9-unit cards
+spread over x ±3.5, y ±2.3, z ±1.5), drawn from `Camera (0,0,4.2) → origin`,
+fov 0.9, into 1280×880 with a 256×256 sRGB albedo whose alpha is an 8 px
+checker (50 % discard), sun `(0.4,0.6,0.7)` white, ambient `(0.12,0.12,0.15)`;
+30 measured frames + 3 warm-up, release build. Same mesh/texture with
+`alpha_test = false` (opaque) vs `alpha_test = true, alpha_cutoff = 0.5`
+(cutout). Raw lines from two of five runs:
+
+```text
+TMPCUTOUT opaque cards=576 tris=1152 target=1280x880 frames=30 wall_ms avg=1.6319236666666666 min=1.295375 max=7.005042 gpu_ms avg=1.0549513875351597 fps=612.7737592301601
+TMPCUTOUT cutout cards=576 tris=1152 target=1280x880 frames=30 wall_ms avg=1.828375 min=1.011958 max=5.66125 gpu_ms avg=1.0568041606650997 fps=546.9337526492103
+TMPCUTOUT opaque cards=576 tris=1152 target=1280x880 frames=30 wall_ms avg=0.8651027333333333 min=0.598959 max=1.831083 gpu_ms avg=0.4163861138901363 fps=1155.9320777393607
+TMPCUTOUT cutout cards=576 tris=1152 target=1280x880 frames=30 wall_ms avg=1.0592833333333334 min=0.762917 max=3.134291 gpu_ms avg=0.6699083372950554 fps=944.0344887266548
+```
+
+Across five runs: opaque GPU 0.42–1.05 ms / wall 0.87–1.63 ms, cutout GPU
+0.31–0.67 ms / wall 0.72–1.83 ms (all >540 fps wall). The difference is within
+this machine's run-to-run noise — alpha-tested cards pay one sampled-alpha
+compare + discard branch (and skip lighting for discarded fragments) but the
+scene is fill/overdraw bound; budget cutout cards like opaque textured meshes
+at the same fill rate (per-draw cost is one extra `setFragmentBytes` float4 and
+a distinct cached pipeline per flag combination).
+
 ## v0.9.0 results — point model + cylindrical spin (bench unchanged)
 
 v0.9.0 adds `PointOpts.model` and `PointOpts.cyl_spin` to the point vertex

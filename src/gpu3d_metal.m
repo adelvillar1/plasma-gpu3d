@@ -390,8 +390,14 @@ static NSString *const kG3DMslSource =
     "    }\n"
     "    return lit / 9.0;\n"
     "}\n"
+    "// v0.10.0 alpha-cutout + double-sided mesh material: buffer(2) float4 mf =\n"
+    "// [alpha_test, alpha_cutoff, double_sided, 0]. alpha_test discards fragments\n"
+    "// whose sampled albedo texture alpha (linear/straight) is below alpha_cutoff;\n"
+    "// double_sided negates the shading normal on back-facing fragments.\n"
     "fragment float4 g3d_mesh_fs(G3DMeshOut in [[stage_in]],\n"
+    "                            bool is_front [[front_facing]],\n"
     "                            constant G3DMeshUniforms &u [[buffer(1)]],\n"
+    "                            constant float4 &mf [[buffer(2)]],\n"
     "                            texture2d<float> albedo_tex [[texture(0)]],\n"
     "                            texture2d<float> emissive_tex [[texture(1)]],\n"
     "                            texture2d<float> shadow_tex [[texture(2)]],\n"
@@ -400,6 +406,7 @@ static NSString *const kG3DMslSource =
     "                            sampler shadow_samp [[sampler(1)]],\n"
     "                            sampler ao_samp [[sampler(2)]]) {\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
+    "    if (mf.x > 0.5 && albedo.a < mf.y) { discard_fragment(); }\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
     "    bool has_fog = u.fog_params.y > 0.5;\n"
     "    bool pre_light = u.fog_params.z > 0.5;\n"
@@ -421,6 +428,7 @@ static NSString *const kG3DMslSource =
     "    albedo.rgb *= u.tint.rgb;\n"
     "    float nl2 = dot(in.nrm, in.nrm);\n"
     "    float3 n = in.nrm * rsqrt(max(nl2, 1e-12));\n"
+    "    if (mf.z > 0.5 && !is_front) { n = -n; }\n"
     "    float sl2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);\n"
     "    float3 l = u.sun_dir.xyz * rsqrt(max(sl2, 1e-12));\n"
     "    float ndl = max(dot(n, l), 0.0);\n"
@@ -456,9 +464,10 @@ static NSString *const kG3DMslSource =
     "    }\n"
     "    return float4(outc, alpha);\n"
     "}\n"
-    "// ---- directional shadow-map depth pass (v0.6.0) ----\n"
+    "// ---- directional shadow-map depth pass (v0.6.0; v0.10.0 cutout/double-sided) ----\n"
     "struct G3DShadowOut {\n"
     "    float4 pos [[position]];\n"
+    "    float2 uv;\n"
     "};\n"
     "vertex G3DShadowOut g3d_shadow_vs(uint vid [[vertex_id]],\n"
     "                                  device const float *verts [[buffer(0)]],\n"
@@ -468,7 +477,20 @@ static NSString *const kG3DMslSource =
     "    float4 world = u.model * float4(p, 1.0);\n"
     "    G3DShadowOut o;\n"
     "    o.pos = u.light_view_proj * world;\n"
+    "    o.uv = float2(verts[b + 6u], verts[b + 7u]);\n"
     "    return o;\n"
+    "}\n"
+    "// v0.10.0 cutout depth fragment: buffer(2) float4 mf = [alpha_test, cutoff, double_sided, 0].\n"
+    "// Double-sided culling is set on the encoder; alpha_test samples albedo at\n"
+    "// texture(0) and discards below cutoff so cutout cards cast cutout shadows.\n"
+    "fragment void g3d_shadow_fs(G3DShadowOut in [[stage_in]],\n"
+    "                            constant float4 &mf [[buffer(2)]],\n"
+    "                            texture2d<float> albedo_tex [[texture(0)]],\n"
+    "                            sampler samp [[sampler(0)]]) {\n"
+    "    if (mf.x > 0.5) {\n"
+    "        float4 albedo = albedo_tex.sample(samp, in.uv);\n"
+    "        if (albedo.a < mf.y) { discard_fragment(); }\n"
+    "    }\n"
     "}\n"
     "\n"
     "// ---- affine textured quad (screen-space pixel rect from a 2x3 transform) ----\n"
@@ -606,8 +628,8 @@ static NSString *const kG3DMslSource =
     "    return float4(col, alpha);\n"
     "}\n"
     "\n"
-    "// ---- v0.8.0 depth pre-pass (depth-only mesh draw, colour writes masked) ----\n"
-    "struct G3DDepthOut { float4 pos [[position]]; };\n"
+    "// ---- v0.8.0 depth pre-pass (depth-only mesh draw, colour writes masked); v0.10.0 cutout ----\n"
+    "struct G3DDepthOut { float4 pos [[position]]; float2 uv; };\n"
     "struct G3DDepthU { float4x4 model; float4x4 view_proj; };\n"
     "vertex G3DDepthOut g3d_depth_vs(uint vid [[vertex_id]],\n"
     "                                device const float *verts [[buffer(0)]],\n"
@@ -616,9 +638,22 @@ static NSString *const kG3DMslSource =
     "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
     "    G3DDepthOut o;\n"
     "    o.pos = u.view_proj * (u.model * float4(p, 1.0));\n"
+    "    o.uv = float2(verts[b + 6u], verts[b + 7u]);\n"
     "    return o;\n"
     "}\n"
-    "fragment float4 g3d_depth_fs() { return float4(0.0); }\n"
+    "// v0.10.0: cutout depth fragment matching the forward alpha test (buffer(2)\n"
+    "// mf = [alpha_test, alpha_cutoff, double_sided, 0]); double-sided culling is\n"
+    "// set on the encoder. Default mf.x = 0 skips the sample and keeps v0.8 depth.\n"
+    "fragment float4 g3d_depth_fs(G3DDepthOut in [[stage_in]],\n"
+    "                             constant float4 &mf [[buffer(2)]],\n"
+    "                             texture2d<float> albedo_tex [[texture(0)]],\n"
+    "                             sampler samp [[sampler(0)]]) {\n"
+    "    if (mf.x > 0.5) {\n"
+    "        float4 albedo = albedo_tex.sample(samp, in.uv);\n"
+    "        if (albedo.a < mf.y) { discard_fragment(); }\n"
+    "    }\n"
+    "    return float4(0.0);\n"
+    "}\n"
     "\n"
     "// ---- v0.8.0 SSAO: half-res hemisphere AO from depth, 4x4 bilateral blur,\n"
     "// full-res apply (background depth -> AO 1). Port of the Phase 0b spike. ----\n"
@@ -804,8 +839,14 @@ static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_
     return g3d_finish_pso(c, key, pd);
 }
 
-static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL blend_alpha, uint32_t samples) {
-    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%u", fmt_kind, blend_alpha ? 1 : 0, samples];
+static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL blend_alpha,
+                                             uint32_t samples, BOOL alpha_test, BOOL double_sided) {
+    // v0.10.0: the cutout/double-sided flags are part of the cache key so a
+    // material never reuses a stale pipeline (the fragment shader also reads
+    // them from float4 mf at buffer(2); cull mode is encoder state).
+    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%u",
+                     fmt_kind, blend_alpha ? 1 : 0, alpha_test ? 1 : 0,
+                     double_sided ? 1 : 0, samples];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = g3d_library(c);
@@ -899,17 +940,18 @@ static id<MTLRenderPipelineState> g3d_quad4_pso(G3DContextObj *c, uint32_t fmt_k
     return g3d_finish_pso(c, key, pd);
 }
 
-static id<MTLRenderPipelineState> g3d_shadow_pso(G3DContextObj *c) {
-    NSString *key = @"shadow";
+static id<MTLRenderPipelineState> g3d_shadow_pso(G3DContextObj *c, BOOL alpha_test, BOOL double_sided) {
+    // v0.10.0: cutout/double-sided shadow variants get their own cache entries.
+    NSString *key = [NSString stringWithFormat:@"shadow:%d:%d", alpha_test ? 1 : 0, double_sided ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = g3d_library(c);
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     pd.vertexFunction = [lib newFunctionWithName:@"g3d_shadow_vs"];
-    pd.fragmentFunction = nil;
-    if (!pd.vertexFunction) {
-        fprintf(stderr, "gpu3d: shadow shader function missing\n");
+    pd.fragmentFunction = [lib newFunctionWithName:@"g3d_shadow_fs"];
+    if (!pd.vertexFunction || !pd.fragmentFunction) {
+        fprintf(stderr, "gpu3d: shadow shader functions missing\n");
         return nil;
     }
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -1013,8 +1055,11 @@ static id<MTLRenderPipelineState> g3d_ao_apply_pso(G3DContextObj *c) {
 }
 
 // v0.8.0 depth pre-pass pipeline: mesh vertex layout, depth-only, colour writes masked.
-static id<MTLRenderPipelineState> g3d_depth_pso(G3DContextObj *c, uint32_t fmt_kind, uint32_t samples) {
-    NSString *key = [NSString stringWithFormat:@"depth:%u:%u", fmt_kind, samples];
+static id<MTLRenderPipelineState> g3d_depth_pso(G3DContextObj *c, uint32_t fmt_kind, uint32_t samples,
+                                               BOOL alpha_test, BOOL double_sided) {
+    // v0.10.0: cutout/double-sided depth pre-pass variants join the cache key.
+    NSString *key = [NSString stringWithFormat:@"depth:%u:%u:%d:%d",
+                     fmt_kind, samples, alpha_test ? 1 : 0, double_sided ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = g3d_library(c);
@@ -1634,7 +1679,7 @@ int64_t gpu3d_draw_points(uint64_t ch, uint64_t tid, uint64_t pid, const float *
 }
 
 int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id, uint64_t emissive_id,
-                        const float *u, size_t u_n, uint64_t flags) {
+                        const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     int64_t err = G3D_OK;
@@ -1644,6 +1689,7 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
     if (!u || u_n < 124u) return G3D_E_INPUT;
+    if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
     if (albedo_id == 0) {
@@ -1674,6 +1720,8 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     BOOL blend_alpha = (flags & 4u) != 0;
     BOOL cull_back = (flags & 1u) != 0;
     BOOL ao_flag = (flags & 8u) != 0;
+    BOOL alpha_test = (flags & 16u) != 0;
+    BOOL double_sided = (flags & 32u) != 0;
     BOOL use_ao = ao_flag && t->ao != nil && t->ao->ao_full != nil
         && t->ao->w == t->w && t->ao->h == t->h && t->ao->strength > 0.0f;
     // v0.8.0: fill the reserved mesh uniform slot params.z (index 82) with the
@@ -1681,16 +1729,19 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     float uu[124];
     memcpy(uu, u, 124u * sizeof(float));
     uu[82] = use_ao ? t->ao->strength : 0.0f;
-    id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples);
+    id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples, alpha_test, double_sided);
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
     [t->enc setDepthStencilState:g3d_depth_state(c, depth_test)];
-    [t->enc setCullMode:cull_back ? MTLCullModeBack : MTLCullModeNone];
+    // v0.10.0: double_sided disables culling even when cull_back is set.
+    [t->enc setCullMode:(double_sided || !cull_back) ? MTLCullModeNone : MTLCullModeBack];
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
     [t->enc setVertexBytes:uu length:496 atIndex:1];
     [t->enc setFragmentBytes:uu length:496 atIndex:1];
+    float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
+    [t->enc setFragmentBytes:mf length:16 atIndex:2];
     [t->enc setFragmentTexture:albedo atIndex:0];
     [t->enc setFragmentTexture:emissive atIndex:1];
     // v0.6.0: shadow map at texture(2) + nearest clamp sampler at sampler(1).
@@ -1878,7 +1929,8 @@ int64_t gpu3d_shadow_begin(uint64_t ch, uint64_t sid) {
     }
 }
 
-int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, const float *u, size_t u_n, uint64_t cull) {
+int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t albedo_id,
+                          const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     id so = g3d_obj_get(c, sid);
@@ -1889,14 +1941,37 @@ int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, const float *
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
     if (!u || u_n < 124u) return G3D_E_INPUT;
-    id<MTLRenderPipelineState> pso = g3d_shadow_pso(c);
+    if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
+    id<MTLTexture> albedo = nil;
+    BOOL albedo_wrap = NO;
+    if (albedo_id == 0) {
+        albedo = g3d_white_tex(c);
+    } else {
+        id ao = g3d_obj_get(c, albedo_id);
+        if ([ao isKindOfClass:[G3DTextureObj class]]) {
+            albedo = ((G3DTextureObj *)ao)->tex;
+            albedo_wrap = ((G3DTextureObj *)ao)->wrap != 0u;
+        }
+    }
+    if (!albedo) return G3D_E_HANDLE;
+    id<MTLSamplerState> samp = albedo_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    if (!samp) return G3D_E_ALLOC;
+    BOOL cull = (flags & 1u) != 0;
+    BOOL alpha_test = (flags & 16u) != 0;
+    BOOL double_sided = (flags & 32u) != 0;
+    id<MTLRenderPipelineState> pso = g3d_shadow_pso(c, alpha_test, double_sided);
     if (!pso) return G3D_E_PIPELINE;
     [s->enc setRenderPipelineState:pso];
     [s->enc setDepthStencilState:g3d_depth_state(c, YES)];
-    [s->enc setCullMode:cull != 0 ? MTLCullModeBack : MTLCullModeNone];
+    // v0.10.0: double_sided casts from both faces (no culling).
+    [s->enc setCullMode:(double_sided || !cull) ? MTLCullModeNone : MTLCullModeBack];
     [s->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [s->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
     [s->enc setVertexBytes:u length:496 atIndex:1];
+    float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
+    [s->enc setFragmentBytes:mf length:16 atIndex:2];
+    [s->enc setFragmentTexture:albedo atIndex:0];
+    [s->enc setFragmentSamplerState:samp atIndex:0];
     [s->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
                         indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
     return G3D_OK;
@@ -2283,8 +2358,11 @@ int64_t gpu3d_post_process(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t
 // --- v0.8.0 depth pre-pass + SSAO ------------------------------------------------------------
 
 // Depth-only mesh draw into the open frame's depth buffer (colour writes masked).
-int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, const float *model, size_t model_n,
-                              const float *vp, size_t vp_n, uint64_t cull, uint64_t depth_test) {
+// v0.10.0: optional alpha-cutout discard and double-sided (no cull) depth writes,
+// sharing MeshOpts.alpha_cutoff and the albedo texture with the forward pass.
+int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id,
+                              const float *model, size_t model_n,
+                              const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     int64_t err = G3D_OK;
@@ -2294,17 +2372,40 @@ int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, const flo
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
     if (!model || model_n < 16u || !vp || vp_n < 16u) return G3D_E_INPUT;
-    id<MTLRenderPipelineState> pso = g3d_depth_pso(c, t->fmt_kind, t->samples);
+    if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
+    id<MTLTexture> albedo = nil;
+    BOOL albedo_wrap = NO;
+    if (albedo_id == 0) {
+        albedo = g3d_white_tex(c);
+    } else {
+        id ao = g3d_obj_get(c, albedo_id);
+        if ([ao isKindOfClass:[G3DTextureObj class]]) {
+            albedo = ((G3DTextureObj *)ao)->tex;
+            albedo_wrap = ((G3DTextureObj *)ao)->wrap != 0u;
+        }
+    }
+    if (!albedo) return G3D_E_HANDLE;
+    id<MTLSamplerState> samp = albedo_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    if (!samp) return G3D_E_ALLOC;
+    BOOL cull = (flags & 1u) != 0;
+    BOOL depth_test = (flags & 2u) != 0;
+    BOOL alpha_test = (flags & 16u) != 0;
+    BOOL double_sided = (flags & 32u) != 0;
+    id<MTLRenderPipelineState> pso = g3d_depth_pso(c, t->fmt_kind, t->samples, alpha_test, double_sided);
     if (!pso) return G3D_E_PIPELINE;
     float du[32];
     memcpy(du, model, 16u * sizeof(float));
     memcpy(du + 16, vp, 16u * sizeof(float));
     [t->enc setRenderPipelineState:pso];
-    [t->enc setDepthStencilState:g3d_depth_state(c, depth_test != 0 ? YES : NO)];
-    [t->enc setCullMode:cull != 0 ? MTLCullModeBack : MTLCullModeNone];
+    [t->enc setDepthStencilState:g3d_depth_state(c, depth_test ? YES : NO)];
+    [t->enc setCullMode:(double_sided || !cull) ? MTLCullModeNone : MTLCullModeBack];
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
     [t->enc setVertexBytes:du length:128 atIndex:1];
+    float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
+    [t->enc setFragmentBytes:mf length:16 atIndex:2];
+    [t->enc setFragmentTexture:albedo atIndex:0];
+    [t->enc setFragmentSamplerState:samp atIndex:0];
     [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
                         indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
     return G3D_OK;

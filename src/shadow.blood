@@ -142,12 +142,17 @@ pub fn ShadowMap.begin(sm: ShadowMap, ctx: GpuContext) -> () needs { gpu3d.GpuMe
     }
 }
 
-/// Draws `mesh` into the open shadow depth pass using `opts.model` and
-/// `opts.cull_back` (front faces CCW; back faces culled when `cull_back`).
-/// Depth-only: albedo/emissive/lighting/fog fields are ignored, and the draw
-/// is skipped entirely unless `opts.cast_shadow` is `true` (default `false`).
+/// Draws `mesh` into the open shadow depth pass using `opts.model`,
+/// `opts.cull_back` and the cutout/double-sided flags (front faces CCW; back
+/// faces culled when `cull_back` and not `double_sided`). Depth-only:
+/// lighting/fog/emissive fields are ignored, and the draw is skipped entirely
+/// unless `opts.cast_shadow` is `true` (default `false`). When `opts.alpha_test`
+/// is true the shadow fragment stage samples `opts.albedo` (1×1 white when
+/// `.None`) and discards texels below `opts.alpha_cutoff`, so cutout cards cast
+/// cutout shadows; `double_sided` casts from both faces (no culling).
 /// Fails `.FrameState` without an open shadow pass, `.BadInput` for a
-/// singular model matrix, `.BadHandle` for a stale mesh/shadow map.
+/// singular model matrix or invalid `alpha_cutoff`, `.BadHandle` for a stale
+/// mesh/shadow map/albedo texture.
 pub fn ShadowMap.draw_mesh(
     sm: ShadowMap,
     ctx: GpuContext,
@@ -157,9 +162,16 @@ pub fn ShadowMap.draw_mesh(
     if !opts.cast_shadow {
         return
     }
+    if !alpha_cutoff_valid(opts.alpha_cutoff) {
+        fail .BadInput
+    }
     let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
         .Some(nm) => nm
         .None => fail .BadInput
+    }
+    let albedo_id: u64 = match opts.albedo {
+        .Some(t) => t.id
+        .None => 0u64
     }
     let zero3: [f32; 3] = [0.0, 0.0, 0.0]
     let one3: [f32; 3] = [1.0, 1.0, 1.0]
@@ -179,8 +191,11 @@ pub fn ShadowMap.draw_mesh(
         1.0,
         .Some(sm.cfg),
     )
-    let cull: u64 = if opts.cull_back { 1u64 } else { 0u64 }
-    let rc = GpuMetal.gpu3d_shadow_draw(ctx.handle, sm.id, mesh.id, uniforms.view_of(), cull)
+    let flags: u64 =
+        (if opts.cull_back { 1u64 } else { 0u64 })
+        + (if opts.alpha_test { 16u64 } else { 0u64 })
+        + (if opts.double_sided { 32u64 } else { 0u64 })
+    let rc = GpuMetal.gpu3d_shadow_draw(ctx.handle, sm.id, mesh.id, albedo_id, uniforms.view_of(), flags, opts.alpha_cutoff)
     if rc < 0i64 {
         fail map_error(rc)
     }

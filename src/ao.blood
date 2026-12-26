@@ -224,10 +224,18 @@ pub fn RenderTarget.set_ao(rt: RenderTarget, ao: Option<AoPass>) -> () needs { g
 /// depth in the forward pass so the AO depth buffer matches the visible
 /// surfaces.
 ///
+/// **v0.10.0 cutout / double-sided:** when `opts.alpha_test` is true the depth
+/// fragment stage samples `opts.albedo` (1×1 white when `.None`) and discards
+/// texels below `opts.alpha_cutoff`, so foliage/cutout cards occlude the AO
+/// depth buffer only where their texture is opaque (matching the forward
+/// pass); `opts.double_sided` disables culling for the pre-pass too. Both
+/// defaults are false, leaving the v0.8 depth pre-pass byte-identical.
+///
 /// Call inside `begin_frame` / `end_frame`: after `end_frame` commits the
 /// pre-pass depth, `AoPass.compute` reads it and the forward frame draws
-/// normally. Fails `.BadInput` for a singular model matrix, `.FrameState`
-/// without an open frame, `.BadHandle` for a stale mesh/target.
+/// normally. Fails `.BadInput` for a singular model matrix or invalid
+/// `alpha_cutoff`, `.FrameState` without an open frame, `.BadHandle` for a
+/// stale mesh/target/albedo texture.
 pub fn RenderTarget.draw_mesh_depth(
     rt: RenderTarget,
     mesh: Mesh,
@@ -237,18 +245,29 @@ pub fn RenderTarget.draw_mesh_depth(
     if geom.Mat4.normal_matrix(opts.model) is .None {
         fail .BadInput
     }
+    if !alpha_cutoff_valid(opts.alpha_cutoff) {
+        fail .BadInput
+    }
     let aspect = rt.w.to_f32() / rt.h.to_f32()
     let vp = cam.view_projection(aspect)
-    let cull: u64 = if opts.cull_back { 1u64 } else { 0u64 }
-    let depth_test: u64 = if opts.depth_test { 1u64 } else { 0u64 }
+    let albedo_id: u64 = match opts.albedo {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let flags: u64 =
+        (if opts.cull_back { 1u64 } else { 0u64 })
+        + (if opts.depth_test { 2u64 } else { 0u64 })
+        + (if opts.alpha_test { 16u64 } else { 0u64 })
+        + (if opts.double_sided { 32u64 } else { 0u64 })
     let rc = GpuMetal.gpu3d_draw_mesh_depth(
         rt.ctx.handle,
         rt.id,
         mesh.id,
+        albedo_id,
         opts.model.m,
         vp.m,
-        cull,
-        depth_test,
+        flags,
+        opts.alpha_cutoff,
     )
     if rc < 0i64 {
         fail map_error(rc)

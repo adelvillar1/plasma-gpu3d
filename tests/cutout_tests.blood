@@ -1,0 +1,1039 @@
+/// v0.10.0 cutout + double-sided mesh material tests: alpha-test discard,
+/// cutoff sweep, double-sided normal flip, cutout/double-sided shadow casting,
+/// cutout/double-sided AO depth pre-pass, pipeline cache flag separation,
+/// invalid-cutoff errors and v0.9.0 default-scene byte-identity hashes.
+namespace gpu3d
+
+priv fn ct_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn ct_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn ct_near(got: [u8; 4], r: u8, g: u8, b: u8, a: u8, tol: u64) -> bool {
+    ct_adiff(got[0], r) <= tol && ct_adiff(got[1], g) <= tol && ct_adiff(got[2], b) <= tol && ct_adiff(got[3], a) <= tol
+}
+
+/// Camera at (0, 0, dist) looking at the origin, fov 90, aspect 1.
+priv fn ct_cam_z(dist: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        std.f32.PI / 2.0,
+        0.1,
+        100.0,
+    )
+}
+
+/// Camera behind the quad at (0, 0, -dist) looking at the origin (sees back faces).
+priv fn ct_cam_back_z(dist: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, -dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        std.f32.PI / 2.0,
+        0.1,
+        100.0,
+    )
+}
+
+/// 4x1 white RGB texture with the four per-texel linear alpha bytes `alphas`
+/// (uploaded as RGBA8Unorm_sRGB: sRGB decode applies to RGB only, alpha is raw).
+priv fn ct_tex4(ctx: GpuContext, alphas: [u8; 4]) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(16u64)
+    for i in 0..4u64 {
+        v.push(255u8)
+        v.push(255u8)
+        v.push(255u8)
+        v.push(alphas[i])
+    }
+    ctx.texture(v.view_of(), 4u64, 1u64, true)?
+}
+
+/// Quad in the z plane with normal +Z; vertex order TL, BL, TR, BR; UV (0,0)
+/// at TL. Front face is CCW seen from +Z. `half` is half the edge length.
+priv fn ct_plane(ctx: GpuContext, z: f32, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Same quad as `ct_plane` with reversed winding, so its front face points
+/// -Z (back-facing to `ct_cam_z`).
+priv fn ct_plane_back(ctx: GpuContext, z: f32, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(-1.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(1u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Ground quad in the y = 0 plane, normal +Y, front CCW seen from above.
+priv fn ct_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Horizontal caster quad at height `y` spanning x in +-hx, z in +-hz with
+/// normal +Y and UV u along +X (0 at -hx, 1 at +hx), v along +Z. `flip = true`
+/// reverses the winding so the front face points down (-Y): it is back-facing
+/// to an overhead light.
+priv fn ct_hquad(
+    ctx: GpuContext,
+    y: f32,
+    hx: f32,
+    hz: f32,
+    flip: bool,
+) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-hx)
+    pos.push(y)
+    pos.push(-hz)
+    pos.push(-hx)
+    pos.push(y)
+    pos.push(hz)
+    pos.push(hx)
+    pos.push(y)
+    pos.push(-hz)
+    pos.push(hx)
+    pos.push(y)
+    pos.push(hz)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    if flip {
+        idx.push(0u32)
+        idx.push(2u32)
+        idx.push(1u32)
+        idx.push(1u32)
+        idx.push(2u32)
+        idx.push(3u32)
+    } else {
+        idx.push(0u32)
+        idx.push(1u32)
+        idx.push(2u32)
+        idx.push(1u32)
+        idx.push(3u32)
+        idx.push(2u32)
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// v0.9.0 test-scene pattern: 4x4 sRGB texel grid, opaque.
+priv fn ct_pattern4() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(64u64)
+    for j in 0..4u64 {
+        for i in 0..4u64 {
+            v.push((40u64 + 50u64 * i + 7u64 * j).to_u8())
+            v.push((30u64 + 11u64 * i + 55u64 * j).to_u8())
+            v.push((25u64 + 9u64 * i + 17u64 * j).to_u8())
+            v.push(255u8)
+        }
+    }
+    v
+}
+
+/// Orthographic light view-projection (same recipe as the shadow tests).
+priv fn ct_light_vp(
+    sun_dir: geom.Vec3,
+    focus: geom.Vec3,
+    half: f32,
+    dist: f64,
+    near: f32,
+    far: f32,
+) -> geom.Mat4 {
+    let d = sun_dir.normalize()
+    let eye = focus.add(d.scale(dist))
+    let up = if std.f64.abs(d.y) > 0.99 { geom.Vec3.new(0.0, 0.0, -1.0) } else { geom.Vec3.new(0.0, 1.0, 0.0) }
+    geom.Mat4.mul(ortho_projection(half, half, near, far), geom.Mat4.look_at(eye, focus, up))
+}
+
+/// Pixel at the projection of world point (x, y, z).
+priv fn ct_px_at_world(img: png.Image, cam: Camera, x: f64, y: f64, z: f64) -> [u8; 4] {
+    let aspect = img.w.to_f32() / img.h.to_f32()
+    let p = cam.project(aspect, img.w.to_f32(), img.h.to_f32(), geom.Vec3.new(x, y, z))
+    match p {
+        .Some(pp) => {
+            let fx = std.f64.floor(pp.0.to_f64())
+            let fy = std.f64.floor(pp.1.to_f64())
+            let cx = if fx < 0.0 { 0u64 } else if fx >= img.w.to_f64() { img.w - 1u64 } else { fx.to_u64() }
+            let cy = if fy < 0.0 { 0u64 } else if fy >= img.h.to_f64() { img.h - 1u64 } else { fy.to_u64() }
+            ct_px(img, cx, cy)
+        }
+        .None => {
+            assert false
+            [0u8; 4]
+        }
+    }
+}
+
+/// Runs one shadow pass for `caster` with the given cutout/double-sided flags.
+priv fn ct_shadow_pass(
+    sm: ShadowMap,
+    ctx: GpuContext,
+    caster: Mesh,
+    albedo: Option<Texture>,
+    alpha_test: bool,
+    cutoff: f32,
+    double_sided: bool,
+    cull_back: bool,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    sm.begin(ctx)?
+    let co = MeshOpts.default()
+    co.cast_shadow = true
+    co.cull_back = cull_back
+    co.alpha_test = alpha_test
+    co.alpha_cutoff = cutoff
+    co.double_sided = double_sided
+    co.albedo = albedo
+    sm.draw_mesh(ctx, caster, co)?
+    sm.end(ctx)?
+}
+
+/// Renders only the ground with the shadow map bound and returns the readback.
+priv fn ct_ground_frame(
+    rt: RenderTarget,
+    cam: Camera,
+    ground: Mesh,
+    sun_dir: geom.Vec3,
+) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let og = MeshOpts.default()
+    og.sun_dir = sun_dir
+    og.sun_color = [1.0, 1.0, 1.0]
+    og.ambient = [0.05, 0.05, 0.05]
+    og.receive_shadow = true
+    og.cull_back = false
+    rt.draw_mesh(ground, cam, og)?
+    rt.end_frame()?
+    rt.readback_rgba8()?
+}
+
+test "v0.10.0 MeshOpts cutout defaults and alpha_cutoff validation" {
+    let o = MeshOpts.default()
+    assert !o.alpha_test
+    assert o.alpha_cutoff == 0.5
+    assert !o.double_sided
+    assert alpha_cutoff_valid(0.0)
+    assert alpha_cutoff_valid(0.25)
+    assert alpha_cutoff_valid(0.5)
+    assert alpha_cutoff_valid(1.0)
+    assert !alpha_cutoff_valid(-0.001)
+    assert !alpha_cutoff_valid(1.001)
+    assert !alpha_cutoff_valid(std.f32.NAN)
+    assert !alpha_cutoff_valid(std.f32.INFINITY)
+    assert !alpha_cutoff_valid(std.f32.NEG_INFINITY)
+}
+
+test "cutout alpha_test discards transparent texels and draws lit opaque texels" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let cam = ct_cam_z(2.0)
+        let mesh = ct_plane(ctx, 0.0, 2.0)?
+        let tex = ct_tex4(ctx, [0u8, 0u8, 255u8, 255u8])?
+
+        // alpha_test on: left half (alpha 0) stays clear black; right half
+        // (alpha 1) draws albedo(white) * sun 0.5 = linear 0.5 -> sRGB 188.
+        let o = MeshOpts.default()
+        o.albedo = .Some(tex)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [0.5, 0.5, 0.5]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.emissive = [0.0, 0.0, 0.0]
+        o.alpha_test = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        assert ct_near(ct_px(img, 2u64, 8u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert ct_near(ct_px(img, 6u64, 8u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert ct_near(ct_px(img, 13u64, 8u64), 188u8, 188u8, 188u8, 255u8, 1u64)
+        assert ct_near(ct_px(img, 10u64, 8u64), 188u8, 188u8, 188u8, 255u8, 1u64)
+
+        // alpha_test off: the same mesh/texture covers both halves (the alpha
+        // channel is stored in the target only; blending stays disabled).
+        let off = MeshOpts.default()
+        off.albedo = .Some(tex)
+        off.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        off.sun_color = [0.5, 0.5, 0.5]
+        off.ambient = [0.0, 0.0, 0.0]
+        off.emissive = [0.0, 0.0, 0.0]
+        off.alpha_test = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, off)?
+        rt.end_frame()?
+        let img_off = rt.readback_rgba8()?
+        // Unblended opaque write stores albedo.a in the target alpha: left
+        // texels have alpha 0 (RGB 188), right texels alpha 255 (RGB 188).
+        assert ct_near(ct_px(img_off, 2u64, 8u64), 188u8, 188u8, 188u8, 0u8, 1u64)
+        assert ct_near(ct_px(img_off, 13u64, 8u64), 188u8, 188u8, 188u8, 255u8, 1u64)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "alpha cutoff sweep: below cutoff discards, at or above cutoff draws" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(8u64, 8u64)?
+        let cam = ct_cam_z(2.0)
+        let mesh = ct_plane(ctx, 0.0, 2.0)?
+        // Texel alpha 77/255 = 0.30196 (raw linear alpha byte).
+        let tex = ct_tex4(ctx, [77u8, 77u8, 77u8, 77u8])?
+
+        // cutoff 0.5 > 0.302: discarded -> clear black.
+        let hi = MeshOpts.default()
+        hi.albedo = .Some(tex)
+        hi.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        hi.sun_color = [1.0, 1.0, 1.0]
+        hi.ambient = [0.0, 0.0, 0.0]
+        hi.alpha_test = true
+        hi.alpha_cutoff = 0.5
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, hi)?
+        rt.end_frame()?
+        let img_hi = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_hi, 4u64, 4u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // cutoff 0.2 < 0.302: kept -> white 255.
+        let lo = MeshOpts.default()
+        lo.albedo = .Some(tex)
+        lo.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        lo.sun_color = [1.0, 1.0, 1.0]
+        lo.ambient = [0.0, 0.0, 0.0]
+        lo.alpha_test = true
+        lo.alpha_cutoff = 0.2
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, lo)?
+        rt.end_frame()?
+        let img_lo = rt.readback_rgba8()?
+        // Opaque unblended write carries the texel alpha byte (77) to the target.
+        assert ct_near(ct_px(img_lo, 4u64, 4u64), 255u8, 255u8, 255u8, 77u8, 1u64)
+
+        // Boundary convention is strict `< cutoff`: 0.30 < 0.302 keeps,
+        // 0.31 > 0.302 discards.
+        let below = MeshOpts.default()
+        below.albedo = .Some(tex)
+        below.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        below.sun_color = [1.0, 1.0, 1.0]
+        below.ambient = [0.0, 0.0, 0.0]
+        below.alpha_test = true
+        below.alpha_cutoff = 0.30
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, below)?
+        rt.end_frame()?
+        let img_below = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_below, 4u64, 4u64), 255u8, 255u8, 255u8, 77u8, 1u64)
+
+        let above = MeshOpts.default()
+        above.albedo = .Some(tex)
+        above.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        above.sun_color = [1.0, 1.0, 1.0]
+        above.ambient = [0.0, 0.0, 0.0]
+        above.alpha_test = true
+        above.alpha_cutoff = 0.31
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, above)?
+        rt.end_frame()?
+        let img_above = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_above, 4u64, 4u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // Exact edge: alpha 255 -> 1.0 is not < cutoff 1.0, so it draws.
+        let edge_tex = ct_tex4(ctx, [255u8, 255u8, 255u8, 255u8])?
+        let edge = MeshOpts.default()
+        edge.albedo = .Some(edge_tex)
+        edge.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        edge.sun_color = [1.0, 1.0, 1.0]
+        edge.ambient = [0.0, 0.0, 0.0]
+        edge.alpha_test = true
+        edge.alpha_cutoff = 1.0
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, edge)?
+        rt.end_frame()?
+        let img_edge = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_edge, 4u64, 4u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "double_sided renders back faces and flips the shading normal" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let cam_f = ct_cam_z(2.0)
+        let cam_b = ct_cam_back_z(2.0)
+        let mesh = ct_plane(ctx, 0.0, 2.0)?
+        let white = ct_tex4(ctx, [255u8, 255u8, 255u8, 255u8])?
+        // Blue background so a drawn black face is distinguishable from culled.
+        let bg: [u8; 4] = [0u8, 0u8, srgb8_from_linear(0.25), 255u8]
+
+        // Front, default: visible white (sun +Z on +Z normal).
+        let f = MeshOpts.default()
+        f.albedo = .Some(white)
+        f.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        f.sun_color = [1.0, 1.0, 1.0]
+        f.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_f, f)?
+        rt.end_frame()?
+        let img_f = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_f, 8u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        // Back, default (cull_back true, double_sided false): culled -> background.
+        let b = MeshOpts.default()
+        b.albedo = .Some(white)
+        b.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        b.sun_color = [1.0, 1.0, 1.0]
+        b.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_b, b)?
+        rt.end_frame()?
+        let img_b = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_b, 8u64, 8u64), bg[0], bg[1], bg[2], bg[3], 1u64)
+
+        // Back, double_sided true, sun -Z: back face normal flips to -Z and is
+        // fully lit -> white.
+        let bd = MeshOpts.default()
+        bd.albedo = .Some(white)
+        bd.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        bd.sun_color = [1.0, 1.0, 1.0]
+        bd.ambient = [0.0, 0.0, 0.0]
+        bd.cull_back = true
+        bd.double_sided = true
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_b, bd)?
+        rt.end_frame()?
+        let img_bd = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_bd, 8u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        // Back, double_sided true, sun +Z: flipped normal (-Z) is now unlit ->
+        // black (drawn, not background), pinning the normal flip.
+        let bd2 = MeshOpts.default()
+        bd2.albedo = .Some(white)
+        bd2.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        bd2.sun_color = [1.0, 1.0, 1.0]
+        bd2.ambient = [0.0, 0.0, 0.0]
+        bd2.cull_back = true
+        bd2.double_sided = true
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_b, bd2)?
+        rt.end_frame()?
+        let img_bd2 = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_bd2, 8u64, 8u64), 0u8, 0u8, 0u8, 255u8, 1u64)
+
+        // Front, double_sided true, sun -Z: front normal stays +Z -> unlit black.
+        let fd = MeshOpts.default()
+        fd.albedo = .Some(white)
+        fd.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        fd.sun_color = [1.0, 1.0, 1.0]
+        fd.ambient = [0.0, 0.0, 0.0]
+        fd.cull_back = true
+        fd.double_sided = true
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_f, fd)?
+        rt.end_frame()?
+        let img_fd = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_fd, 8u64, 8u64), 0u8, 0u8, 0u8, 255u8, 1u64)
+
+        // Front, double_sided true, sun +Z: visible white.
+        let fd2 = MeshOpts.default()
+        fd2.albedo = .Some(white)
+        fd2.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        fd2.sun_color = [1.0, 1.0, 1.0]
+        fd2.ambient = [0.0, 0.0, 0.0]
+        fd2.cull_back = true
+        fd2.double_sided = true
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_f, fd2)?
+        rt.end_frame()?
+        let img_fd2 = rt.readback_rgba8()?
+        assert ct_near(ct_px(img_fd2, 8u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "cutout shadow casts only where the caster texture is opaque" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 3.0, 5.0),
+            geom.Vec3.new(0.0, 0.4, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            0.9,
+            0.1,
+            60.0
+        )
+        let ground = ct_ground(ctx, 6.0)?
+        let caster = ct_hquad(ctx, 1.3, 1.0, 0.5, false)?
+        let caster_flipped = ct_hquad(ctx, 1.3, 1.0, 0.5, true)?
+        let half_tex = ct_tex4(ctx, [0u8, 0u8, 255u8, 255u8])?
+        let opaque_tex = ct_tex4(ctx, [255u8, 255u8, 255u8, 255u8])?
+        let alpha77_tex = ct_tex4(ctx, [77u8, 77u8, 77u8, 77u8])?
+        let sun_up = geom.Vec3.new(0.0, 1.0, 0.0)
+        let amb_exp = srgb8_from_linear(0.05)
+
+        let cfg = ShadowConfig {
+            light_view_proj: ct_light_vp(sun_up, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0,
+            pcf: .Normal
+        }
+        let sm = ctx.shadow_map(cfg)?
+        rt.set_shadow(.Some(sm))?
+
+        // Full opaque caster: shadow lands under both halves (x = +-0.5).
+        ct_shadow_pass(sm, ctx, caster, .Some(opaque_tex), false, 0.5, false, true)?
+        let img_full = ct_ground_frame(rt, cam, ground, sun_up)?
+        let full_right = ct_px_at_world(img_full, cam, 0.5, 0.0, 0.0)
+        let full_left = ct_px_at_world(img_full, cam, -0.5, 0.0, 0.0)
+        let full_away = ct_px_at_world(img_full, cam, 2.0, 0.0, 0.0)
+        assert ct_adiff(full_right[0], amb_exp) <= 2u64
+        assert ct_adiff(full_left[0], amb_exp) <= 2u64
+        assert full_away[0] > 240u8
+
+        // Half-cutout caster (alpha 0 left, 1 right): shadow only under the
+        // opaque right half; the transparent left half stays sunlit.
+        ct_shadow_pass(sm, ctx, caster, .Some(half_tex), true, 0.5, false, true)?
+        let img_half = ct_ground_frame(rt, cam, ground, sun_up)?
+        let half_right = ct_px_at_world(img_half, cam, 0.5, 0.0, 0.0)
+        let half_left = ct_px_at_world(img_half, cam, -0.5, 0.0, 0.0)
+        let half_away = ct_px_at_world(img_half, cam, 2.0, 0.0, 0.0)
+        assert ct_adiff(half_right[0], amb_exp) <= 2u64
+        assert ct_adiff(half_right[0], full_right[0]) <= 1u64
+        assert half_left[0] > 240u8
+        assert half_left[0].to_u64() > full_left[0].to_u64() + 100u64
+        assert half_away[0] > 240u8
+
+        // Shadow uses the same cutoff: alpha 0.302 with cutoff 0.5 casts no
+        // shadow anywhere; cutoff 0.2 casts the full-quad shadow again.
+        ct_shadow_pass(sm, ctx, caster, .Some(alpha77_tex), true, 0.5, false, true)?
+        let img_a77_hi = ct_ground_frame(rt, cam, ground, sun_up)?
+        assert ct_px_at_world(img_a77_hi, cam, 0.5, 0.0, 0.0)[0] > 240u8
+        assert ct_px_at_world(img_a77_hi, cam, -0.5, 0.0, 0.0)[0] > 240u8
+        ct_shadow_pass(sm, ctx, caster, .Some(alpha77_tex), true, 0.2, false, true)?
+        let img_a77_lo = ct_ground_frame(rt, cam, ground, sun_up)?
+        assert ct_adiff(ct_px_at_world(img_a77_lo, cam, 0.5, 0.0, 0.0)[0], amb_exp) <= 2u64
+        assert ct_adiff(ct_px_at_world(img_a77_lo, cam, -0.5, 0.0, 0.0)[0], amb_exp) <= 2u64
+
+        // Double-sided shadow: a caster whose front faces down (-Y) is
+        // back-facing to the overhead light, so cull_back culls it (no shadow);
+        // double_sided disables culling and it casts the shadow from its back.
+        ct_shadow_pass(sm, ctx, caster_flipped, .Some(opaque_tex), false, 0.5, false, true)?
+        let img_flip_no = ct_ground_frame(rt, cam, ground, sun_up)?
+        assert ct_px_at_world(img_flip_no, cam, 0.5, 0.0, 0.0)[0] > 240u8
+        ct_shadow_pass(sm, ctx, caster_flipped, .Some(opaque_tex), false, 0.5, true, true)?
+        let img_flip_ds = ct_ground_frame(rt, cam, ground, sun_up)?
+        assert ct_adiff(ct_px_at_world(img_flip_ds, cam, 0.5, 0.0, 0.0)[0], amb_exp) <= 2u64
+        assert ct_px_at_world(img_flip_ds, cam, 2.0, 0.0, 0.0)[0] > 240u8
+        // Cutout + double-sided together: flipped half-cutout caster shadows
+        // only the opaque right half.
+        ct_shadow_pass(sm, ctx, caster_flipped, .Some(half_tex), true, 0.5, true, true)?
+        let img_flip_cut = ct_ground_frame(rt, cam, ground, sun_up)?
+        assert ct_adiff(ct_px_at_world(img_flip_cut, cam, 0.5, 0.0, 0.0)[0], amb_exp) <= 2u64
+        assert ct_px_at_world(img_flip_cut, cam, -0.5, 0.0, 0.0)[0] > 240u8
+
+        rt.set_shadow(.None)?
+        sm.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "AO depth pre-pass honors alpha cutout and double-sided flags" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let opts = TargetOpts.new(16u64, 16u64)
+        opts.depth_readable = true
+        let rt = ctx.target_opts(opts)?
+        let cam = ct_cam_z(2.0)
+        let front = ct_plane(ctx, 0.0, 2.0)?
+        let back = ct_plane(ctx, -1.0, 2.0)?
+        let front_flipped = ct_plane_back(ctx, 0.0, 2.0)?
+        let tex_half = ct_tex4(ctx, [0u8, 0u8, 255u8, 255u8])?
+        let tex77 = ct_tex4(ctx, [77u8, 77u8, 77u8, 77u8])?
+
+        // Reference: opaque front + opaque back (default flags) -> front depth
+        // everywhere (front is closer and writes both halves).
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front, cam, MeshOpts.default())?
+        rt.draw_mesh_depth(back, cam, MeshOpts.default())?
+        rt.end_frame()?
+        let d_ref = rt.readback_depth_f32()?
+        let d_ref_left = d_ref[8u64 * 16u64 + 2u64]
+        let d_ref_right = d_ref[8u64 * 16u64 + 13u64]
+        assert d_ref_left < 0.999
+        assert d_ref_right < 0.999
+        // Front/back depths differ clearly.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(back, cam, MeshOpts.default())?
+        rt.end_frame()?
+        let d_back = rt.readback_depth_f32()?
+        let d_back_left = d_back[8u64 * 16u64 + 2u64]
+        assert d_back_left > d_ref_left + 0.0001
+
+        // Cutout front (alpha 0 left half) drawn before opaque back: left half
+        // is discarded so the back plane's depth shows; right half writes front.
+        let cut = MeshOpts.default()
+        cut.albedo = .Some(tex_half)
+        cut.alpha_test = true
+        cut.alpha_cutoff = 0.5
+        cut.cull_back = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front, cam, cut)?
+        rt.draw_mesh_depth(back, cam, MeshOpts.default())?
+        rt.end_frame()?
+        let d_cut = rt.readback_depth_f32()?
+        let d_cut_left = d_cut[8u64 * 16u64 + 2u64]
+        let d_cut_right = d_cut[8u64 * 16u64 + 13u64]
+        // Left matches the back-only depth, right matches the opaque front depth.
+        let dl = d_cut_left - d_back_left
+        assert dl < 0.00001 && dl > -0.00001
+        let dr = d_cut_right - d_ref_right
+        assert dr < 0.00001 && dr > -0.00001
+
+        // Cutoff respected in the pre-pass: alpha 0.302 with cutoff 0.5 writes
+        // no depth (background 1.0); cutoff 0.2 writes the front depth.
+        let a77_hi = MeshOpts.default()
+        a77_hi.albedo = .Some(tex77)
+        a77_hi.alpha_test = true
+        a77_hi.alpha_cutoff = 0.5
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front, cam, a77_hi)?
+        rt.end_frame()?
+        let d_a77_hi = rt.readback_depth_f32()?
+        assert d_a77_hi[8u64 * 16u64 + 8u64] > 0.9999
+        let a77_lo = MeshOpts.default()
+        a77_lo.albedo = .Some(tex77)
+        a77_lo.alpha_test = true
+        a77_lo.alpha_cutoff = 0.2
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front, cam, a77_lo)?
+        rt.end_frame()?
+        let d_a77_lo = rt.readback_depth_f32()?
+        assert d_a77_lo[8u64 * 16u64 + 8u64] < 0.999
+
+        // Double-sided pre-pass: the reversed-winding plane is back-facing to
+        // the front cam. single-sided cull_back=true writes no depth (1.0);
+        // double_sided disables culling and writes the same front depth.
+        let single = MeshOpts.default()
+        single.cull_back = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front_flipped, cam, single)?
+        rt.end_frame()?
+        let d_single = rt.readback_depth_f32()?
+        assert d_single[8u64 * 16u64 + 8u64] > 0.9999
+        let both = MeshOpts.default()
+        both.cull_back = true
+        both.double_sided = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front_flipped, cam, both)?
+        rt.end_frame()?
+        let d_both = rt.readback_depth_f32()?
+        let d_both_c = d_both[8u64 * 16u64 + 8u64]
+        assert d_both_c < 0.999
+        let db = d_both_c - d_ref_right
+        assert db < 0.00001 && db > -0.00001
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "pipeline cache separates alpha_test and double_sided variants within one frame" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let cam_f = ct_cam_z(2.0)
+        let cam_b = ct_cam_back_z(2.0)
+        let mesh = ct_plane(ctx, 0.0, 1.0)?
+        let tex = ct_tex4(ctx, [0u8, 0u8, 255u8, 255u8])?
+        let bg = [0u8, 0u8, srgb8_from_linear(0.25), 255u8]
+
+        // Frame A: same mesh drawn left half with alpha_test off, then right half
+        // with alpha_test on. If the pipeline cache ignored the flag, the right
+        // draw would reuse the opaque pipeline and paint the alpha-0 region.
+        let lo = MeshOpts.default()
+        lo.albedo = .Some(tex)
+        lo.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        lo.sun_color = [1.0, 1.0, 1.0]
+        lo.ambient = [0.0, 0.0, 0.0]
+        lo.model = geom.Mat4.translation(geom.Vec3.new(-1.0, 0.0, 0.0))
+        lo.alpha_test = false
+        let ro = MeshOpts.default()
+        ro.albedo = .Some(tex)
+        ro.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        ro.sun_color = [1.0, 1.0, 1.0]
+        ro.ambient = [0.0, 0.0, 0.0]
+        ro.model = geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))
+        ro.alpha_test = true
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_f, lo)?
+        rt.draw_mesh(mesh, cam_f, ro)?
+        rt.end_frame()?
+        let img_a = rt.readback_rgba8()?
+        // Left half at x=2: alpha_test off draws the alpha-0 texel too (RGB
+        // white, target alpha 0). At x=6 the texel alpha is 255.
+        assert ct_near(ct_px(img_a, 2u64, 8u64), 255u8, 255u8, 255u8, 0u8, 1u64)
+        assert ct_near(ct_px(img_a, 6u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+        // Right-half quad: left part u<0.5 (alpha 0) discarded -> background.
+        assert ct_near(ct_px(img_a, 10u64, 8u64), bg[0], bg[1], bg[2], bg[3], 1u64)
+        // Right part u>0.5 (alpha 1) draws white.
+        assert ct_near(ct_px(img_a, 14u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        // Frame B: reverse order (alpha_test on first, then off) in the same
+        // context/frame; both cached pipelines must stay distinct.
+        let lo2 = MeshOpts.default()
+        lo2.albedo = .Some(tex)
+        lo2.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        lo2.sun_color = [1.0, 1.0, 1.0]
+        lo2.ambient = [0.0, 0.0, 0.0]
+        lo2.model = geom.Mat4.translation(geom.Vec3.new(-1.0, 0.0, 0.0))
+        lo2.alpha_test = false
+        let ro2 = MeshOpts.default()
+        ro2.albedo = .Some(tex)
+        ro2.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        ro2.sun_color = [1.0, 1.0, 1.0]
+        ro2.ambient = [0.0, 0.0, 0.0]
+        ro2.model = geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))
+        ro2.alpha_test = true
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_f, ro2)?
+        rt.draw_mesh(mesh, cam_f, lo2)?
+        rt.end_frame()?
+        let img_b = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_b.rgba) == std.hash.fnv1a(img_a.rgba)
+
+        // Frame C (from behind): same mesh, left half double_sided=true
+        // (visible, normal flipped, sun -Z lit), right half cull_back=true
+        // single-sided (culled from behind -> background). One frame, same mesh.
+        let ld = MeshOpts.default()
+        ld.albedo = .Some(tex)
+        ld.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        ld.sun_color = [1.0, 1.0, 1.0]
+        ld.ambient = [0.0, 0.0, 0.0]
+        ld.model = geom.Mat4.translation(geom.Vec3.new(-1.0, 0.0, 0.0))
+        ld.cull_back = true
+        ld.double_sided = true
+        let rs = MeshOpts.default()
+        rs.albedo = .Some(tex)
+        rs.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        rs.sun_color = [1.0, 1.0, 1.0]
+        rs.ambient = [0.0, 0.0, 0.0]
+        rs.model = geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))
+        rs.cull_back = true
+        rs.double_sided = false
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_b, ld)?
+        rt.draw_mesh(mesh, cam_b, rs)?
+        rt.end_frame()?
+        let img_c = rt.readback_rgba8()?
+        // From the back camera screen right is world -X, so the double-sided
+        // quad (translated -1) fills the screen right half and the single-sided
+        // quad (translated +1) fills the left half.
+        // Screen left half single-sided culled -> background everywhere.
+        assert ct_near(ct_px(img_c, 2u64, 8u64), bg[0], bg[1], bg[2], bg[3], 1u64)
+        assert ct_near(ct_px(img_c, 6u64, 8u64), bg[0], bg[1], bg[2], bg[3], 1u64)
+        // Screen right half double-sided: x=10 is at u=0.6875 (alpha 255) ->
+        // white lit by the flipped normal; x=14 is at u=0.25 (alpha 0 texel,
+        // alpha_test false) -> RGB white, target alpha 0.
+        assert ct_near(ct_px(img_c, 10u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+        assert ct_near(ct_px(img_c, 14u64, 8u64), 255u8, 255u8, 255u8, 0u8, 1u64)
+
+        // Frame D: reverse draw order (single-sided first, double-sided second)
+        // with both double_sided pipeline entries already cached.
+        let ld2 = MeshOpts.default()
+        ld2.albedo = .Some(tex)
+        ld2.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        ld2.sun_color = [1.0, 1.0, 1.0]
+        ld2.ambient = [0.0, 0.0, 0.0]
+        ld2.model = geom.Mat4.translation(geom.Vec3.new(-1.0, 0.0, 0.0))
+        ld2.cull_back = true
+        ld2.double_sided = true
+        let rs2 = MeshOpts.default()
+        rs2.albedo = .Some(tex)
+        rs2.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        rs2.sun_color = [1.0, 1.0, 1.0]
+        rs2.ambient = [0.0, 0.0, 0.0]
+        rs2.model = geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))
+        rs2.cull_back = true
+        rs2.double_sided = false
+        rt.begin_frame([0.0, 0.0, 0.25, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_b, rs2)?
+        rt.draw_mesh(mesh, cam_b, ld2)?
+        rt.end_frame()?
+        let img_d = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_d.rgba) == std.hash.fnv1a(img_c.rgba)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "v0.9.0 default scenes match their pre-change FNV-1a hashes byte for byte" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = ct_cam_z(2.0)
+        let mesh = ct_plane(ctx, 0.0, 2.0)?
+        let p4 = ct_pattern4()
+        let t4 = ctx.texture(p4.view_of(), 4u64, 4u64, true)?
+
+        // (1) Literal MeshOpts.default() on the plane: 16x16, clear black.
+        // Pre-change v0.9.0 hash (commit f829397, recorded before the v0.10.0
+        // edit): 9517241556650670885.
+        let rt = ctx.target(16u64, 16u64)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, MeshOpts.default())?
+        rt.end_frame()?
+        let img_def = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_def.rgba) == 9517241556650670885u64
+
+        // (2) Lit textured mesh scene (metal_tests mesh (a)) at 4x4.
+        // Pre-change v0.9.0 hash: 12066949743100275125.
+        let rt4 = ctx.target(4u64, 4u64)?
+        let o = MeshOpts.default()
+        o.albedo = .Some(t4)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.emissive = [0.0, 0.0, 0.0]
+        rt4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt4.draw_mesh(mesh, cam, o)?
+        rt4.end_frame()?
+        let img_tex = rt4.readback_rgba8()?
+        assert std.hash.fnv1a(img_tex.rgba) == 12066949743100275125u64
+
+        // (3) Rich scene: wrapped texture, tint, pre-light fog, hemi,
+        // emissive map at 16x16 with a non-black clear.
+        // Pre-change v0.9.0 hash: 2795121053291852358.
+        let rt16 = ctx.target(16u64, 16u64)?
+        let tw = ctx.texture_wrapped(p4.view_of(), 4u64, 4u64, true)?
+        let or = MeshOpts.default()
+        or.albedo = .Some(tw)
+        or.sun_dir = geom.Vec3.new(0.4, 0.6, 0.7)
+        or.sun_color = [1.0, 0.95, 0.9]
+        or.ambient = [0.12, 0.12, 0.15]
+        or.tint = [0.8, 0.9, 1.0]
+        or.fog = .Some(Fog.new_pre_light([0.6, 0.7, 0.8], 1.0, 4.0))
+        or.hemi = .Some(Hemi.new([0.3, 0.32, 0.36], [0.08, 0.08, 0.09]))
+        or.emissive_map = .Some(t4)
+        or.emissive_strength = 0.25
+        rt16.begin_frame([0.05, 0.1, 0.15, 1.0], 1.0)?
+        rt16.draw_mesh(mesh, cam, or)?
+        rt16.end_frame()?
+        let img_rich = rt16.readback_rgba8()?
+        assert std.hash.fnv1a(img_rich.rgba) == 2795121053291852358u64
+
+        rt.release()?
+        rt4.release()?
+        rt16.release()?
+        ctx.drop()
+    }
+}
+
+test "invalid alpha_cutoff fails BadInput on mesh, shadow and depth draws" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let cam = ct_cam_z(2.0)
+        let mesh = ct_plane(ctx, 0.0, 2.0)?
+        let tex = ct_tex4(ctx, [0u8, 0u8, 255u8, 255u8])?
+
+        let bads: [f32; 3] = [std.f32.NAN, -0.01, 1.01]
+        for bi in 0..3u64 {
+            let bad = bads[bi]
+
+            // Main lit-mesh draw rejects before any GPU work.
+            let dm = MeshOpts.default()
+            dm.albedo = .Some(tex)
+            dm.alpha_test = true
+            dm.alpha_cutoff = bad
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            let r1 = try {
+                rt.draw_mesh(mesh, cam, dm)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            rt.end_frame()?
+            assert r1 == 1u64
+
+            // Shadow caster draw rejects invalid cutoff (cast_shadow true).
+            let sm = ctx.shadow_map(ShadowConfig {
+                light_view_proj: ct_light_vp(geom.Vec3.new(0.0, 1.0, 0.0), geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+                map_size: 64u64,
+                bias: 0.0,
+                normal_bias: 0.0,
+                slope_bias: 0.0,
+                pcf: .Normal
+            })?
+            sm.begin(ctx)?
+            let ds = MeshOpts.default()
+            ds.cast_shadow = true
+            ds.albedo = .Some(tex)
+            ds.alpha_test = true
+            ds.alpha_cutoff = bad
+            let r2 = try {
+                sm.draw_mesh(ctx, mesh, ds)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            sm.end(ctx)?
+            assert r2 == 1u64
+
+            // AO depth pre-pass rejects invalid cutoff.
+            let dd = MeshOpts.default()
+            dd.albedo = .Some(tex)
+            dd.alpha_test = true
+            dd.alpha_cutoff = bad
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            let r3 = try {
+                rt.draw_mesh_depth(mesh, cam, dd)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            rt.end_frame()?
+            assert r3 == 1u64
+
+            sm.release(ctx)?
+        }
+
+        // Boundary cutoffs 0.0 and 1.0 are accepted by all three paths.
+        let ends: [f32; 2] = [0.0, 1.0]
+        for ei in 0..2u64 {
+            let ok = MeshOpts.default()
+            ok.albedo = .Some(tex)
+            ok.alpha_test = true
+            ok.alpha_cutoff = ends[ei]
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt.draw_mesh(mesh, cam, ok)?
+            rt.draw_mesh_depth(mesh, cam, ok)?
+            rt.end_frame()?
+        }
+
+        rt.release()?
+        ctx.drop()
+    }
+}

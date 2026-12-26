@@ -4,7 +4,8 @@ Use when a Blood program on macOS wants **Metal-backed 3D rendering without a
 window framework**: offscreen render targets (RGBA8 sRGB or HDR RGBA16F, 1× or
 4× MSAA with resolve and optional readable depth), additive/lit point clouds
 (per-draw model transform and optional cylindrical differential spin for
-animated point patterns without re-uploading), lit textured meshes, affine
+animated point patterns without re-uploading), lit textured meshes (with
+alpha-tested cutout and double-sided material for foliage/cards), affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
 ambient occlusion from a depth pre-pass (half-res hemisphere AO + bilateral
@@ -12,10 +13,35 @@ blur, sampled by lit meshes for ambient/hemisphere only), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.9.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.10.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.10.0 adds an **alpha-tested cutout + double-sided lit-mesh material**
+(needed for textured foliage cards and bark): `MeshOpts.alpha_test` (default
+`false`), `MeshOpts.alpha_cutoff` (default `0.5`, valid finite `[0,1]`, else
+`.BadInput` before any GPU work in all three draw paths) and
+`MeshOpts.double_sided` (default `false`). With `alpha_test` the mesh fragment
+shader samples the albedo texture (RGBA, sRGB decode on RGB only; alpha is
+straight linear) and calls `discard_fragment()` when the sampled **texture
+alpha** `< alpha_cutoff` (raw `albedo.a`; independent of `MeshOpts.alpha` and
+`tint`). Blending stays disabled unless `blend_alpha` is also set —
+opaque-with-cutout. With `double_sided` the draw is not back-face culled
+(`cullMode = none`, overriding `cull_back`) and back-facing fragments negate
+their shading normal via `[[front_facing]]`, so cards light correctly from both
+sides. The same flags apply in the **shadow depth pass** (`ShadowMap.draw_mesh`
+samples albedo + discards below the same cutoff, and casts from both faces when
+`double_sided`) and in the **AO depth pre-pass** (`RenderTarget.draw_mesh_depth`
+discards cutout texels and disables culling for `double_sided`). The 124-float
+mesh uniform block is unchanged: per-draw flags/cutoff travel as a separate
+`float4` (`[alpha_test, alpha_cutoff, double_sided, 0]`) via `setFragmentBytes`
+at fragment buffer 2; pipeline cache keys include `alpha_test` and
+`double_sided` for the mesh, shadow and depth pipelines. Defaults leave every
+v0.1–v0.9 output byte-identical (three pre-change v0.9.0 scene hashes asserted
+exactly; existing tests pass unmodified). Cutout cards vs opaque release probe:
+within run-to-run noise (576-card 50 %-cutout scene 1280×880, both >500 fps; see
+BENCH.md).
 
 v0.9.0 adds **point-cloud motion** (per-frame animation of static point clouds
 without rebuilding buffers): `PointOpts.model: geom.Mat4` (identity default,
@@ -182,7 +208,10 @@ centres keep their exact v0.1 colour.
   1280×880). Gate: ≥ 30 fps. v0.9.0 point model + cylindrical spin (identity
   default skips both blocks) leaves the bench unchanged: fresh-copy release
   200k points 2.34 ms (427 fps), 280k points 3.23 ms (309 fps), mesh 0.33 ms,
-  AO combined 1.52 ms — gate PASS.
+  AO combined 1.52 ms — gate PASS. v0.10.0 cutout probe (576 overlapping
+  50 %-cutout cards, 1280×880, 30 frames, scratch release probe not in the
+  gate): opaque vs alpha-tested differs within run-to-run noise (0.42–1.05 vs
+  0.31–0.67 ms GPU across five runs, both >540 fps wall; see BENCH.md).
 - Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
 
 ## Consumer requirements (FFI + providers)
@@ -291,8 +320,9 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one). |
-| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section). |
+| `alpha_cutoff_valid(cutoff: f32) -> bool` (v0.10.0, pure) | True when `cutoff` is finite and in `[0, 1]` (NaN/±Inf/out-of-range false). `draw_mesh`, `ShadowMap.draw_mesh` and `draw_mesh_depth` fail `.BadInput` for an invalid `alpha_cutoff` before any GPU work. |
+| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. **v0.10.0:** when `alpha_test` is true the fragment is discarded if sampled texture alpha `< alpha_cutoff` (raw straight alpha; before lighting); when `double_sided` is true back-face culling is disabled and back-facing fragments negate the shading normal (`[[front_facing]]`). `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces unless `double_sided`; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write (stored alpha is `albedo.a * alpha`, so an alpha-0 texel with `alpha_test = false` writes RGB with alpha 0). |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
 | `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
@@ -369,6 +399,82 @@ spin_on, model_identity]`. The point pipeline cache key is unchanged
 there is no extra pipeline variant. The lit-mesh 124-float uniform block and
 `gpu3d_draw_points`'s additive flag are untouched.
 
+### Alpha-tested cutout and double-sided meshes (v0.10.0; `src/draw.blood`, `src/gpu3d_metal.m`)
+
+Foliage cards and bark textures use the lit-mesh pipeline with a cutout hole
+pattern in the albedo alpha channel. Three new `MeshOpts` fields (defaults keep
+v0.1–v0.9 byte-identical):
+
+| Field | Default | Behaviour |
+| --- | --- | --- |
+| `MeshOpts.alpha_test: bool` | `false` | Fragment shader samples the albedo texture (`texture(0)`), and when `alpha_test` is true calls `discard_fragment()` if the sampled **texture alpha** (`albedo.a`) is `< alpha_cutoff`. Raw straight linear alpha; **not** multiplied by `MeshOpts.alpha` or `tint`. Blending stays disabled unless `blend_alpha` is also true (opaque-with-cutout). `.None` albedo binds 1×1 white (alpha 1) → never discards. |
+| `MeshOpts.alpha_cutoff: f32` | `0.5` | Threshold in `[0,1]`, strict `<`: alpha 0.302 with cutoff 0.5 discards; with cutoff 0.2 draws; alpha 1.0 at cutoff 1.0 draws. Must be finite and in `[0,1]`; `-0.01`, `1.01`, `NaN`, `±Inf` fail `.BadInput` before any GPU work in `draw_mesh`, `ShadowMap.draw_mesh` (after its existing `cast_shadow = false` no-op gate) and `RenderTarget.draw_mesh_depth`. `alpha_cutoff_valid(cutoff)` is the pure predicate. |
+| `MeshOpts.double_sided: bool` | `false` | Encoder cull mode is `none` (overrides `cull_back`), and back-facing fragments negate the shading normal using `[[front_facing]]` (`if (mf.z > 0.5 && !is_front) n = -n;`), so a flat card is visible and lit from both sides. The flip is gated on this flag, so `double_sided = false` keeps v0.9 back-face shading byte-identical (including `cull_back = false` draws). |
+
+Shader/uniform plumbing: the documented **124-float mesh uniform block is
+unchanged** (`MESH_UNIFORM_FLOATS = 124`; `mesh_uniform_floats` signature
+unchanged). Per-draw flags travel in a separate `float4` bound with
+`setFragmentBytes` at fragment **buffer 2**:
+
+```text
+mf = [ alpha_test (0/1), alpha_cutoff, double_sided (0/1), 0 ]
+```
+
+`g3d_mesh_fs` reads `mf` plus `bool is_front [[front_facing]]`; it discards
+after sampling `albedo` and before lighting. Pipeline cache keys include both
+flags: `mesh:<fmt>:<blend_alpha>:<alpha_test>:<double_sided>:<samples>` (cull
+mode itself is encoder state, but the flags are keyed so variants never reuse a
+stale pipeline — verified by drawing the same mesh with `alpha_test` on/off and
+`double_sided` on/off in one frame in both orders). `gpu3d_draw_mesh` gained a
+trailing `alpha_cutoff: f32` and uses flags bits `16` (`alpha_test`) and `32`
+(`double_sided`); FFI names/symbols are unchanged (internal service signature
+only).
+
+Shadow and AO depth passes honor the same material:
+
+- **Shadow depth pass (`ShadowMap.draw_mesh`, v0.10.0):** the shadow fragment
+  stage (`g3d_shadow_fs`) samples `opts.albedo` (1×1 white if `.None`, same
+  repeat/clamp sampler selection as the main draw) and discards texels with
+  alpha `< opts.alpha_cutoff` when `alpha_test` is true, so a half-cutout card
+  casts a shadow only under its opaque texels (cutout shadow). `double_sided`
+  sets cull `none`, so a back-facing card casts from both faces. Cache keys
+  `shadow:<alpha_test>:<double_sided>`. The shadow vertex shader now forwards
+  UV; depth values are unchanged for default flags.
+- **AO depth pre-pass (`RenderTarget.draw_mesh_depth`, v0.10.0):** the depth
+  fragment stage (`g3d_depth_fs`) performs the identical albedo-alpha discard
+  and uses the same cutoff/sampler, so cutout meshes occlude the AO depth
+  buffer only where opaque and match the forward pass; `double_sided` disables
+  culling in the pre-pass too. Cache keys
+  `depth:<fmt>:<samples>:<alpha_test>:<double_sided>`. Colour writes stay
+  masked; the v0.8 depth output is byte-identical with default flags.
+
+Texturing coexistence (alpha convention): albedo textures are uploaded RGBA8
+(`RGBA8Unorm_sRGB` when `srgb = true`); Metal's sRGB decode applies to **RGB
+only** — the alpha channel is linear 0..255/255, straight (not premultiplied).
+Author cutout textures with meaningful alpha (0 = hole, 1 = surface) and
+sRGB-compatible RGB. The cutoff compares the filtered linear alpha; there are
+no mipmaps (see limits/KI for minification aliasing).
+
+```blood
+let leaf = ctx.texture(rgba_leaf.view_of(), 256u64, 256u64, true)?  // RGBA8 sRGB RGB + linear A
+let card_mesh = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+let o = MeshOpts.default()
+o.albedo = .Some(leaf)
+o.alpha_test = true          // discard texels with alpha < 0.5
+o.alpha_cutoff = 0.5
+o.double_sided = true        // visible + lit from both sides, cull none
+o.cast_shadow = true         // ShadowMap.draw_mesh now casts the cutout shape
+rt.draw_mesh(card_mesh, cam, o)?
+// AO pre-pass: rt.draw_mesh_depth(card_mesh, cam, o)? matches the same cutout
+```
+
+Limits: `alpha_test` is a binary cutout (no blend, no alpha-to-coverage, no
+SSAA, no mipmaps → hard edges / minification shimmer on distant cards);
+`double_sided` flips the shading normal only (no separate back-face material,
+no thin-film/transmission); `alpha_cutoff` is one per draw; the alpha test
+reads only the albedo texture, not `emissive_map` or `MeshOpts.alpha`; shadow
+and AO passes ignore `MeshOpts.alpha` (cutout is purely texture alpha).
+
 ### Directional shadows (v0.6.0; `src/shadow.blood`)
 
 An explicit two-stage flow: render the shadow map depth-only for the casters,
@@ -399,7 +505,7 @@ rt.end_frame()?
 | `GpuContext.shadow_map(ctx, cfg: ShadowConfig) -> ShadowMap fails { GpuError }` | Allocates a square `Depth32Float` shadow texture (`RenderTarget | ShaderRead`, private). `.BadInput` for a size outside 16..=4096. |
 | `ShadowMap { map_size: u64, cfg: ShadowConfig }` (`@derive(Copy)`) | Context-owned shadow-map handle. |
 | `ShadowMap.begin(sm, ctx) fails { GpuError }` | Opens the depth-only shadow pass (clears depth to `1.0`, far). `.FrameState` if already open. |
-| `ShadowMap.draw_mesh(sm, ctx, mesh, opts: MeshOpts) fails { GpuError }` | Depth-only caster draw using `opts.model` and `opts.cull_back` (front faces CCW; depth `less_equal` + write). Skipped (no-op) unless `opts.cast_shadow` is `true`. Other material fields are ignored. `.FrameState` without an open pass, `.BadInput` for a singular model, `.BadHandle` for a stale mesh/map. |
+| `ShadowMap.draw_mesh(sm, ctx, mesh, opts: MeshOpts) fails { GpuError }` | Depth-only caster draw using `opts.model` and `opts.cull_back` (front faces CCW; depth `less_equal` + write). Skipped (no-op) unless `opts.cast_shadow` is `true`. Lighting fields are ignored; **v0.10.0:** when `opts.alpha_test` is true the shadow fragment samples `opts.albedo` and discards below `opts.alpha_cutoff` (cutout shadows), and `opts.double_sided` disables culling (casts from both faces); invalid `alpha_cutoff` → `.BadInput`. `.FrameState` without an open pass, `.BadInput` for a singular model, `.BadHandle` for a stale mesh/map/albedo texture. |
 | `ShadowMap.end(sm, ctx) fails { GpuError }` | Ends the pass, commits its command buffer and waits (like `end_frame`); records GPU time. `.FrameState` when not open. |
 | `ShadowMap.gpu_ms_last(sm, ctx) -> f64` | GPU time (ms) of the last completed shadow pass (0.0 before the first). |
 | `ShadowMap.release(sm, ctx) fails { GpuError }` | Frees the shadow map (`.FrameState` while its pass is open, `.BadHandle` if already released). A target that still has it bound keeps its own reference until `set_shadow(.None)` / `ctx.drop()`. |
@@ -495,7 +601,7 @@ are byte-identical to AO-off.
 | `GpuContext.ao_pass(ctx) -> AoPass fails { GpuError }` | Create a pass (`.BadHandle` on a stale context). |
 | `AoPass.compute(pass, rt, cam: Camera, ao: Ao) fails { GpuError }` | Runs the 3 passes (half-res AO, blur, full-res apply) in one command buffer (commit + wait; updates `pass.gpu_ms_last()`), requires `rt.depth_readable` (else `.UnsupportedFormat`) and a completed frame (`rt` prepass; else `.FrameState`), validates `ao` (`.BadInput`), and binds the result to `rt` (also stores `ao.strength`). `cam` must match the camera/aspect used for the depth pre-pass. `.BadHandle` for stale target/pass. |
 | `RenderTarget.set_ao(rt, ao: Option<AoPass>) fails { GpuError }` | Bind or clear the AO result sampled by `draw_mesh` with `MeshOpts.ao = true`. `.FrameState` while a frame is open; `.BadHandle` for a stale target/pass. `AoPass.compute` binds automatically. |
-| `RenderTarget.draw_mesh_depth(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Depth-only mesh draw into the open frame's depth buffer with colour writes masked (`writeMask = none`), same vertex layout/model/view-projection/CCW winding/`cull_back`/`depth_test` (less_equal + write when true) as `draw_mesh`. Fails `.BadInput` (singular model), `.FrameState` (no open frame), `.BadHandle` (stale mesh/target). |
+| `RenderTarget.draw_mesh_depth(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Depth-only mesh draw into the open frame's depth buffer with colour writes masked (`writeMask = none`), same vertex layout/model/view-projection/CCW winding/`cull_back`/`depth_test` (less_equal + write when true) as `draw_mesh`. **v0.10.0:** the depth fragment stage performs the same albedo alpha discard when `opts.alpha_test` is true (same `alpha_cutoff`/sampler), and `opts.double_sided` disables culling, so cutout/double-sided meshes match the forward pass in the AO depth buffer. Fails `.BadInput` (singular model or invalid `alpha_cutoff`), `.FrameState` (no open frame), `.BadHandle` (stale mesh/target/albedo texture). |
 | `AoPass.release(pass, ctx) fails { GpuError }` | Free the pass's textures (`.BadHandle` on double release). A target still bound keeps its own reference until `set_ao(.None)` / recompute / drop. |
 | `AoPass.gpu_ms_last(pass, ctx) -> f64` | GPU ms of the last compute (`0.0` before the first). |
 | `MeshOpts.ao: bool` (default `false`) | Forward `draw_mesh`: `true` multiplies only `ambient + hemisphere` by `mix(1, ao, strength)` from the target's bound full-res AO texture. No effect when no AO is bound, when `strength == 0`, or when the bound pass's size differs from the target; AO-off is byte-identical to v0.7. Custom fullscreen shaders, quads and points are unaffected. |
@@ -622,13 +728,24 @@ sh.release(ctx)?;
   `ShaderRead` and `Store` at 1× (resolve at 4×); `readback_depth_f32` returns
   NDC depths (verified exact 0.97876 front quad / 0.98098 ground / 1.0 clear).
 - **Textures:** `srgb = true` uploads `RGBA8Unorm_sRGB` → sampling returns
-  linear light. Albedo, emissive maps and UI art are sRGB textures;
-  `srgb = false` uploads `RGBA8Unorm` raw (masks/linear data). A lit mesh with
-  `sun_color = ambient = white` and a full-facing normal therefore reproduces
-  the source sRGB texel bytes through sample→light→store (tests pin all 16
-  texels of a 4×4 texture to ±1).
+  linear light for RGB; **alpha is linear in both modes** (sRGB decode never
+  applies to alpha, and alpha is straight/not premultiplied). Albedo, emissive
+  maps and UI art are sRGB textures; `srgb = false` uploads `RGBA8Unorm` raw
+  (masks/linear data). A lit mesh with `sun_color = ambient = white` and a
+  full-facing normal therefore reproduces the source sRGB texel bytes through
+  sample→light→store (tests pin all 16 texels of a 4×4 texture to ±1).
+  **Cutout alpha convention (v0.10.0):** author cutout/foliage textures as RGBA8
+  sRGB with meaningful alpha bytes (`0` = hole, `255` = surface; linear value
+  `byte/255`, straight). `alpha_test` compares the sampled linear alpha
+  directly with `alpha_cutoff` (strict `<`); `tint` has no alpha, `MeshOpts.alpha`
+  is not part of the comparison, and shadow/AO depth passes read the same
+  albedo alpha and cutoff.
 - **Alpha:** texture alpha and point alpha are straight (0..1 = a/255 for
-  bytes). **Point alpha contract (v0.2):** the per-point alpha composited is
+  bytes). With `alpha_test = false` an unblended mesh write stores
+  `albedo.a * MeshOpts.alpha` in the target alpha (so an alpha-0 texel drawn
+  with `alpha_test = false` writes RGB with alpha 0); with `alpha_test = true`
+  texels below the cutoff are discarded before any output and surviving texels
+  keep the same unblended alpha write. **Point alpha contract (v0.2):** the per-point alpha composited is
   `colors[3]` from `point_cloud`'s `colors` array (or the shared `alpha` for
   `point_cloud_uniform`, and `pack_points_uniform`). `point_cloud`'s `alphas`
   array is a length-validated companion field only: its values are **ignored**
@@ -911,6 +1028,22 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   is length-validated only and its values are ignored (see the Alpha contract).
 - `draw_textured_quad` is a single quad per call; `Screen` is src*(1-dst)+dst
   on RGB with alpha over; no destination-alpha blending mode.
+- **Cutout/double-sided material (v0.10.0)** is a binary alpha test (hard
+  `discard_fragment` at one `alpha_cutoff` per draw) on the lit-mesh pipeline
+  and its shadow/AO depth stages only: no alpha-to-coverage, no SSAA, no
+  mipmaps → distant/minified cutout cards alias and shimmer (KI-35); no
+  per-texel soft edges/opacity blending unless `blend_alpha` is also set (which
+  keeps the cutout discard and then straight-alpha blends surviving fragments);
+  `double_sided` flips the shading normal on back faces (no separate back-face
+  material/transmission) and disables culling in the main, shadow and AO depth
+  draws; `alpha_test` samples only the albedo texture (not emissive maps) and
+  compares raw straight linear alpha (independent of `MeshOpts.alpha` and
+  `tint`); shadow/AO passes ignore `MeshOpts.alpha`. Cutout meshes are not
+  supported by `CustomShader` (fullscreen only), `draw_textured_quad`, or
+  `draw_points`. Cutout shadows and AO pre-pass use the same geometric
+  resolution as the pass (shadow map texels / half-res AO), so sub-texel leaf
+  detail is only as fine as the map; shadow depth and AO are sampled with the
+  same repeat/clamp sampler choice as the forward albedo.
 - No BGRA upload (use `draw_textured_quad` presentation through the bridge for
   UI composition; `readback_rgba8` is RGBA).
 - No cross-machine golden bit-exactness guarantee: same device + same input is
@@ -966,13 +1099,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 76 tests: 76 passed (dev)
+blood test .                                                # 85 tests: 85 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-76 tests, all headless (no window except the bridge tests' headless pkg/ui
+85 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -1111,6 +1244,40 @@ window):
   `.BadInput`; boundary-valid spin/model draws; stale cloud `.BadHandle`);
   `v0.9.0 point model and spin draws are deterministic across targets and
   contexts` (byte-identical across two targets and fresh contexts).
+- `tests/cutout_tests.blood` (9, v0.10.0; 1 pure + 8 headless Metal):
+  `v0.10.0 MeshOpts cutout defaults and alpha_cutoff validation` (alpha_test
+  false, cutoff 0.5, double_sided false; `alpha_cutoff_valid` accepts 0..1 and
+  rejects −0.001, 1.001, NaN, ±Inf); `cutout alpha_test discards transparent
+  texels and draws lit opaque texels` (half-alpha-0 albedo: alpha-0 region
+  equals the clear background exactly, alpha-1 region draws albedo × sun 0.5 =
+  188; alpha_test off draws both halves with stored alpha 0/255);
+  `alpha cutoff sweep: below cutoff discards, at or above cutoff draws`
+  (alpha 77/255 = 0.302: cutoff 0.5 discarded, 0.2 drawn, strict `<` boundary
+  0.30 kept vs 0.31 discarded, alpha 1.0 at cutoff 1.0 kept);
+  `double_sided renders back faces and flips the shading normal` (front and
+  back views; single-sided culled from behind; double_sided lit from the sun
+  side and black on the wrong side, proving normal flip rather than just
+  visibility); `cutout shadow casts only where the caster texture is opaque`
+  (overhead ortho shadow on a ground quad: opaque caster shadows both halves;
+  half-cutout caster shadows only the opaque half and leaves the transparent
+  half sunlit; shadow cutoff sweep alpha 0.302 cutoff 0.5 no shadow vs 0.2 full
+  shadow; flipped back-facing caster culled with single-sided and casts with
+  double_sided; cutout + double_sided together) and `AO depth pre-pass honors
+  alpha cutout and double-sided flags` (depth pre-pass front cutout plane over
+  opaque back plane: transparent half exposes the back depth, opaque half
+  writes front depth; cutoff 0.5 vs 0.2; reversed-winding plane writes nothing
+  single-sided and writes front depth double_sided);
+  `pipeline cache separates alpha_test and double_sided variants within one
+  frame` (same mesh drawn on/off in one frame both orders -> alpha_test on
+  shows background through the alpha-0 region; reverse-order frames
+  byte-identical; double_sided vs single-sided same-frame from behind both
+  orders); `v0.9.0 default scenes match their pre-change FNV-1a hashes byte for
+  byte` (three exact v0.9.0 pre-change readback hashes:
+  `MeshOpts.default()` plane 16×16 = `9517241556650670885`, lit textured 4×4
+  `pattern4` = `12066949743100275125`, rich wrapped/tint/pre-light-fog/hemi/
+  emissive-map 16×16 = `2795121053291852358`); `invalid alpha_cutoff fails
+  BadInput on mesh, shadow and depth draws` (NaN, −0.01, 1.01 rejected before
+  GPU work on all three paths; cutoffs 0.0 and 1.0 accepted).
 
 Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 `tests/fixtures/NOTES.md`; `tests/out/` is written by the bridge test
@@ -1120,12 +1287,13 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.9.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.10.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
-                           MSL (points, mesh with shadows/Pcf.Wide/SSAO,
-                           shadow depth pass, depth pre-pass, AO raw/blur/apply,
+                           MSL (points, mesh with shadows/Pcf.Wide/SSAO/cutout
+                           + double-sided, shadow depth pass with cutout,
+                           depth pre-pass with cutout, AO raw/blur/apply,
                            quad, post bright/blur/composite, custom MSL library),
                            MSAA targets + resolve, pipelines (sample-count cache keys),
                            depth states, samplers, buffers, textures, draws, depth
@@ -1151,6 +1319,7 @@ gpu3d/
     post_tests.blood       19 headless Metal tests (v0.7 HDR/post/MSAA/custom shader/PCF.Wide)
     ao_tests.blood         12 SSAO tests (2 pure + 10 headless Metal, v0.8)
     point_motion_tests.blood 10 point model + CylSpin tests (2 pure + 8 headless Metal, v0.9)
+    cutout_tests.blood     9 cutout/double-sided tests (1 pure + 8 headless Metal, v0.10)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md
