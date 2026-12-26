@@ -54,8 +54,10 @@ enum {
     id<MTLLibrary> library;
     id<MTLSamplerState> sampler;
     id<MTLSamplerState> sampler_repeat;
+    id<MTLSamplerState> sampler_shadow;
     id<MTLTexture> white_tex;
     id<MTLTexture> black_tex;
+    id<MTLTexture> depth_unit_tex;
     id<MTLDepthStencilState> depth_less;
     id<MTLDepthStencilState> depth_always;
     NSMutableDictionary<NSNumber *, id> *objects;
@@ -68,10 +70,13 @@ enum {
 @implementation G3DContextObj
 @end
 
+@class G3DShadowObj;
+
 @interface G3DTargetObj : NSObject {
 @public
     id<MTLTexture> tex;
     id<MTLTexture> depth;
+    G3DShadowObj *shadow;
     id<MTLBuffer> rbuf;
     uint64_t rbuf_len;
     uint32_t w;
@@ -121,6 +126,24 @@ enum {
 @end
 
 @implementation G3DTextureObj
+@end
+
+@interface G3DShadowObj : NSObject {
+@public
+    id<MTLTexture> tex;
+    uint32_t size;
+    float lvp[16];
+    float bias;
+    float normal_bias;
+    float slope_bias;
+    id<MTLCommandBuffer> cb;
+    id<MTLRenderCommandEncoder> enc;
+    BOOL open;
+    double gpu_ms;
+}
+@end
+
+@implementation G3DShadowObj
 @end
 
 // Registry: context handle -> G3DContextObj. Single process, lazily created.
@@ -216,6 +239,8 @@ static NSString *const kG3DMslSource =
     "    float4 fog_params;// x = fog far, y = 1 when fog enabled, z = 1 when pre-light (v0.5.0)\n"
     "    float4 hemi_sky;  // rgb = hemisphere sky irradiance (linear), a = 1 when enabled (v0.5.0)\n"
     "    float4 hemi_ground;// rgb = hemisphere ground irradiance (linear) (v0.5.0)\n"
+    "    float4x4 light_view_proj; // world -> light clip (orthographic shadow camera, v0.6.0)\n"
+    "    float4 shadow_params;     // x = shadow enabled, y = bias (depth units), z = normal_bias (world), w = slope_bias (depth per unit slope)\n"
     "};\n"
     "struct G3DMeshOut {\n"
     "    float4 pos [[position]];\n"
@@ -241,11 +266,40 @@ static NSString *const kG3DMslSource =
     "    o.vdist = length((u.view * world).xyz);\n"
     "    return o;\n"
     "}\n"
+    "float g3d_shadow_visibility(float3 wpos, float3 n, constant G3DMeshUniforms &u,\n"
+    "                            texture2d<float> shadow_tex, sampler shadow_samp) {\n"
+    "    float3 p = wpos + n * u.shadow_params.z;\n"
+    "    float4 lc = u.light_view_proj * float4(p, 1.0);\n"
+    "    if (lc.w <= 0.0) { return 1.0; }\n"
+    "    float3 sc = lc.xyz / lc.w;\n"
+    "    float2 uv = float2(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);\n"
+    "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || sc.z < 0.0 || sc.z > 1.0) { return 1.0; }\n"
+    "    float texel = 1.0 / float(shadow_tex.get_width());\n"
+    "    // Slope-scaled bias: grazing receivers (small ndl) get a larger depth\n"
+    "    // pull toward the light so the 3x3 nearest-texel taps cannot self-shadow\n"
+    "    // a flat surface (acne); sun-facing receivers add almost nothing, so\n"
+    "    // contact shadows stay attached.\n"
+    "    float3 ln = normalize(u.sun_dir.xyz);\n"
+    "    float ndl_s = max(dot(n, ln), 0.0);\n"
+    "    float slope = sqrt(max(1.0 - ndl_s * ndl_s, 0.0)) / max(ndl_s, 0.05);\n"
+    "    float cmp = sc.z + u.shadow_params.y - u.shadow_params.w * slope;\n"
+    "    float lit = 0.0;\n"
+    "    for (int dy = -1; dy <= 1; dy++) {\n"
+    "        for (int dx = -1; dx <= 1; dx++) {\n"
+    "            float2 tap = clamp(uv + float2(float(dx), float(dy)) * texel, 0.0, 1.0);\n"
+    "            float sd = shadow_tex.sample(shadow_samp, tap).r;\n"
+    "            lit += (sd >= cmp) ? 1.0 : 0.0;\n"
+    "        }\n"
+    "    }\n"
+    "    return lit / 9.0;\n"
+    "}\n"
     "fragment float4 g3d_mesh_fs(G3DMeshOut in [[stage_in]],\n"
     "                            constant G3DMeshUniforms &u [[buffer(1)]],\n"
     "                            texture2d<float> albedo_tex [[texture(0)]],\n"
     "                            texture2d<float> emissive_tex [[texture(1)]],\n"
-    "                            sampler samp [[sampler(0)]]) {\n"
+    "                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    "                            sampler samp [[sampler(0)]],\n"
+    "                            sampler shadow_samp [[sampler(1)]]) {\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
     "    bool has_fog = u.fog_params.y > 0.5;\n"
@@ -271,7 +325,13 @@ static NSString *const kG3DMslSource =
     "    float sl2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);\n"
     "    float3 l = u.sun_dir.xyz * rsqrt(max(sl2, 1e-12));\n"
     "    float ndl = max(dot(n, l), 0.0);\n"
-    "    float3 light = u.ambient.rgb + u.sun_color.rgb * ndl;\n"
+    "    // v0.6.0: shadow visibility scales ONLY the directional sun term\n"
+    "    // (ambient, hemisphere ambient and emissive are unaffected).\n"
+    "    float sun_vis = 1.0;\n"
+    "    if (u.shadow_params.x > 0.5) {\n"
+    "        sun_vis = g3d_shadow_visibility(in.wpos, n, u, shadow_tex, shadow_samp);\n"
+    "    }\n"
+    "    float3 light = u.ambient.rgb + u.sun_color.rgb * ndl * sun_vis;\n"
     "    if (u.hemi_sky.a > 0.5) {\n"
     "        light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
     "    }\n"
@@ -282,6 +342,20 @@ static NSString *const kG3DMslSource =
     "        outc = mix(outc, u.fog_color.rgb, fogf);\n"
     "    }\n"
     "    return float4(outc, alpha);\n"
+    "}\n"
+    "// ---- directional shadow-map depth pass (v0.6.0) ----\n"
+    "struct G3DShadowOut {\n"
+    "    float4 pos [[position]];\n"
+    "};\n"
+    "vertex G3DShadowOut g3d_shadow_vs(uint vid [[vertex_id]],\n"
+    "                                  device const float *verts [[buffer(0)]],\n"
+    "                                  constant G3DMeshUniforms &u [[buffer(1)]]) {\n"
+    "    uint b = vid * 8u;\n"
+    "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
+    "    float4 world = u.model * float4(p, 1.0);\n"
+    "    G3DShadowOut o;\n"
+    "    o.pos = u.light_view_proj * world;\n"
+    "    return o;\n"
     "}\n"
     "\n"
     "// ---- affine textured quad (screen-space pixel rect from a 2x3 transform) ----\n"
@@ -492,6 +566,23 @@ static id<MTLRenderPipelineState> g3d_quad4_pso(G3DContextObj *c, uint32_t fmt_k
     return g3d_finish_pso(c, key, pd);
 }
 
+static id<MTLRenderPipelineState> g3d_shadow_pso(G3DContextObj *c) {
+    NSString *key = @"shadow";
+    id<MTLRenderPipelineState> hit = c->pipelines[key];
+    if (hit) return hit;
+    id<MTLLibrary> lib = g3d_library(c);
+    if (!lib) return nil;
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = [lib newFunctionWithName:@"g3d_shadow_vs"];
+    pd.fragmentFunction = nil;
+    if (!pd.vertexFunction) {
+        fprintf(stderr, "gpu3d: shadow shader function missing\n");
+        return nil;
+    }
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    return g3d_finish_pso(c, key, pd);
+}
+
 static id<MTLDepthStencilState> g3d_depth_state(G3DContextObj *c, BOOL test) {
     if (test) {
         if (c->depth_less) return c->depth_less;
@@ -533,6 +624,18 @@ static id<MTLSamplerState> g3d_sampler_repeat(G3DContextObj *c) {
     return c->sampler_repeat;
 }
 
+static id<MTLSamplerState> g3d_sampler_shadow(G3DContextObj *c) {
+    if (c->sampler_shadow) return c->sampler_shadow;
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterNearest;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.normalizedCoordinates = YES;
+    c->sampler_shadow = [c->device newSamplerStateWithDescriptor:sd];
+    return c->sampler_shadow;
+}
+
 static id<MTLTexture> g3d_make_tex1x1(G3DContextObj *c, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
                                                                                  width:1 height:1 mipmapped:NO];
@@ -553,6 +656,33 @@ static id<MTLTexture> g3d_white_tex(G3DContextObj *c) {
 static id<MTLTexture> g3d_black_tex(G3DContextObj *c) {
     if (!c->black_tex) c->black_tex = g3d_make_tex1x1(c, 0, 0, 0, 255);
     return c->black_tex;
+}
+
+// 1x1 Depth32Float texture holding 1.0 (far): bound to the shadow sampler when
+// no shadow map (or an unreceiving mesh) is active so the fragment texture
+// arguments are always valid.
+static id<MTLTexture> g3d_depth_unit_tex(G3DContextObj *c) {
+    if (c->depth_unit_tex) return c->depth_unit_tex;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                 width:1 height:1 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> t = [c->device newTextureWithDescriptor:td];
+    if (!t) return nil;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = t;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    rp.depthAttachment.clearDepth = 1.0;
+    id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+    if (!cb) return nil;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return nil;
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    c->depth_unit_tex = t;
+    return c->depth_unit_tex;
 }
 
 // Active (open) target lookup: nil when the handle is wrong or no frame is open.
@@ -594,6 +724,8 @@ uint64_t gpu3d_ctx_new(void) {
         uint64_t h = g_next_ctx;
         g_next_ctx = h + 1;
         g_ctxs[[NSNumber numberWithUnsignedLongLong:h]] = c;
+        // Pre-create the 1x1 depth-1.0 stand-in while no frame is open.
+        (void)g3d_depth_unit_tex(c);
         return h;
     }
 }
@@ -939,7 +1071,7 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 104u) return G3D_E_INPUT;
+    if (!u || u_n < 124u) return G3D_E_INPUT;
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
     if (albedo_id == 0) {
@@ -977,11 +1109,21 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:u length:416 atIndex:1];
-    [t->enc setFragmentBytes:u length:416 atIndex:1];
+    [t->enc setVertexBytes:u length:496 atIndex:1];
+    [t->enc setFragmentBytes:u length:496 atIndex:1];
     [t->enc setFragmentTexture:albedo atIndex:0];
     [t->enc setFragmentTexture:emissive atIndex:1];
+    // v0.6.0: shadow map at texture(2) + nearest clamp sampler at sampler(1).
+    // When no shadow is enabled for this draw bind the 1x1 depth=1.0 stand-in
+    // (the shader skips sampling unless shadow_params.x > 0.5).
+    BOOL use_shadow = (u[120] > 0.5f) && (t->shadow != nil);
+    id<MTLTexture> shadow_tex = use_shadow ? t->shadow->tex : g3d_depth_unit_tex(c);
+    if (!shadow_tex) return G3D_E_ALLOC;
+    id<MTLSamplerState> ssamp = g3d_sampler_shadow(c);
+    if (!ssamp) return G3D_E_ALLOC;
+    [t->enc setFragmentTexture:shadow_tex atIndex:2];
     [t->enc setFragmentSamplerState:samp atIndex:0];
+    [t->enc setFragmentSamplerState:ssamp atIndex:1];
     [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
                         indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
     return G3D_OK;
@@ -1086,5 +1228,167 @@ int64_t gpu3d_draw_quad4(uint64_t ch, uint64_t tid, uint64_t texid, const float 
     [tgt->enc setFragmentSamplerState:samp atIndex:0];
     [tgt->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     if (scissored) [tgt->enc setScissorRect:full];
+    return G3D_OK;
+}
+
+// --- directional shadow maps (v0.6.0) ---------------------------------------------------------
+
+int64_t gpu3d_shadow_new(uint64_t ch, const float *lvp, size_t lvp_n, uint64_t size, float bias, float normal_bias, float slope_bias) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!lvp || lvp_n < 16u || size < 16u || size > 4096u) return G3D_E_INPUT;
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                     width:(NSUInteger)size height:(NSUInteger)size mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [c->device newTextureWithDescriptor:td];
+        if (!tex) return G3D_E_ALLOC;
+        G3DShadowObj *s = [[G3DShadowObj alloc] init];
+        s->tex = tex;
+        s->size = (uint32_t)size;
+        memcpy(s->lvp, lvp, 16u * sizeof(float));
+        s->bias = bias;
+        s->normal_bias = normal_bias;
+        s->slope_bias = slope_bias;
+        return (int64_t)g3d_obj_put(c, s);
+    }
+}
+
+int64_t gpu3d_shadow_free(uint64_t ch, uint64_t sid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DShadowObj class]]) return G3D_E_HANDLE;
+    G3DShadowObj *s = (G3DShadowObj *)o;
+    if (s->open) return G3D_E_FRAME;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:sid]];
+    return G3D_OK;
+}
+
+int64_t gpu3d_shadow_begin(uint64_t ch, uint64_t sid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DShadowObj class]]) return G3D_E_HANDLE;
+    G3DShadowObj *s = (G3DShadowObj *)o;
+    if (s->open) return G3D_E_FRAME;
+    @autoreleasepool {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.depthAttachment.texture = s->tex;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.depthAttachment.clearDepth = 1.0;
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        if (!cb) return G3D_E_GPU;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return G3D_E_GPU;
+        s->cb = cb;
+        s->enc = enc;
+        s->open = YES;
+        return G3D_OK;
+    }
+}
+
+int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, const float *u, size_t u_n, uint64_t cull) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id so = g3d_obj_get(c, sid);
+    if (![so isKindOfClass:[G3DShadowObj class]]) return G3D_E_HANDLE;
+    G3DShadowObj *s = (G3DShadowObj *)so;
+    if (!s->open || s->enc == nil) return G3D_E_FRAME;
+    id mo = g3d_obj_get(c, mid);
+    if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
+    G3DMeshObj *m = (G3DMeshObj *)mo;
+    if (!u || u_n < 124u) return G3D_E_INPUT;
+    id<MTLRenderPipelineState> pso = g3d_shadow_pso(c);
+    if (!pso) return G3D_E_PIPELINE;
+    [s->enc setRenderPipelineState:pso];
+    [s->enc setDepthStencilState:g3d_depth_state(c, YES)];
+    [s->enc setCullMode:cull != 0 ? MTLCullModeBack : MTLCullModeNone];
+    [s->enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [s->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
+    [s->enc setVertexBytes:u length:496 atIndex:1];
+    [s->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                        indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    return G3D_OK;
+}
+
+int64_t gpu3d_shadow_end(uint64_t ch, uint64_t sid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DShadowObj class]]) return G3D_E_HANDLE;
+    G3DShadowObj *s = (G3DShadowObj *)o;
+    if (!s->open || s->enc == nil) return G3D_E_FRAME;
+    @autoreleasepool {
+        [s->enc endEncoding];
+        s->enc = nil;
+        id<MTLCommandBuffer> cb = s->cb;
+        s->cb = nil;
+        s->open = NO;
+        if (!cb) return G3D_E_GPU;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gpu3d: shadow pass failed: %s\n",
+                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
+            return G3D_E_GPU;
+        }
+        double ms = 0.0;
+        if (@available(macOS 10.15, *)) {
+            double start = cb.GPUStartTime;
+            double end = cb.GPUEndTime;
+            if (end > start && start > 0.0) ms = (end - start) * 1000.0;
+        }
+        s->gpu_ms = ms;
+        return G3D_OK;
+    }
+}
+
+double gpu3d_shadow_ms(uint64_t ch, uint64_t sid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0.0;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DShadowObj class]]) return 0.0;
+    return ((G3DShadowObj *)o)->gpu_ms;
+}
+
+int64_t gpu3d_target_set_shadow(uint64_t ch, uint64_t tid, uint64_t sid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, tid);
+    if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)o;
+    if (t->open) return G3D_E_FRAME;
+    if (sid == 0) {
+        t->shadow = nil;
+        return G3D_OK;
+    }
+    id so = g3d_obj_get(c, sid);
+    if (![so isKindOfClass:[G3DShadowObj class]]) return G3D_E_HANDLE;
+    t->shadow = (G3DShadowObj *)so;
+    return G3D_OK;
+}
+
+// Writes the bound shadow map's uniform data for main-pass mesh draws:
+// out[0..16] = light_view_proj (column-major), out[16] = bias,
+// out[17] = normal_bias, out[18] = 1.0 when a shadow map is bound else 0.0,
+// out[19] = slope_bias. Always succeeds for a valid target (valid flag covers no shadow).
+int64_t gpu3d_target_shadow_info(uint64_t ch, uint64_t tid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, tid);
+    if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)o;
+    if (!out || out_n < 20u) return G3D_E_INPUT;
+    for (int i = 0; i < 20; i++) out[i] = 0.0f;
+    if (t->shadow) {
+        memcpy(out, t->shadow->lvp, 16u * sizeof(float));
+        out[16] = t->shadow->bias;
+        out[17] = t->shadow->normal_bias;
+        out[18] = 1.0f;
+        out[19] = t->shadow->slope_bias;
+    }
     return G3D_OK;
 }

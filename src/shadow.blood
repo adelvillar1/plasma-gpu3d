@@ -1,0 +1,213 @@
+/// Directional shadow mapping for gpu3d (v0.6.0): a context-owned square
+/// `Depth32Float` shadow map rendered depth-only from an orthographic light
+/// view-projection (`ShadowMap.begin` / `draw_mesh` / `end`), then bound to a
+/// `RenderTarget` (`set_shadow`) so main-pass lit meshes sample it with a 3×3
+/// PCF comparison and scale only the directional sun term.
+///
+/// Existing v0.1–v0.5 behaviour is unchanged: with no shadow pass and no
+/// `set_shadow`, every draw runs the original single-pass pipeline.
+namespace gpu3d
+
+/// Minimum accepted shadow-map side length in texels.
+pub const SHADOW_MAP_MIN: u64 = 16
+/// Default shadow-map side length in texels (`ShadowConfig.new`).
+pub const SHADOW_MAP_DEFAULT: u64 = 2048
+/// Maximum accepted shadow-map side length in texels.
+pub const SHADOW_MAP_MAX: u64 = 4096
+
+/// Shadow-map configuration for one directional light (v0.6.0).
+///
+/// The shadow map is a square `Depth32Float` texture rendered with a
+/// depth-only pipeline: each caster vertex is transformed by
+/// `light_view_proj * model`, tested `less_equal` and written to depth cleared
+/// to `1.0`. The lit-mesh fragment shader then projects the receiver position
+/// (offset along its normal by `normal_bias`) through the same matrix, maps
+/// light NDC `x/y` to shadow UV and compares `stored_depth >= receiver_depth +
+/// bias` per tap over a 3×3 texel neighbourhood (9 taps, average → 10 shadow
+/// levels: a soft PCF edge, never binary). Receivers outside the shadow
+/// frustum (`uv` or depth outside `[0,1]`) stay fully lit.
+@derive(Copy)
+pub struct ShadowConfig {
+    /// World → light clip matrix (orthographic projection × light view) in
+    /// Metal clip conventions: NDC `x/y` in `[-1, 1]`, depth `z` in `[0, 1]`
+    /// (near → 0, far → 1). Build it as `geom.Mat4.mul(ortho_projection(hw,
+    /// hh, near, far), geom.Mat4.look_at(light_eye, target, up))` with
+    /// `light_eye = focus + light_dir * distance` (`light_dir` points **toward**
+    /// the light, e.g. the Sun).
+    pub light_view_proj: geom.Mat4
+    /// Shadow-map texels per side (square), `SHADOW_MAP_MIN..=SHADOW_MAP_MAX`.
+    pub map_size: u64
+    /// Signed comparison bias added to the receiver's light-space depth before
+    /// the `stored >= receiver + bias` test, in `[0, 1]` depth units. Negative
+    /// pulls the receiver toward the light (less acne, more peter-panning;
+    /// the same sign convention as Three.js `shadow.bias`). Typical values:
+    /// `-0.0005..-0.0001` for an orthographic light spanning a few hundred
+    /// metres with `Depth32Float`.
+    pub bias: f32
+    /// World-space offset along the receiver's shading normal applied before
+    /// projecting into light space (normal-offset acne control: moves the
+    /// sample off the surface while keeping contact shadows attached). In the
+    /// same world units as `light_view_proj`.
+    pub normal_bias: f32
+    /// Slope-scaled depth bias (non-negative `[0, 1]` depth units). The shader
+    /// adds `-slope_bias * slope` to the comparison bias, where
+    /// `slope = sqrt(1 - ndl²) / max(ndl, 0.05)` is the tangent of the angle
+    /// between the receiver normal and the light (so flat sun-facing ground
+    /// adds little, while grazing walls get much more pull toward the light).
+    /// Use it to remove self-shadow banding on surfaces at grazing light
+    /// angles without over-biasing flat receivers into peter-panning. Typical
+    /// value for a 2048² map spanning ±450 m: `0.0003..0.0005` (≈ 1–1.5
+    /// shadow texels per unit slope). `0` disables the term (default).
+    pub slope_bias: f32
+}
+
+/// Builds a default shadow configuration for `light_view_proj`: `map_size`
+/// `SHADOW_MAP_DEFAULT` (2048), `bias` 0, `normal_bias` 0, `slope_bias` 0.
+pub fn ShadowConfig.new(light_view_proj: geom.Mat4) -> ShadowConfig {
+    ShadowConfig {
+        light_view_proj: light_view_proj,
+        map_size: SHADOW_MAP_DEFAULT,
+        bias: 0.0,
+        normal_bias: 0.0,
+        slope_bias: 0.0
+    }
+}
+
+/// A context-owned directional shadow map (depth-only, square `Depth32Float`).
+///
+/// Render it with `begin`, `draw_mesh` for each caster (`MeshOpts.cast_shadow`
+/// must be `true`; other meshes are skipped), then `end` — one command buffer
+/// that commits and waits. Bind it to a target with `rt.set_shadow(.Some(sm))`
+/// and every main-pass `draw_mesh` with `MeshOpts.receive_shadow` (default
+/// `true`) samples it. The shadow map persists across frames until re-rendered
+/// (update it when the light or casters change) and can be bound to several
+/// targets. Release with `ShadowMap.release`; targets bound to it hold their
+/// own reference until `set_shadow(.None)` / the context drops.
+@derive(Copy)
+pub struct ShadowMap {
+    priv id: u64
+    /// Side length in texels (square).
+    pub map_size: u64
+    /// Configuration the map was created with.
+    pub cfg: ShadowConfig
+}
+
+/// Creates a shadow map from `cfg`. Fails `.BadInput` when `map_size` is
+/// outside `SHADOW_MAP_MIN..=SHADOW_MAP_MAX`, `.OutOfMemory` when the depth
+/// texture cannot be allocated, `.BadHandle` on a stale context.
+pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap needs { gpu3d.GpuMetal } fails { GpuError } {
+    if cfg.map_size < SHADOW_MAP_MIN || cfg.map_size > SHADOW_MAP_MAX {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_shadow_new(
+        ctx.handle,
+        cfg.light_view_proj.m,
+        cfg.map_size,
+        cfg.bias,
+        cfg.normal_bias,
+        cfg.slope_bias,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    ShadowMap { id: rc.to_u64(), map_size: cfg.map_size, cfg: cfg }
+}
+
+/// Begins the shadow depth pass: creates a command buffer and opens a
+/// depth-only render pass clearing the map to `1.0` (far). Follow with
+/// `draw_mesh` calls and `end`. Fails `.FrameState` when the pass is already
+/// open or the shadow map is stale (`.BadHandle`).
+pub fn ShadowMap.begin(sm: ShadowMap, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_shadow_begin(ctx.handle, sm.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Draws `mesh` into the open shadow depth pass using `opts.model` and
+/// `opts.cull_back` (front faces CCW; back faces culled when `cull_back`).
+/// Depth-only: albedo/emissive/lighting/fog fields are ignored, and the draw
+/// is skipped entirely unless `opts.cast_shadow` is `true` (default `false`).
+/// Fails `.FrameState` without an open shadow pass, `.BadInput` for a
+/// singular model matrix, `.BadHandle` for a stale mesh/shadow map.
+pub fn ShadowMap.draw_mesh(
+    sm: ShadowMap,
+    ctx: GpuContext,
+    mesh: Mesh,
+    opts: MeshOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !opts.cast_shadow {
+        return
+    }
+    let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
+        .Some(nm) => nm
+        .None => fail .BadInput
+    }
+    let zero3: [f32; 3] = [0.0, 0.0, 0.0]
+    let one3: [f32; 3] = [1.0, 1.0, 1.0]
+    let uniforms = mesh_uniform_floats(
+        opts.model,
+        geom.Mat4.identity(),
+        geom.Mat4.identity(),
+        normal_mat,
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        zero3,
+        zero3,
+        zero3,
+        one3,
+        .None,
+        .None,
+        0.0,
+        1.0,
+        .Some(sm.cfg),
+    )
+    let cull: u64 = if opts.cull_back { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_shadow_draw(ctx.handle, sm.id, mesh.id, uniforms.view_of(), cull)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Ends the shadow depth pass, commits its command buffer and waits for GPU
+/// completion. Fails `.FrameState` without an open pass, `.BadHandle` on a
+/// stale shadow map, `.GpuFailure` when the command buffer fails.
+pub fn ShadowMap.end(sm: ShadowMap, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_shadow_end(ctx.handle, sm.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// GPU time of the most recent completed shadow pass in milliseconds (0.0
+/// before the first pass or when the driver reports no span).
+pub fn ShadowMap.gpu_ms_last(sm: ShadowMap, ctx: GpuContext) -> f64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_shadow_ms(ctx.handle, sm.id)
+}
+
+/// Releases the shadow map's depth texture. Fails `.FrameState` while its
+/// depth pass is open, `.BadHandle` on a stale handle. Targets that still have
+/// it bound keep their own reference until `set_shadow(.None)`.
+pub fn ShadowMap.release(sm: ShadowMap, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_shadow_free(ctx.handle, sm.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Binds (or clears with `.None`) the shadow map sampled by this target's
+/// main-pass `draw_mesh` calls (`MeshOpts.receive_shadow` true, the default).
+/// The map should have completed at least one `ShadowMap.end` pass; before
+/// that its depth is uninitialised. The binding persists across frames until
+/// changed, so a static light/caster set only re-renders the shadow pass when
+/// it actually changes. Fails `.FrameState` while a frame is open, `.BadHandle`
+/// for a stale target or shadow map.
+pub fn RenderTarget.set_shadow(rt: RenderTarget, shadow: Option<ShadowMap>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let sid: u64 = match shadow {
+        .Some(s) => s.id
+        .None => 0u64
+    }
+    let rc = GpuMetal.gpu3d_target_set_shadow(rt.ctx.handle, rt.id, sid)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

@@ -76,6 +76,14 @@ pub struct MeshOpts {
     /// Depth test `less_equal` with depth writes (needed for correct occlusion);
     /// `false` compares `always` and writes no depth.
     pub depth_test: bool
+    /// Counts as a shadow-map caster in `ShadowMap.draw_mesh` (v0.6.0).
+    /// Default `false`; ignored by `RenderTarget.draw_mesh` (main pass).
+    pub cast_shadow: bool
+    /// Samples the target's bound shadow map and multiplies only the
+    /// directional sun term by the 3×3 PCF visibility factor (v0.6.0).
+    /// Default `true`; has no effect when no shadow map is bound
+    /// (`RenderTarget.set_shadow`), so v0.1–v0.5 output is unchanged.
+    pub receive_shadow: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -158,6 +166,8 @@ pub fn MeshOpts.default() -> MeshOpts {
         blend_alpha: false,
         cull_back: true,
         depth_test: true,
+        cast_shadow: false,
+        receive_shadow: true,
     }
 }
 
@@ -297,6 +307,35 @@ pub fn RenderTarget.draw_mesh(
         .Some(_) => opts.emissive_strength
         .None => 0.0
     }
+    // v0.6.0: query the target's bound shadow map; when present and the mesh
+    // receives shadows, the light-view-projection/bias/normal-bias go into the
+    // uniform block and the fragment shader multiplies the sun term by a 3×3
+    // PCF visibility factor.
+    let shadow_opt: Option<ShadowConfig> = if opts.receive_shadow {
+        let info = Vec.with_capacity<f32>(20u64)
+        for _ in 0..20u64 {
+            info.push(0.0)
+        }
+        let src = GpuMetal.gpu3d_target_shadow_info(rt.ctx.handle, rt.id, mut info)
+        if src == 1i64 && info[18] > 0.5 {
+            .Some(ShadowConfig {
+                light_view_proj: geom.Mat4 { m: [
+                    info[0], info[1], info[2], info[3],
+                    info[4], info[5], info[6], info[7],
+                    info[8], info[9], info[10], info[11],
+                    info[12], info[13], info[14], info[15]
+                ] },
+                map_size: 0u64,
+                bias: info[16],
+                normal_bias: info[17],
+                slope_bias: info[19]
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     let uniforms = mesh_uniform_floats(
         opts.model,
         view,
@@ -311,6 +350,7 @@ pub fn RenderTarget.draw_mesh(
         opts.hemi,
         em_strength,
         opts.alpha,
+        shadow_opt,
     )
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })

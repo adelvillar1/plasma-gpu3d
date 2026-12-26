@@ -216,3 +216,23 @@ ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
 points ≈ 317–339 fps, 51.2k-tri textured mesh ≈ 2.65–3.37k fps wall at
 1280×880; all well above the 30 fps interactive target. v0.1.0 baseline was
 356–451 / 313–339 fps (same band).
+
+## v0.6.0 (directional shadow mapping) — bench unchanged
+
+The v0.6.0 shadow pass is opt-in (`ShadowMap.begin/draw_mesh/end` + `set_shadow`)
+and adds one uniform matrix + 9 texture taps to the lit-mesh fragment shader;
+the three bench scenes never bind a shadow map, so their figures are unchanged.
+Re-run of `blood run --release gpu3d.main -- --bench` at v0.6.0 (same M4
+1280×880, 30 frames after 3 warm-up):
+
+```
+clear  target=1280x880 frames=30 wall_ms avg=0.386979... gpu_ms avg=0.019868... fps=2584.12
+points n=200000 ... wall_ms avg=2.973 min=2.569 max=5.970 gpu_ms avg=2.501 fps=336.36 gate_30fps=true
+points n=280000 ... wall_ms avg=2.785 min=2.640 max=3.600 gpu_ms avg=2.432 fps=359.01 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 ... lit_pixels=231635 wall_ms avg=0.3465 min=0.2905 max=1.2625 gpu_ms avg=0.0980 fps=2885.83 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Example render `blood run --release gpu3d.main` is byte-identical (4,591 bytes,
+FNV-1a `11055441112470911195`). The consumer-side shadow-pass cost (2048² map,
+~500 caster triangles) is measured in the app's `BENCH-VIEWS.md` (Wave 6b.2).

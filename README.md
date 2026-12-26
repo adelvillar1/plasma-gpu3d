@@ -6,10 +6,24 @@ textured meshes, affine textured quads (normal or screen blend), pixel
 readback to PNG, and an optional bridge that presents a target's texture
 inside a `pkg/ui` window.
 
-Status: **v0.5.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.6.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.6.0 adds **directional shadow mapping**: `ShadowConfig { light_view_proj,
+map_size, bias, normal_bias, slope_bias }`, a context-owned square `Depth32Float`
+`ShadowMap` (`ctx.shadow_map(cfg)`, depth-only pass `begin` / `draw_mesh` /
+`end`), `RenderTarget.set_shadow(Option<ShadowMap>)` and per-mesh
+`MeshOpts.cast_shadow` / `MeshOpts.receive_shadow` flags. Main-pass lit meshes
+project the receiver (normal-biased) through the orthographic light matrix,
+sample the shadow map with a 3×3 manual PCF comparison (bias + a slope-scaled
+bias term that pulls grazing receivers toward the light), and multiply **only**
+the directional sun term by the visibility factor (ambient, hemisphere and
+emissive untouched; outside the light frustum stays lit). The lit-mesh uniform
+block grew from 104 to 124 floats (adds `light_view_proj` + `shadow_params`);
+`ortho_projection(half_w, half_h, near, far)` builds the orthographic light
+projection. Defaults (no `set_shadow`) leave every v0.1–v0.5 draw byte-identical.
 
 v0.5.0 adds a **hemisphere ambient** term (`Hemi { sky, ground }`,
 `MeshOpts.hemi: Option<Hemi>`; the light sum gains
@@ -157,12 +171,60 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
-| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0)` plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound). |
+| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
 | `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
 | `RenderTarget.draw_textured_quad_corners(rt, tex, corners: [f32; 8], opts: QuadOpts) fails { GpuError }` (v0.3) | One textured quad from four explicit viewport-pixel corners `TL, TR, BL, BR` (`[TLx,TLy,TRx,TRy,BLx,BLy,BRx,BRy]`). UV corners `(u0,v0)`, `(u1,v0)`, `(u0,v1)`, `(u1,v1)` from `opts.uv` are interpolated across the two triangles; same alpha/blend/clip semantics as `draw_textured_quad`. The fourth corner is exact, so adjacent quads sharing corners (a projected cell grid) tile with no affine parallelogram gaps. |
+
+### Directional shadows (v0.6.0; `src/shadow.blood`)
+
+An explicit two-stage flow: render the shadow map depth-only for the casters,
+then bind it to the target and draw the main frame. The map persists across
+frames until re-rendered (update it when the light or the caster set changes).
+
+```blood
+let cfg = ShadowConfig {
+    light_view_proj: geom.Mat4.mul(
+        ortho_projection(450.0, 450.0, 1.0, 1600.0),
+        geom.Mat4.look_at(sun_dir.scale(1000.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0))),
+    map_size: 2048, bias: -0.0004, normal_bias: 0.06, slope_bias: 0.00033
+}
+let sm = ctx.shadow_map(cfg)?
+sm.begin(ctx)?
+for each caster:  { let o = opts; o.cast_shadow = true; sm.draw_mesh(ctx, mesh, o)? }
+sm.end(ctx)?                       // commits + waits; sm.gpu_ms_last(ctx)
+rt.set_shadow(.Some(sm))?
+rt.begin_frame(clear, 1.0)?        // main frame samples the bound map
+rt.draw_mesh(mesh, cam, opts)?     // opts.receive_shadow = true (default)
+rt.end_frame()?
+```
+
+| Signature | Meaning |
+| --- | --- |
+| `ShadowConfig { light_view_proj: geom.Mat4, map_size: u64, bias: f32, normal_bias: f32, slope_bias: f32 }` (`@derive(Copy)`), `ShadowConfig.new(light_view_proj)` | Orthographic directional-light settings. `light_view_proj` maps world → light clip (Metal: NDC x/y `[-1,1]`, depth 0 near → 1 far). `map_size` texels per side (`SHADOW_MAP_MIN` 16 .. `SHADOW_MAP_MAX` 4096; default `SHADOW_MAP_DEFAULT` 2048). `bias` is a signed depth-compare bias in light-space depth units added to the receiver (`negative` pulls toward the light; same sign as Three.js `shadow.bias`). `normal_bias` is a world-space offset along the receiver's shading normal before projection. `slope_bias` (default 0) adds `-slope_bias * slope`, `slope = sqrt(1 - ndl²) / max(ndl, 0.05)`, to the comparison bias: grazing receivers (small ndl) pull much further toward the light so the 3×3 nearest-texel taps cannot self-shadow a flat surface (acne), while flat sun-facing receivers add almost nothing (no peter-panning). Typical `0.0003..0.0005` for a 2048² map spanning ±450 m. `new` defaults: 2048, bias 0, normal_bias 0, slope_bias 0. |
+| `ortho_projection(half_w: f32, half_h: f32, near: f32, far: f32) -> geom.Mat4` | Pure Metal-convention orthographic projection: view-space x/y in `±half` → NDC `[-1,1]`, view depth `near → 0`, `far → 1`, `w = 1`. Use `Mat4.mul(ortho_projection(...), Mat4.look_at(light_eye, target, up))` for `ShadowConfig.light_view_proj`. |
+| `GpuContext.shadow_map(ctx, cfg: ShadowConfig) -> ShadowMap fails { GpuError }` | Allocates a square `Depth32Float` shadow texture (`RenderTarget | ShaderRead`, private). `.BadInput` for a size outside 16..=4096. |
+| `ShadowMap { map_size: u64, cfg: ShadowConfig }` (`@derive(Copy)`) | Context-owned shadow-map handle. |
+| `ShadowMap.begin(sm, ctx) fails { GpuError }` | Opens the depth-only shadow pass (clears depth to `1.0`, far). `.FrameState` if already open. |
+| `ShadowMap.draw_mesh(sm, ctx, mesh, opts: MeshOpts) fails { GpuError }` | Depth-only caster draw using `opts.model` and `opts.cull_back` (front faces CCW; depth `less_equal` + write). Skipped (no-op) unless `opts.cast_shadow` is `true`. Other material fields are ignored. `.FrameState` without an open pass, `.BadInput` for a singular model, `.BadHandle` for a stale mesh/map. |
+| `ShadowMap.end(sm, ctx) fails { GpuError }` | Ends the pass, commits its command buffer and waits (like `end_frame`); records GPU time. `.FrameState` when not open. |
+| `ShadowMap.gpu_ms_last(sm, ctx) -> f64` | GPU time (ms) of the last completed shadow pass (0.0 before the first). |
+| `ShadowMap.release(sm, ctx) fails { GpuError }` | Frees the shadow map (`.FrameState` while its pass is open, `.BadHandle` if already released). A target that still has it bound keeps its own reference until `set_shadow(.None)` / `ctx.drop()`. |
+| `RenderTarget.set_shadow(rt, shadow: Option<ShadowMap>) fails { GpuError }` | Binds / clears the shadow map sampled by this target's main-pass `draw_mesh` calls (outside a frame; `.FrameState` while open, `.BadHandle` for stale handles). Persists across frames. |
+| `MeshOpts.cast_shadow: bool` (default `false`) | Marks the mesh as a caster for `ShadowMap.draw_mesh`; ignored in `RenderTarget.draw_mesh`. |
+| `MeshOpts.receive_shadow: bool` (default `true`) | Samples the target's bound shadow map (when set) and scales only the sun term by the 3×3 PCF visibility. No effect when no shadow map is bound. |
+
+Shadow math: each caster vertex goes through `light_view_proj * model`; the
+receiver samples the map at the light-NDC-mapped UV (row 0 = light NDC y +1)
+of its normal-offset world position, comparing
+`stored_depth >= receiver_depth + bias - slope_bias * slope` at 9 taps (±1
+texel, clamp-to-edge) and averaging them (10 shadow levels — a soft PCF edge,
+never binary). Receivers
+whose light-space UV or depth fall outside `[0,1]` stay fully lit. Only
+`ambient + hemi + sun_color * max(dot(N, sun_dir), 0) * visibility` feeds the
+light; emissive is untouched.
 
 ### Packing, quad transforms, colour helpers (pure; `src/pack.blood`)
 
@@ -171,7 +233,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; the packed alpha is **`colors[3]`**; `alphas` is length-validated only (values ignored, never multiplied). `.None` on length mismatch or `n == 0`. |
 | `pack_points_uniform(positions, colors, size, alpha) -> Option<Vec<f32>>` | Same with `colors` = `3n` and shared size/alpha. |
 | `pack_mesh(positions, normals, uvs) -> Option<Vec<f32>>` | `8n` floats `[px,py,pz, nx,ny,nz, u,v]`. |
-| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_map_strength, alpha) -> Vec<f32>` | The 104-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog; v0.5 adds `fog_params.z` pre-light flag and `hemi` sky/ground/enabled). |
+| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_map_strength, alpha, shadow) -> Vec<f32>` | The 124-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog; v0.5 adds `fog_params.z` pre-light flag and `hemi` sky/ground/enabled; v0.6 adds `light_view_proj` at 104..120 and `shadow_params` enabled/bias/normal_bias/slope_bias at 120..124). |
 | `QuadTransform { a, b, c, d, tx, ty }` (`@derive(Copy)`) | 2×3 affine map from unit-quad `(u,v)` to viewport pixels. |
 | `QuadTransform.new(a,b,c,d,tx,ty)`, `.identity()`, `.translate(tx,ty)`, `.from_rect(x,y,w,h)`, `.rotate(rad)`, `.compose(outer, inner)` | Constructors and composition (`outer(inner(u,v))`). |
 | `QuadTransform.apply(t, u, v) -> (f32, f32)`, `.inverse(t, x, y) -> Option<(f32, f32)>` | Forward map, and pixel → unit-quad inverse (`.None` when singular). |
@@ -179,7 +241,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `quad_uv(index: u64) -> (f32, f32)` | Corner UVs of the quad's six vertices (`(0,0),(1,0),(0,1)` and `(0,1),(1,0),(1,1)`). |
 | `srgb8_from_linear(v: f32) -> u8` | Linear light → sRGB byte (clamped, NaN → 0, rounded). |
 | `linear_from_srgb8(b: u8) -> f32` | sRGB byte → linear light (exact inverse at byte granularity). |
-| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 104` | Packing constants. |
+| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 124`, `SHADOW_MAP_MIN = 16`, `SHADOW_MAP_DEFAULT = 2048`, `SHADOW_MAP_MAX = 4096` | Packing and shadow-map constants. |
 
 ### Readback (`src/readback.blood`)
 
@@ -409,9 +471,10 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 - Targets: each side ≤ `MAX_TARGET_DIM` (16,384) and `w*h` ≤
   `MAX_TARGET_PIXELS` (67,108,864 ≈ 256 MiB RGBA8). Textures share the same
   limits. Point clouds ≤ `MAX_POINTS` (20,000,000). Mesh indices are `u32`.
-- One render pass per frame (clear colour + depth, then draws, store). No
-  MSAA, no mipmaps, no shadow maps, no depth prepass, no compute, no instanced
-  mesh draws (the point cloud is the only instanced path), no custom shaders.
+- One render pass per frame (clear colour + depth, then draws, store) plus an
+  optional separate depth-only shadow pass (`ShadowMap.begin/end`, its own
+  command buffer). No MSAA, no mipmaps, no compute, no instanced mesh draws
+  (the point cloud is the only instanced path), no custom shaders.
 - Sampler is fixed: linear min/mag, no mip levels; textures are clamp-to-edge
   by default and repeat-addressed when uploaded with `texture_wrapped` (mesh
   draws pick the repeat sampler when the bound albedo or emissive map is
@@ -424,6 +487,15 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   ambient (`MeshOpts.hemi`, v0.5) + additive emissive + per-mesh linear tint +
   optional smoothstep aerial fog (post-light v0.4 default, or pre-light
   `Fog.new_pre_light` v0.5); no specular/normal maps/point lights/exp2 fog.
+  Shadow mapping (v0.6.0) is one orthographic directional depth map, fixed 3×3
+  texel PCF (9 manual comparisons, nearest depth filtering — 10 shadow levels,
+  no rotated disc/PCSS/soft-area lights), `Depth32Float` ≤ 4096² per map, any
+  number of shadow maps per context (one bound per target), constant bias +
+  normal offset + a linear slope-scaled bias term (no derivative-based
+  per-pixel slope bias, no cascade/atlas), and it scales only the sun term of
+  lit meshes (points and textured quads never shadow or receive). Shadow maps are
+  written by `ShadowMap.*` and sampled by main-pass `draw_mesh`; a target
+  cannot sample a target.
   `emissive_map` is a plain RGB map scaled by `emissive_strength`, not a mask.
   Fog exists only on the lit-mesh pipeline: screen-space textured quads have no
   view-space position (no fog parameter).
@@ -490,22 +562,24 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 29 tests: 29 passed (dev)
+blood test .                                                # 32 tests: 32 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-29 tests, all headless (no window except the bridge test's headless pkg/ui
+32 tests, all headless (no window except the bridge test's headless pkg/ui
 window):
 
-- `tests/pure_tests.blood` (13, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
+- `tests/pure_tests.blood` (14, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
   curve and every-byte round trip, point/mesh/uniform packing layouts and
   rejections, the `colors[3]`-is-alpha / `alphas`-ignored pack contract,
   `QuadTransform` apply/inverse/rotate/compose/singular, pixel→NDC
   and quad UV tables, orbit eye placement/clamping/NaN, camera view/projection
-  (near→0, far→1), `Camera.project` and `Camera.screen_ray`, option defaults.
-- `tests/metal_tests.blood` (13, Metal headless): exact clear sRGB bytes;
+  (near→0, far→1), `Camera.project` and `Camera.screen_ray`, option defaults
+  (incl. `cast_shadow` false / `receive_shadow` true, `ShadowConfig.new`), the
+  124-float uniform layout with shadow slots and `ortho_projection`.
+- `tests/metal_tests.blood` (16, Metal headless): exact clear sRGB bytes;
   frame/argument typed errors (zero-size, too large, begin twice, draw/end
   without begin, readback before/while frame, release while open, double
   release, dropped context, `Rgba16f` readback, bad texture length, bad cloud
@@ -528,7 +602,20 @@ window):
   pipelines and rejects readback; v0.5 hemisphere ambient by normal up-axis
   (sky `/` horizontal mix `/` ground strips, `.None` = no light, adds to
   sun+ambient) and pre-light vs post-light fog (albedo fade + emissive
-  attenuation vs shaded mix, beyond-far = fog colour lit by ambient).
+  attenuation vs shaded mix, beyond-far = fog colour lit by ambient);
+  v0.6 directional shadows (`directional shadow darkens the ground under a
+  caster and moves with the light`: overhead shadow under a floating box,
+  3×3 PCF intermediate edge pixel, persistence across frames, light azimuth
+  rotated 90°/180° moves the shadow to the away-from-sun side, `cast_shadow`
+  false / `receive_shadow` false / no shadow / `set_shadow(.None)` identical
+  to baseline, ambient-only no effect, ambient+hemi+sun shadowed pixel equals
+  the sun-off render, outside-frustum receiver lit, bias sign wiring, normal
+  bias wiring, flat plane no acne, slope-bias grazing plane (0.342 ndl tilted
+  quad: acne pixels > 200 at slope_bias 0, 0 at 0.008, centre reads full lit);
+  `shadow map lifecycle, binding and errors
+  are typed`: bad map sizes BadInput, draw/end without begin, begin twice,
+  release while open, `set_shadow` while frame open, stale shadow handle,
+  bound-map retention after `ShadowMap.release`, double release BadHandle).
 - `tests/bridge_tests.blood` (1, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
@@ -543,26 +630,27 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.2.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.6.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
-                           MSL (points, mesh, quad), pipelines, depth states,
-                           sampler, targets, buffers, textures, draws, readback
+                           MSL (points, mesh, shadow depth pass, quad), pipelines,
+                           depth states, samplers, targets, buffers, textures, draws, readback
     metal_ffi.blood        extern service GpuMetal (gpu3d_* C entry points)
     context.blood          GpuContext, RenderTarget, TargetFormat, GpuError, frame lifecycle
     buffers.blood          PointCloud, Mesh, Texture upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
-    pack.blood             pack_points/mesh, mesh_uniform_floats, QuadTransform, sRGB helpers (pure)
+    pack.blood             pack_points/mesh, mesh_uniform_floats, ortho_projection, QuadTransform, sRGB helpers (pure)
     draw.blood             PointOpts, MeshOpts, QuadOpts, QuadBlend, draw_points/mesh/textured_quad
+    shadow.blood           ShadowConfig, ShadowMap, set_shadow (directional shadows, v0.6)
     readback.blood         readback_rgba8, readback_png, readback_image
     ui_bridge.blood        image_id, present_to_window, unbind_window
     bench.blood            bench() + 1280x880 scenes and 30 fps gate
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
-    pure_tests.blood       13 pure tests
-    metal_tests.blood      12 headless Metal tests
+    pure_tests.blood       14 pure tests
+    metal_tests.blood      16 headless Metal tests
     bridge_tests.blood     1 headless pkg/ui bridge test
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

@@ -1618,3 +1618,705 @@ test "hemi ambient by normal up-axis and pre-light aerial fade" {
         ctx.drop()
     }
 }
+
+// --- v0.6.0 directional shadow-map tests -------------------------------------------------------
+
+/// Horizontal ground quad at y = 0 (x/z in [-half, half], normal +Y).
+priv fn ground_quad(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let h = half
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-h)
+    pos.push(0.0)
+    pos.push(-h)
+    pos.push(-h)
+    pos.push(0.0)
+    pos.push(h)
+    pos.push(h)
+    pos.push(0.0)
+    pos.push(-h)
+    pos.push(h)
+    pos.push(0.0)
+    pos.push(h)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Axis-aligned box mesh centred at (cx, cy, cz) with half extents (hx, hy, hz).
+/// Radial per-corner normals are enough for the shadow tests (positions cast
+/// the shadow; the main pass draws it unculled).
+priv fn shadow_box_mesh(
+    ctx: GpuContext,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(24u64)
+    let nrm = Vec.with_capacity<f32>(24u64)
+    let uv = Vec.with_capacity<f32>(16u64)
+    let signs: [f32; 24] = [
+        -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+        -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0
+    ]
+    for i in 0..8u64 {
+        let sx = signs[i * 3u64]
+        let sy = signs[i * 3u64 + 1u64]
+        let sz = signs[i * 3u64 + 2u64]
+        pos.push(cx + sx * hx)
+        pos.push(cy + sy * hy)
+        pos.push(cz + sz * hz)
+        nrm.push(sx)
+        nrm.push(sy)
+        nrm.push(sz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let quads: [u32; 24] = [
+        0u32, 1u32, 3u32, 2u32,
+        4u32, 6u32, 5u32, 7u32,
+        0u32, 4u32, 5u32, 1u32,
+        2u32, 3u32, 7u32, 6u32,
+        0u32, 2u32, 6u32, 4u32,
+        1u32, 5u32, 7u32, 3u32
+    ]
+    let idx = Vec.with_capacity<u32>(36u64)
+    for f in 0..6u64 {
+        let a = quads[f * 4u64]
+        let b = quads[f * 4u64 + 1u64]
+        let c = quads[f * 4u64 + 2u64]
+        let d = quads[f * 4u64 + 3u64]
+        idx.push(a)
+        idx.push(b)
+        idx.push(c)
+        idx.push(a)
+        idx.push(c)
+        idx.push(d)
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Orthographic directional light view-projection: eye at `focus + sun_dir *
+/// dist` looking at `focus`, box `half` wide, near/far measured from the eye.
+priv fn light_vp(sun_dir: geom.Vec3, focus: geom.Vec3, half: f32, dist: f64, near: f32, far: f32) -> geom.Mat4 {
+    let d = sun_dir.normalize()
+    let eye = focus.add(d.scale(dist))
+    let up = if std.f64.abs(d.y) > 0.99 { geom.Vec3.new(0.0, 0.0, -1.0) } else { geom.Vec3.new(0.0, 1.0, 0.0) }
+    geom.Mat4.mul(ortho_projection(half, half, near, far), geom.Mat4.look_at(eye, focus, up))
+}
+
+/// Renders ground + floating box with the given light/ambient/hemi options.
+priv fn shadow_scene(
+    rt: RenderTarget,
+    cam: Camera,
+    ground: Mesh,
+    box: Mesh,
+    sun_dir: geom.Vec3,
+    sun_color: [f32; 3],
+    ambient: [f32; 3],
+    hemi: Option<Hemi>,
+    receive: bool,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let og = MeshOpts.default()
+    og.sun_dir = sun_dir
+    og.sun_color = sun_color
+    og.ambient = ambient
+    og.hemi = hemi
+    og.receive_shadow = receive
+    og.cull_back = false
+    rt.draw_mesh(ground, cam, og)?
+    let ob = MeshOpts.default()
+    ob.sun_dir = sun_dir
+    ob.sun_color = sun_color
+    ob.ambient = ambient
+    ob.hemi = hemi
+    ob.receive_shadow = receive
+    ob.cull_back = false
+    rt.draw_mesh(box, cam, ob)?
+    rt.end_frame()?
+}
+
+/// Runs one depth-only shadow pass for `box` into `sm` (optionally skipping it
+/// via `cast_shadow = false`).
+priv fn run_shadow_pass(sm: ShadowMap, ctx: GpuContext, box: Mesh, cast: bool) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    sm.begin(ctx)?
+    let ob = MeshOpts.default()
+    ob.cast_shadow = cast
+    ob.cull_back = false
+    sm.draw_mesh(ctx, box, ob)?
+    sm.end(ctx)?
+}
+
+/// Pixel at the projection of world point (x, y, z).
+priv fn px_at_world(img: png.Image, cam: Camera, x: f64, y: f64, z: f64) -> [u8; 4] {
+    let aspect = img.w.to_f32() / img.h.to_f32()
+    let p = cam.project(aspect, img.w.to_f32(), img.h.to_f32(), geom.Vec3.new(x, y, z))
+    match p {
+        .Some(pp) => {
+            let fx = std.f64.floor(pp.0.to_f64())
+            let fy = std.f64.floor(pp.1.to_f64())
+            let cx = if fx < 0.0 { 0u64 } else if fx >= img.w.to_f64() { img.w - 1u64 } else { fx.to_u64() }
+            let cy = if fy < 0.0 { 0u64 } else if fy >= img.h.to_f64() { img.h - 1u64 } else { fy.to_u64() }
+            px(img, cx, cy)
+        }
+        .None => {
+            assert false
+            [0u8; 4]
+        }
+    }
+}
+
+/// True when any pixel within a small window around the projected world point
+/// has an intermediate (PCF partial) luminance between an almost-dark and a
+/// near-lit value.
+priv fn intermediate_near(img: png.Image, cam: Camera, x: f64, y: f64, z: f64, rad: i64) -> bool {
+    let aspect = img.w.to_f32() / img.h.to_f32()
+    let p = cam.project(aspect, img.w.to_f32(), img.h.to_f32(), geom.Vec3.new(x, y, z))
+    match p {
+        .Some(pp) => {
+            let cx = std.f64.floor(pp.0.to_f64()).to_i64()
+            let cy = std.f64.floor(pp.1.to_f64()).to_i64()
+            let dy = -rad
+            while dy <= rad {
+                let dx = -rad
+                while dx <= rad {
+                    let ix = cx + dx
+                    let iy = cy + dy
+                    if ix >= 0i64 && iy >= 0i64 && ix < img.w.to_i64() && iy < img.h.to_i64() {
+                        let v = px(img, ix.to_u64(), iy.to_u64())[0]
+                        if v > 90u8 && v < 235u8 {
+                            return true
+                        }
+                    }
+                    dx += 1i64
+                }
+                dy += 1i64
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// Tilted receiver/caster quad: normal (0, 0.342, 0.94) (ndl 0.342 under an
+/// overhead light), plane through (0, 1, 0.5), x +-1.5, up-slope +-1.2.
+priv fn tilt_plane_mesh(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let ny: f32 = 0.34202014
+    let nz: f32 = 0.93969262
+    let cy: f64 = 0.93969262
+    let cz: f64 = -0.34202014
+    let pts: [f64; 12] = [
+        -1.5, 1.0 - 1.2 * cy, 0.5 - 1.2 * cz,
+        1.5, 1.0 - 1.2 * cy, 0.5 - 1.2 * cz,
+        1.5, 1.0 + 1.2 * cy, 0.5 + 1.2 * cz,
+        -1.5, 1.0 + 1.2 * cy, 0.5 + 1.2 * cz
+    ]
+    for i in 0..4u64 {
+        pos.push(pts[i * 3u64].to_f32())
+        pos.push(pts[i * 3u64 + 1u64].to_f32())
+        pos.push(pts[i * 3u64 + 2u64].to_f32())
+        nrm.push(0.0)
+        nrm.push(ny)
+        nrm.push(nz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// v0.6.0: directional shadow mapping — depth pass from an orthographic light
+/// view-projection, 3x3 PCF sampling, bias + normal offset, sun-only dimming,
+/// flags (cast/receive), frustum fallback and default-off identity.
+test "directional shadow darkens the ground under a caster and moves with the light" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 128u64
+        let h = 128u64
+        let rt = ctx.target(w, h)?
+        let ground = ground_quad(ctx, 6.0)?
+        let box = shadow_box_mesh(ctx, 0.0, 1.2, 0.0, 0.5, 0.4, 0.5)?
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 3.0, 5.0),
+            geom.Vec3.new(0.0, 0.4, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            0.9,
+            0.1,
+            60.0
+        )
+        let sun_up = geom.Vec3.new(0.0, 1.0, 0.0)
+        let amb: [f32; 3] = [0.05, 0.05, 0.05]
+        let sun: [f32; 3] = [1.0, 1.0, 1.0]
+
+        // (a) No shadow bound: baseline (default MeshOpts unchanged from v0.5).
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_plain = rt.readback_rgba8()?
+        let base_lit = px_at_world(img_plain, cam, 1.7, 0.0, 0.0)
+        let base_under = px_at_world(img_plain, cam, 0.0, 0.0, 0.0)
+        assert base_lit[0] > 240u8 && base_under[0] > 240u8
+        // set_shadow(.None) keeps it byte-identical.
+        rt.set_shadow(.None)?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_none = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_none.rgba) == std.hash.fnv1a(img_plain.rgba)
+
+        // (b) Overhead light: shadow directly under the floating box.
+        let cfg_up = ShadowConfig {
+            light_view_proj: light_vp(sun_up, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0
+        }
+        let sm = ctx.shadow_map(cfg_up)?
+        assert sm.map_size == 64u64 && sm.cfg.map_size == 64u64 && sm.cfg.bias == 0.0
+        run_shadow_pass(sm, ctx, box, true)?
+        assert sm.gpu_ms_last(ctx) >= 0.0
+        rt.set_shadow(.Some(sm))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_sh = rt.readback_rgba8()?
+        let under = px_at_world(img_sh, cam, 0.0, 0.0, 0.0)
+        let away = px_at_world(img_sh, cam, 1.7, 0.0, 0.0)
+        // Under the box only ambient remains (0.05 -> sRGB 63); away is lit.
+        assert away == base_lit
+        assert adiff(under[0], srgb8_from_linear(0.05)) <= 2u64
+        assert under[1] == under[0] && under[2] == under[0]
+        // Shadow darkens clearly vs the lit ground.
+        assert base_lit[0].to_u64() > under[0].to_u64() * 2u64
+        // 3x3 PCF: some pixel at the shadow edge is partially lit (not binary).
+        assert intermediate_near(img_sh, cam, 0.5, 0.0, 0.0, 10i64)
+        // Persistence: a second frame without re-running the shadow pass is identical.
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_sh2 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_sh2.rgba) == std.hash.fnv1a(img_sh.rgba)
+
+        // (c) Light azimuth rotated toward +X: the shadow moves to -X (away from the sun).
+        let sun_x = geom.Vec3.new(1.0, 1.5, 0.0)
+        let sm_x = ctx.shadow_map(ShadowConfig {
+            light_view_proj: light_vp(sun_x, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0
+        })?
+        run_shadow_pass(sm_x, ctx, box, true)?
+        rt.set_shadow(.Some(sm_x))?
+        shadow_scene(rt, cam, ground, box, sun_x, sun, amb, .None, true)?
+        let img_x = rt.readback_rgba8()?
+        let under_x = px_at_world(img_x, cam, -0.8, 0.0, 0.0)
+        let opp_x = px_at_world(img_x, cam, 0.8, 0.0, 0.0)
+        assert adiff(under_x[0], srgb8_from_linear(0.05)) <= 2u64
+        assert opp_x[0] > 240u8
+        assert px_at_world(img_x, cam, 0.5, 0.0, 0.0)[0] > 240u8
+        // Rotate another 90 degrees: sun toward +Z -> shadow at -Z.
+        let sun_z = geom.Vec3.new(0.0, 1.5, 1.0)
+        let sm_z = ctx.shadow_map(ShadowConfig {
+            light_view_proj: light_vp(sun_z, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0
+        })?
+        run_shadow_pass(sm_z, ctx, box, true)?
+        rt.set_shadow(.Some(sm_z))?
+        shadow_scene(rt, cam, ground, box, sun_z, sun, amb, .None, true)?
+        let img_z = rt.readback_rgba8()?
+        let under_z = px_at_world(img_z, cam, 0.0, 0.0, -0.8)
+        let opp_z = px_at_world(img_z, cam, 0.0, 0.0, 0.8)
+        assert adiff(under_z[0], srgb8_from_linear(0.05)) <= 2u64
+        assert opp_z[0] > 240u8
+        assert px_at_world(img_z, cam, -0.8, 0.0, 0.0)[0] > 240u8
+
+        // (d) cast_shadow = false: nothing enters the depth map (cleared to 1.0)
+        // -> the ground stays fully lit, identical to the no-shadow baseline.
+        run_shadow_pass(sm, ctx, box, false)?
+        rt.set_shadow(.Some(sm))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_nocast = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_nocast.rgba) == std.hash.fnv1a(img_plain.rgba)
+
+        // (e) receive_shadow = false: bound shadow map ignored by the ground.
+        run_shadow_pass(sm, ctx, box, true)?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, false)?
+        let img_norecv = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_norecv.rgba) == std.hash.fnv1a(img_plain.rgba)
+
+        // (f) Ambient-only (sun colour zero): the shadow map has no effect.
+        let amb_hi: [f32; 3] = [0.5, 0.5, 0.5]
+        rt.set_shadow(.Some(sm))?
+        shadow_scene(rt, cam, ground, box, sun_up, [0.0, 0.0, 0.0], amb_hi, .None, true)?
+        let img_amb_sh = rt.readback_rgba8()?
+        rt.set_shadow(.None)?
+        shadow_scene(rt, cam, ground, box, sun_up, [0.0, 0.0, 0.0], amb_hi, .None, true)?
+        let img_amb_no = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_amb_sh.rgba) == std.hash.fnv1a(img_amb_no.rgba)
+        assert near(px_at_world(img_amb_sh, cam, 0.0, 0.0, 0.0), 188u8, 188u8, 188u8, 255u8, 1u64)
+
+        // (g) Only the sun term is shadowed: with ambient + hemisphere + sun,
+        // the shadowed ground equals the same scene rendered with the sun off.
+        let hemi = Hemi.new([0.3, 0.3, 0.3], [0.1, 0.1, 0.1])
+        rt.set_shadow(.Some(sm))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .Some(hemi), true)?
+        let img_hemi_sh = rt.readback_rgba8()?
+        rt.set_shadow(.None)?
+        shadow_scene(rt, cam, ground, box, sun_up, [0.0, 0.0, 0.0], amb, .Some(hemi), true)?
+        let img_hemi_nosun = rt.readback_rgba8()?
+        let shd_h = px_at_world(img_hemi_sh, cam, 0.0, 0.0, 0.0)
+        let nosun_h = px_at_world(img_hemi_nosun, cam, 0.0, 0.0, 0.0)
+        assert adiff(shd_h[0], nosun_h[0]) <= 1u64
+        assert shd_h[0] > 140u8 && shd_h[0] < 180u8
+        assert px_at_world(img_hemi_sh, cam, 1.7, 0.0, 0.0)[0] > 240u8
+
+        // (h) Outside the shadow frustum: a smaller ortho box (half 2) keeps the
+        // outside ground lit; the in-frustum shadow still lands.
+        let sm_small = ctx.shadow_map(ShadowConfig {
+            light_view_proj: light_vp(sun_up, geom.Vec3.new(0.0, 0.0, 0.0), 2.0, 10.0, 1.0, 30.0),
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0
+        })?
+        run_shadow_pass(sm_small, ctx, box, true)?
+        rt.set_shadow(.Some(sm_small))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_fr = rt.readback_rgba8()?
+        let inside = px_at_world(img_fr, cam, 0.0, 0.0, 0.0)
+        let outside = px_at_world(img_fr, cam, 2.4, 0.0, 0.0)
+        assert adiff(inside[0], srgb8_from_linear(0.05)) <= 2u64
+        assert outside[0] > 240u8
+        sm_small.release(ctx)?
+
+        // (i) Bias is wired with the Three.js sign convention: a large positive
+        // bias pushes receivers away from the light (empty-map depth 1.0 is no
+        // longer >= receiver + bias, so even unshadowed ground turns shadowed);
+        // a large negative bias pulls them toward it (peter-panning: the box
+        // shadow disappears, ground under the box reads fully lit).
+        let sm_pos = ctx.shadow_map(ShadowConfig {
+            light_view_proj: cfg_up.light_view_proj,
+            map_size: 64u64,
+            bias: 0.9,
+            normal_bias: 0.0,
+            slope_bias: 0.0
+        })?
+        run_shadow_pass(sm_pos, ctx, box, true)?
+        rt.set_shadow(.Some(sm_pos))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_pos = rt.readback_rgba8()?
+        assert px_at_world(img_pos, cam, 1.7, 0.0, 0.0)[0] < 100u8
+        sm_pos.release(ctx)?
+        let sm_neg = ctx.shadow_map(ShadowConfig {
+            light_view_proj: cfg_up.light_view_proj,
+            map_size: 64u64,
+            bias: -0.5,
+            normal_bias: 0.0,
+            slope_bias: 0.0
+        })?
+        run_shadow_pass(sm_neg, ctx, box, true)?
+        rt.set_shadow(.Some(sm_neg))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_neg = rt.readback_rgba8()?
+        assert px_at_world(img_neg, cam, 1.7, 0.0, 0.0)[0] > 240u8
+        assert px_at_world(img_neg, cam, 0.0, 0.0, 0.0)[0] > 240u8
+        sm_neg.release(ctx)?
+
+        // (j) Normal bias is wired: a huge world-space normal offset moves the
+        // receiver sample 10 m up into the light (past the near plane) -> the
+        // ground under the box reads fully lit.
+        let sm_nb = ctx.shadow_map(ShadowConfig {
+            light_view_proj: cfg_up.light_view_proj,
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 10.0,
+            slope_bias: 0.0
+        })?
+        run_shadow_pass(sm_nb, ctx, box, true)?
+        rt.set_shadow(.Some(sm_nb))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_nb = rt.readback_rgba8()?
+        assert px_at_world(img_nb, cam, 0.0, 0.0, 0.0)[0] > 240u8
+        sm_nb.release(ctx)?
+
+        // (k) Flat lit plane with cast_shadow = false and bias 0: no acne
+        // (ground pixels keep the exact lit baseline value).
+        run_shadow_pass(sm, ctx, box, false)?
+        rt.set_shadow(.Some(sm))?
+        shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
+        let img_flat = rt.readback_rgba8()?
+        assert px_at_world(img_flat, cam, 0.0, 0.0, 0.0)[0] == base_lit[0]
+        assert px_at_world(img_flat, cam, 1.7, 0.0, 0.0)[0] == base_lit[0]
+
+        // (l) Slope-scaled bias: a plane tilted 70 deg from the overhead light
+        // (ndl 0.342, slope 2.75) casts/receives into a 64x64 map spanning 8 m
+        // (0.125 m texels): with slope_bias 0 the 3x3 nearest taps self-shadow
+        // the plane (acne stripes); with slope_bias 0.008 every pixel is lit.
+        let tilt = tilt_plane_mesh(ctx)?
+        let n_none = 0u64
+        let n_slope = 0u64
+        {
+            let cfg0 = ShadowConfig {
+                light_view_proj: cfg_up.light_view_proj,
+                map_size: 64u64,
+                bias: 0.0,
+                normal_bias: 0.0,
+                slope_bias: 0.0
+            }
+            let sm0 = ctx.shadow_map(cfg0)?
+            sm0.begin(ctx)?
+            let oc = MeshOpts.default()
+            oc.cast_shadow = true
+            oc.cull_back = false
+            sm0.draw_mesh(ctx, tilt, oc)?
+            sm0.end(ctx)?
+            rt.set_shadow(.Some(sm0))?
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            let or = MeshOpts.default()
+            or.sun_dir = sun_up
+            or.sun_color = sun
+            or.ambient = amb
+            or.cull_back = false
+            or.receive_shadow = true
+            rt.draw_mesh(tilt, cam, or)?
+            rt.end_frame()?
+            let img0 = rt.readback_rgba8()?
+            let i = 0u64
+            while i < 128u64 * 128u64 {
+                let r = img0.rgba[i * 4u64]
+                if r > 0u8 && r < 150u8 {
+                    n_none += 1u64
+                }
+                i += 1u64
+            }
+            rt.set_shadow(.None)?
+            sm0.release(ctx)?
+        }
+        {
+            let cfg1 = ShadowConfig {
+                light_view_proj: cfg_up.light_view_proj,
+                map_size: 64u64,
+                bias: 0.0,
+                normal_bias: 0.0,
+                slope_bias: 0.008
+            }
+            let sm1 = ctx.shadow_map(cfg1)?
+            sm1.begin(ctx)?
+            let oc = MeshOpts.default()
+            oc.cast_shadow = true
+            oc.cull_back = false
+            sm1.draw_mesh(ctx, tilt, oc)?
+            sm1.end(ctx)?
+            rt.set_shadow(.Some(sm1))?
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            let or = MeshOpts.default()
+            or.sun_dir = sun_up
+            or.sun_color = sun
+            or.ambient = amb
+            or.cull_back = false
+            or.receive_shadow = true
+            rt.draw_mesh(tilt, cam, or)?
+            rt.end_frame()?
+            let img1 = rt.readback_rgba8()?
+            let i = 0u64
+            while i < 128u64 * 128u64 {
+                let r = img1.rgba[i * 4u64]
+                if r > 0u8 && r < 150u8 {
+                    n_slope += 1u64
+                }
+                i += 1u64
+            }
+            // The slope-biased tilted plane reads its full lit value:
+            // ambient 0.05 + sun 1.0 * ndl 0.342 = 0.392 linear -> sRGB ~166.
+            let lit_t = srgb8_from_linear(0.05 + 0.34202014)
+            let got = px_at_world(img1, cam, 0.0, 1.0, 0.5)[0]
+            assert got >= 150u8 && got <= 174u8
+            assert adiff(got, lit_t) <= 6u64
+            rt.set_shadow(.None)?
+            sm1.release(ctx)?
+        }
+        assert n_none > 200u64
+        assert n_slope == 0u64
+        tilt.release(ctx)?
+
+        rt.set_shadow(.None)?
+        sm.release(ctx)?
+        sm_x.release(ctx)?
+        sm_z.release(ctx)?
+        box.release(ctx)?
+        ground.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+/// v0.6.0: shadow-map lifecycle, binding retention and typed errors.
+test "shadow map lifecycle, binding and errors are typed" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        let ground = ground_quad(ctx, 2.0)?
+        let box = shadow_box_mesh(ctx, 0.0, 1.0, 0.0, 0.4, 0.3, 0.4)?
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 2.0, 4.0),
+            geom.Vec3.new(0.0, 0.3, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            0.9,
+            0.1,
+            60.0
+        )
+
+        // Bad map sizes -> BadInput.
+        let bad0 = try {
+            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 0u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0 })?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad0 == 1u64
+        let bad_big = try {
+            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 8192u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0 })?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_big == 1u64
+
+        let cfg = ShadowConfig {
+            light_view_proj: light_vp(geom.Vec3.new(0.0, 1.0, 0.0), geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0
+        }
+        let sm = ctx.shadow_map(cfg)?
+
+        // draw_mesh / end without begin -> FrameState (cast_shadow=false draws
+        // are skipped before any state check).
+        let cast_opts = MeshOpts.default()
+        cast_opts.cast_shadow = true
+        cast_opts.cull_back = false
+        let skip_default = try {
+            sm.draw_mesh(ctx, box, MeshOpts.default())?
+            0u64
+        } catch {
+            _ => 99u64
+        }
+        assert skip_default == 0u64
+        let nodraw = try {
+            sm.draw_mesh(ctx, box, cast_opts)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert nodraw == 1u64
+        let noend = try {
+            sm.end(ctx)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert noend == 1u64
+
+        // begin twice -> FrameState; free while open -> FrameState.
+        sm.begin(ctx)?
+        let twice = try {
+            sm.begin(ctx)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert twice == 1u64
+        let free_open = try {
+            sm.release(ctx)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert free_open == 1u64
+        let ob = MeshOpts.default()
+        ob.cast_shadow = true
+        ob.cull_back = false
+        sm.draw_mesh(ctx, box, ob)?
+        sm.end(ctx)?
+
+        // set_shadow while a frame is open -> FrameState.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let set_open = try {
+            rt.set_shadow(.Some(sm))?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert set_open == 1u64
+        rt.end_frame()?
+
+        // set_shadow with a released (unknown) shadow handle -> BadHandle.
+        let sm_bad = ctx.shadow_map(cfg)?
+        sm_bad.release(ctx)?
+        let set_bad = try {
+            rt.set_shadow(.Some(sm_bad))?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert set_bad == 1u64
+
+        // Binding, then releasing the shadow map keeps it alive for the bound
+        // target until set_shadow(.None); a second release -> BadHandle.
+        rt.set_shadow(.Some(sm))?
+        sm.release(ctx)?
+        let rel_twice = try {
+            sm.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert rel_twice == 1u64
+        shadow_scene(rt, cam, ground, box, geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.05, 0.05, 0.05], .None, true)?
+        let img_bound = rt.readback_rgba8()?
+        let under = px_at_world(img_bound, cam, 0.0, 0.0, 0.0)
+        assert adiff(under[0], srgb8_from_linear(0.05)) <= 2u64
+        rt.set_shadow(.None)?
+        shadow_scene(rt, cam, ground, box, geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.05, 0.05, 0.05], .None, true)?
+        let img_clear = rt.readback_rgba8()?
+        assert px_at_world(img_clear, cam, 0.0, 0.0, 0.0)[0] > 240u8
+
+        box.release(ctx)?
+        ground.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

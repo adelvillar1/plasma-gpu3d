@@ -7,7 +7,7 @@ pub const POINT_FLOATS: u64 = 8
 /// Floats per packed mesh vertex in the GPU vertex buffer.
 pub const MESH_VERTEX_FLOATS: u64 = 8
 /// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`).
-pub const MESH_UNIFORM_FLOATS: u64 = 104
+pub const MESH_UNIFORM_FLOATS: u64 = 124
 
 /// Packs `n` points into `8n` floats: `[x, y, z, r, g, b, a, size]` per point.
 ///
@@ -89,8 +89,8 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
     .Some(out)
 }
 
-/// Packs the 104-float lit-mesh uniform block (column-major matrices, 16-byte
-/// float4 slots) consumed by the Metal shader (v0.5.0):
+/// Packs the 124-float lit-mesh uniform block (column-major matrices, 16-byte
+/// float4 slots) consumed by the Metal shaders (v0.6.0):
 ///
 /// - floats `0..16`: `model`
 /// - `16..32`: `view` (world → view; used for the eye distance behind `fog`)
@@ -109,6 +109,12 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 /// - `96..100`: `hemi_sky.rgb`, `hemi_enabled` (1.0 with a `Hemi`, else 0.0;
 ///   v0.5.0)
 /// - `100..104`: `hemi_ground.rgb`, `0`
+/// - `104..120`: `light_view_proj` (world → light clip, orthographic shadow
+///   camera; v0.6.0)
+/// - `120..124`: `shadow_params`: x = shadow enabled (1.0 when `shadow` is
+///   `.Some`, else 0.0), y = `bias` (depth units), z = `normal_bias` (world
+///   units), w = `slope_bias` (depth units per unit slope; the shader adds
+///   `-slope_bias * slope` to the comparison bias)
 pub fn mesh_uniform_floats(
     model: geom.Mat4,
     view: geom.Mat4,
@@ -123,6 +129,7 @@ pub fn mesh_uniform_floats(
     hemi: Option<Hemi>,
     emissive_map_strength: f32,
     alpha: f32,
+    shadow: Option<ShadowConfig>,
 ) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
     for i in 0..16u64 {
@@ -205,7 +212,41 @@ pub fn mesh_uniform_floats(
             out.push(0.0)
         }
     }
+    match shadow {
+        .Some(s) => {
+            for i in 0..16u64 {
+                out.push(s.light_view_proj.m[i])
+            }
+            out.push(1.0)
+            out.push(s.bias)
+            out.push(s.normal_bias)
+            out.push(s.slope_bias)
+        }
+        .None => {
+            for _ in 0..20u64 {
+                out.push(0.0)
+            }
+        }
+    }
     out
+}
+
+/// Right-handed orthographic projection for a view space looking down **-Z**
+/// into Metal clip space (v0.6.0): `x` in `[-half_w, half_w]` and `y` in
+/// `[-half_h, half_h]` map to NDC `[-1, 1]`; view-space depth maps `near → 0`
+/// and `far → 1` (`ndc_z = (distance - near) / (far - near)` for a point
+/// `distance` in front of the light eye); `w = 1`. Multiply by
+/// `geom.Mat4.look_at(light_eye, target, up)` to form the
+/// `ShadowConfig.light_view_proj` of an orthographic directional light.
+pub fn ortho_projection(half_w: f32, half_h: f32, near: f32, far: f32) -> geom.Mat4 {
+    let z_scale = 1.0 / (near - far)
+    let z_bias = near / (near - far)
+    geom.Mat4 { m: [
+        1.0 / half_w, 0.0, 0.0, 0.0,
+        0.0, 1.0 / half_h, 0.0, 0.0,
+        0.0, 0.0, z_scale, 0.0,
+        0.0, 0.0, z_bias, 1.0
+    ] }
 }
 
 /// 2x3 affine transform mapping unit-quad coordinates `(u, v)` (top-left `(0, 0)`,
