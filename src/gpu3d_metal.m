@@ -53,6 +53,7 @@ enum {
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
     id<MTLSamplerState> sampler;
+    id<MTLSamplerState> sampler_repeat;
     id<MTLTexture> white_tex;
     id<MTLTexture> black_tex;
     id<MTLDepthStencilState> depth_less;
@@ -115,6 +116,7 @@ enum {
     uint32_t w;
     uint32_t h;
     uint32_t srgb;
+    uint32_t wrap;
 }
 @end
 
@@ -201,6 +203,7 @@ static NSString *const kG3DMslSource =
     "// ---- lit textured mesh ----\n"
     "struct G3DMeshUniforms {\n"
     "    float4x4 model;\n"
+    "    float4x4 view;\n"
     "    float4x4 view_proj;\n"
     "    float4x4 normal_mat;\n"
     "    float4 sun_dir;   // xyz = world-space direction toward the sun (normalized in shader)\n"
@@ -208,12 +211,16 @@ static NSString *const kG3DMslSource =
     "    float4 ambient;   // rgb = ambient colour\n"
     "    float4 emissive;  // rgb = constant additive emissive colour\n"
     "    float4 params;    // x = emissive map strength, y = alpha (opacity), z/w unused\n"
+    "    float4 tint;      // rgb = linear albedo multiplier (v0.4.0)\n"
+    "    float4 fog_color; // rgb = linear fog colour, a = fog near (v0.4.0)\n"
+    "    float4 fog_params;// x = fog far, y = 1 when fog enabled (v0.4.0)\n"
     "};\n"
     "struct G3DMeshOut {\n"
     "    float4 pos [[position]];\n"
     "    float3 nrm;\n"
     "    float3 wpos;\n"
     "    float2 uv;\n"
+    "    float vdist;\n"
     "};\n"
     "vertex G3DMeshOut g3d_mesh_vs(uint vid [[vertex_id]],\n"
     "                              device const float *verts [[buffer(0)]],\n"
@@ -223,11 +230,13 @@ static NSString *const kG3DMslSource =
     "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
     "    float3 n = float3(verts[b + 3u], verts[b + 4u], verts[b + 5u]);\n"
     "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
+    "    float4 world = u.model * float4(p, 1.0);\n"
     "    G3DMeshOut o;\n"
-    "    o.pos = u.view_proj * (u.model * float4(p, 1.0));\n"
+    "    o.pos = u.view_proj * world;\n"
     "    o.nrm = (u.normal_mat * float4(n, 0.0)).xyz;\n"
-    "    o.wpos = (u.model * float4(p, 1.0)).xyz;\n"
+    "    o.wpos = world.xyz;\n"
     "    o.uv = uv;\n"
+    "    o.vdist = length((u.view * world).xyz);\n"
     "    return o;\n"
     "}\n"
     "fragment float4 g3d_mesh_fs(G3DMeshOut in [[stage_in]],\n"
@@ -236,6 +245,7 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> emissive_tex [[texture(1)]],\n"
     "                            sampler samp [[sampler(0)]]) {\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
+    "    albedo.rgb *= u.tint.rgb;\n"
     "    float nl2 = dot(in.nrm, in.nrm);\n"
     "    float3 n = in.nrm * rsqrt(max(nl2, 1e-12));\n"
     "    float sl2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);\n"
@@ -244,7 +254,16 @@ static NSString *const kG3DMslSource =
     "    float3 lit = albedo.rgb * (u.ambient.rgb + u.sun_color.rgb * ndl);\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
     "    float alpha = albedo.a * u.params.y;\n"
-    "    return float4(lit + em, alpha);\n"
+    "    float3 outc = lit + em;\n"
+    "    if (u.fog_params.y > 0.5) {\n"
+    "        float near_d = u.fog_color.a;\n"
+    "        float far_d = u.fog_params.x;\n"
+    "        float denom = max(far_d - near_d, 1e-5);\n"
+    "        float ft = clamp((in.vdist - near_d) / denom, 0.0, 1.0);\n"
+    "        float fogf = smoothstep(0.0, 1.0, ft);\n"
+    "        outc = mix(outc, u.fog_color.rgb, fogf);\n"
+    "    }\n"
+    "    return float4(outc, alpha);\n"
     "}\n"
     "\n"
     "// ---- affine textured quad (screen-space pixel rect from a 2x3 transform) ----\n"
@@ -482,6 +501,18 @@ static id<MTLSamplerState> g3d_sampler(G3DContextObj *c) {
     sd.normalizedCoordinates = YES;
     c->sampler = [c->device newSamplerStateWithDescriptor:sd];
     return c->sampler;
+}
+
+static id<MTLSamplerState> g3d_sampler_repeat(G3DContextObj *c) {
+    if (c->sampler_repeat) return c->sampler_repeat;
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.sAddressMode = MTLSamplerAddressModeRepeat;
+    sd.tAddressMode = MTLSamplerAddressModeRepeat;
+    sd.normalizedCoordinates = YES;
+    c->sampler_repeat = [c->device newSamplerStateWithDescriptor:sd];
+    return c->sampler_repeat;
 }
 
 static id<MTLTexture> g3d_make_tex1x1(G3DContextObj *c, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -810,7 +841,7 @@ int64_t gpu3d_mesh_free(uint64_t ch, uint64_t mid) {
 
 // --- textures ----------------------------------------------------------------------------------
 
-int64_t gpu3d_tex_new(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t w, uint64_t h, uint64_t srgb) {
+static int64_t g3d_tex_new_common(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t w, uint64_t h, uint64_t srgb, uint64_t wrap) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     if (!rgba || w == 0 || h == 0 || w > G3D_MAX_DIM || h > G3D_MAX_DIM || w * h > G3D_MAX_PIXELS) return G3D_E_INPUT;
@@ -830,8 +861,17 @@ int64_t gpu3d_tex_new(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t
         t->w = (uint32_t)w;
         t->h = (uint32_t)h;
         t->srgb = srgb ? 1u : 0u;
+        t->wrap = wrap ? 1u : 0u;
         return (int64_t)g3d_obj_put(c, t);
     }
+}
+
+int64_t gpu3d_tex_new(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t w, uint64_t h, uint64_t srgb) {
+    return g3d_tex_new_common(ch, rgba, n_bytes, w, h, srgb, 0u);
+}
+
+int64_t gpu3d_tex_new_wrapped(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t w, uint64_t h, uint64_t srgb) {
+    return g3d_tex_new_common(ch, rgba, n_bytes, w, h, srgb, 1u);
 }
 
 int64_t gpu3d_tex_free(uint64_t ch, uint64_t texid) {
@@ -881,24 +921,32 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 68u) return G3D_E_INPUT;
+    if (!u || u_n < 96u) return G3D_E_INPUT;
     id<MTLTexture> albedo = nil;
+    BOOL albedo_wrap = NO;
     if (albedo_id == 0) {
         albedo = g3d_white_tex(c);
     } else {
         id ao = g3d_obj_get(c, albedo_id);
-        if ([ao isKindOfClass:[G3DTextureObj class]]) albedo = ((G3DTextureObj *)ao)->tex;
+        if ([ao isKindOfClass:[G3DTextureObj class]]) {
+            albedo = ((G3DTextureObj *)ao)->tex;
+            albedo_wrap = ((G3DTextureObj *)ao)->wrap != 0u;
+        }
     }
     if (!albedo) return G3D_E_HANDLE;
     id<MTLTexture> emissive = nil;
+    BOOL emissive_wrap = NO;
     if (emissive_id == 0) {
         emissive = g3d_black_tex(c);
     } else {
         id eo = g3d_obj_get(c, emissive_id);
-        if ([eo isKindOfClass:[G3DTextureObj class]]) emissive = ((G3DTextureObj *)eo)->tex;
+        if ([eo isKindOfClass:[G3DTextureObj class]]) {
+            emissive = ((G3DTextureObj *)eo)->tex;
+            emissive_wrap = ((G3DTextureObj *)eo)->wrap != 0u;
+        }
     }
     if (!emissive) return G3D_E_HANDLE;
-    id<MTLSamplerState> samp = g3d_sampler(c);
+    id<MTLSamplerState> samp = (albedo_wrap || emissive_wrap) ? g3d_sampler_repeat(c) : g3d_sampler(c);
     if (!samp) return G3D_E_ALLOC;
     BOOL depth_test = (flags & 2u) != 0;
     BOOL blend_alpha = (flags & 4u) != 0;
@@ -911,8 +959,8 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:u length:272 atIndex:1];
-    [t->enc setFragmentBytes:u length:272 atIndex:1];
+    [t->enc setVertexBytes:u length:384 atIndex:1];
+    [t->enc setFragmentBytes:u length:384 atIndex:1];
     [t->enc setFragmentTexture:albedo atIndex:0];
     [t->enc setFragmentTexture:emissive atIndex:1];
     [t->enc setFragmentSamplerState:samp atIndex:0];

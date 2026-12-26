@@ -1321,3 +1321,155 @@ test "quad UV sub-rect sampling and premultiplied Screen alpha" {
         ctx.drop()
     }
 }
+
+/// v0.4: per-mesh tint multiplier, smoothstep aerial fog by eye distance, and
+/// repeat-addressed textures (`texture_wrapped`).
+test "mesh tint, smoothstep aerial fog and repeat-wrapped textures" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(17u64, 17u64)?
+        let white = flat_tex(ctx, 255u8, 255u8, 255u8, 255u8)?
+        let plane = plane_mesh(ctx, 0.0, 4.0, false)?
+
+        // (a) tint multiplies the albedo (white albedo, ambient-only 1.0).
+        let ot = MeshOpts.default()
+        ot.albedo = .Some(white)
+        ot.sun_color = [0.0, 0.0, 0.0]
+        ot.ambient = [1.0, 1.0, 1.0]
+        ot.tint = [1.0, 0.25, 0.5]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(5.0), ot)?
+        rt.end_frame()?
+        let img_t = rt.readback_rgba8()?
+        let pt = px(img_t, 8u64, 8u64)
+        assert near(pt, srgb8_from_linear(1.0), srgb8_from_linear(0.25), srgb8_from_linear(0.5), 255u8, 1u64)
+
+        // base: white albedo, ambient 0.5 -> linear 0.5 (188)
+        let ob = MeshOpts.default()
+        ob.albedo = .Some(white)
+        ob.sun_color = [0.0, 0.0, 0.0]
+        ob.ambient = [0.5, 0.5, 0.5]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(5.0), ob)?
+        rt.end_frame()?
+        let img_b = rt.readback_rgba8()?
+        assert near(px(img_b, 8u64, 8u64), 188u8, 188u8, 188u8, 255u8, 1u64)
+
+        // (b) fog off keeps the exact base pixels.
+        let off = MeshOpts.default()
+        off.albedo = .Some(white)
+        off.sun_color = [0.0, 0.0, 0.0]
+        off.ambient = [0.5, 0.5, 0.5]
+        off.fog = .None
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(5.0), off)?
+        rt.end_frame()?
+        let img_off = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_off.rgba) == std.hash.fnv1a(img_b.rgba)
+
+        // Plane half=4 at z=0 with eye at dist d: all four corners are
+        // equidistant D = sqrt(4^2 + 4^2 + d^2), so the interpolated eye
+        // distance is the exact constant D across the whole quad.
+        let d5 = std.f64.sqrt(57.0).to_f32().to_f64()
+        let d10 = std.f64.sqrt(132.0).to_f32().to_f64()
+        let d2 = std.f64.sqrt(36.0)
+
+        // (c) D=sqrt(57) with near D-1 / far D+1 -> smoothstep t=0.5 -> 0.5
+        // factor: linear mix(0.5, fog (0.0,0.25,0.5), 0.5) = (0.25, 0.375, 0.5).
+        let of = MeshOpts.default()
+        of.albedo = .Some(white)
+        of.sun_color = [0.0, 0.0, 0.0]
+        of.ambient = [0.5, 0.5, 0.5]
+        of.fog = .Some(Fog.new([0.0, 0.25, 0.5], (d5 - 1.0).to_f32(), (d5 + 1.0).to_f32()))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(5.0), of)?
+        rt.end_frame()?
+        let img_f = rt.readback_rgba8()?
+        let pf = px(img_f, 8u64, 8u64)
+        assert near(pf, srgb8_from_linear(0.25), srgb8_from_linear(0.375), srgb8_from_linear(0.5), 255u8, 2u64)
+
+        // (d) beyond far: eye distance D=sqrt(132) >= far -> pure fog colour.
+        let of_far = MeshOpts.default()
+        of_far.albedo = .Some(white)
+        of_far.sun_color = [0.0, 0.0, 0.0]
+        of_far.ambient = [0.5, 0.5, 0.5]
+        of_far.fog = .Some(Fog.new([0.0, 0.25, 0.5], (d10 - 3.0).to_f32(), (d10 - 1.0).to_f32()))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(10.0), of_far)?
+        rt.end_frame()?
+        let img_far = rt.readback_rgba8()?
+        assert near(px(img_far, 8u64, 8u64), srgb8_from_linear(0.0), srgb8_from_linear(0.25), srgb8_from_linear(0.5), 255u8, 2u64)
+
+        // (e) before near: eye distance D=6 < near -> unchanged from base.
+        let of_near = MeshOpts.default()
+        of_near.albedo = .Some(white)
+        of_near.sun_color = [0.0, 0.0, 0.0]
+        of_near.ambient = [0.5, 0.5, 0.5]
+        of_near.fog = .Some(Fog.new([0.0, 0.25, 0.5], (d2 + 1.0).to_f32(), (d2 + 3.0).to_f32()))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(plane, cam_z(2.0), of_near)?
+        rt.end_frame()?
+        let img_near = rt.readback_rgba8()?
+        let pn = px(img_near, 8u64, 8u64)
+        assert near(pn, 188u8, 188u8, 188u8, 255u8, 1u64)
+
+        // (f) repeat wrapping: 2x1 texture (red, blue), quad UV u 0..2. A
+        // wrapped sampler shows red/blue/red/blue across the quad; the clamp
+        // texture stays blue past u = 1.
+        let cols = Vec.with_capacity<u8>(32u64)
+        for _ in 0..4u64 {
+            cols.push(255u8); cols.push(0u8); cols.push(0u8); cols.push(255u8)
+        }
+        for _ in 0..4u64 {
+            cols.push(0u8); cols.push(0u8); cols.push(255u8); cols.push(255u8)
+        }
+        let tw = ctx.texture_wrapped(cols.view_of(), 8u64, 1u64, false)?
+        let tc = ctx.texture(cols.view_of(), 8u64, 1u64, false)?
+        let pos = Vec.with_capacity<f32>(12u64)
+        let nrm = Vec.with_capacity<f32>(12u64)
+        let uv = Vec.with_capacity<f32>(8u64)
+        // fullscreen quad at z=-1 (camera at z=2, fov 90 -> covers +-1 at z=-1? use half=1 at z=1 from cam? cam_z(2), plane z=-1 -> dist 3, half 3 covers view)
+        pos.push(-3.0); pos.push(3.0); pos.push(-1.0)
+        pos.push(-3.0); pos.push(-3.0); pos.push(-1.0)
+        pos.push(3.0); pos.push(3.0); pos.push(-1.0)
+        pos.push(3.0); pos.push(-3.0); pos.push(-1.0)
+        for _ in 0..4u64 { nrm.push(0.0); nrm.push(0.0); nrm.push(1.0) }
+        uv.push(0.0); uv.push(0.0)
+        uv.push(0.0); uv.push(1.0)
+        uv.push(2.0); uv.push(0.0)
+        uv.push(2.0); uv.push(1.0)
+        let idx = Vec.with_capacity<u32>(6u64)
+        idx.push(0u32); idx.push(1u32); idx.push(3u32); idx.push(0u32); idx.push(3u32); idx.push(2u32)
+        let qmesh = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+        let oq = MeshOpts.default()
+        oq.albedo = .Some(tw)
+        oq.sun_color = [0.0, 0.0, 0.0]
+        oq.ambient = [1.0, 1.0, 1.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(qmesh, cam_z(2.0), oq)?
+        rt.end_frame()?
+        let img_w = rt.readback_rgba8()?
+        // 16 px wide, u = x/16 * 2: x=2 -> u=0.25 red; x=6 -> 0.75 blue;
+        // x=10 -> 1.25 red; x=14 -> 1.75 blue.
+        assert near(px(img_w, 2u64, 8u64), 255u8, 0u8, 0u8, 255u8, 2u64)
+        assert near(px(img_w, 6u64, 8u64), 0u8, 0u8, 255u8, 255u8, 2u64)
+        assert near(px(img_w, 10u64, 8u64), 255u8, 0u8, 0u8, 255u8, 2u64)
+        assert near(px(img_w, 14u64, 8u64), 0u8, 0u8, 255u8, 255u8, 2u64)
+        let oqc = MeshOpts.default()
+        oqc.albedo = .Some(tc)
+        oqc.sun_color = [0.0, 0.0, 0.0]
+        oqc.ambient = [1.0, 1.0, 1.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(qmesh, cam_z(2.0), oqc)?
+        rt.end_frame()?
+        let img_c = rt.readback_rgba8()?
+        assert near(px(img_c, 2u64, 8u64), 255u8, 0u8, 0u8, 255u8, 2u64)
+        assert near(px(img_c, 10u64, 8u64), 0u8, 0u8, 255u8, 255u8, 2u64)
+
+        tw.release(ctx)?
+        tc.release(ctx)?
+        qmesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

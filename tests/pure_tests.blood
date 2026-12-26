@@ -109,39 +109,69 @@ test "pack_mesh interleaves position, normal and uv" {
     assert pack_mesh(positions, normals, bad_uv) is .None
 }
 
-test "mesh_uniform_floats packs 68 floats at the shader offsets" {
+test "mesh_uniform_floats packs 96 floats at the shader offsets" {
     let model = geom.Mat4.translation(geom.Vec3.new(1.0, 2.0, 3.0))
+    let view = geom.Mat4.translation(geom.Vec3.new(0.0, 0.0, -5.0))
     let view_proj = geom.Mat4.identity()
     let normal_mat = geom.Mat4.identity()
+    let fog = Fog.new([0.25, 0.5, 0.75], 35.0, 520.0)
     let u = mesh_uniform_floats(
         model,
+        view,
         view_proj,
         normal_mat,
         geom.Vec3.new(0.0, 1.0, 0.0),
         [0.1, 0.2, 0.3],
         [0.4, 0.5, 0.6],
         [0.7, 0.8, 0.9],
+        [0.9, 0.8, 0.7],
+        .Some(fog),
         0.25,
         0.5,
     )
-    assert u.len() == 68u64
+    assert u.len() == 96u64
     // model: translation column at 12..15
     assert u[0] == 1.0 && u[5] == 1.0 && u[10] == 1.0 && u[15] == 1.0
     assert u[12] == 1.0 && u[13] == 2.0 && u[14] == 3.0
-    // view_proj identity at 16..31
+    // view at 16..31: z translation -5
     assert u[16] == 1.0 && u[21] == 1.0 && u[26] == 1.0 && u[31] == 1.0
-    // normal_mat identity at 32..47
+    assert u[30] == -5.0
+    // view_proj identity at 32..47
     assert u[32] == 1.0 && u[37] == 1.0 && u[42] == 1.0 && u[47] == 1.0
-    // sun_dir at 48..51
-    assert u[48] == 0.0 && u[49] == 1.0 && u[50] == 0.0 && u[51] == 0.0
-    // sun_color at 52..55
-    assert u[52] == 0.1 && u[53] == 0.2 && u[54] == 0.3 && u[55] == 0.0
-    // ambient at 56..59
-    assert u[56] == 0.4 && u[57] == 0.5 && u[58] == 0.6 && u[59] == 0.0
-    // emissive at 60..63
-    assert u[60] == 0.7 && u[61] == 0.8 && u[62] == 0.9 && u[63] == 0.0
-    // params at 64..67
-    assert u[64] == 0.25 && u[65] == 0.5 && u[66] == 0.0 && u[67] == 0.0
+    // normal_mat identity at 48..63
+    assert u[48] == 1.0 && u[53] == 1.0 && u[58] == 1.0 && u[63] == 1.0
+    // sun_dir at 64..67
+    assert u[64] == 0.0 && u[65] == 1.0 && u[66] == 0.0 && u[67] == 0.0
+    // sun_color at 68..71
+    assert u[68] == 0.1 && u[69] == 0.2 && u[70] == 0.3 && u[71] == 0.0
+    // ambient at 72..75
+    assert u[72] == 0.4 && u[73] == 0.5 && u[74] == 0.6 && u[75] == 0.0
+    // emissive at 76..79
+    assert u[76] == 0.7 && u[77] == 0.8 && u[78] == 0.9 && u[79] == 0.0
+    // params at 80..83
+    assert u[80] == 0.25 && u[81] == 0.5 && u[82] == 0.0 && u[83] == 0.0
+    // tint at 84..87
+    assert u[84] == 0.9 && u[85] == 0.8 && u[86] == 0.7 && u[87] == 0.0
+    // fog colour + near at 88..91, far + enabled at 92..95
+    assert u[88] == 0.25 && u[89] == 0.5 && u[90] == 0.75 && u[91] == 35.0
+    assert u[92] == 520.0 && u[93] == 1.0 && u[94] == 0.0 && u[95] == 0.0
+    // no fog: zeros and enabled 0
+    let u2 = mesh_uniform_floats(
+        model,
+        view,
+        view_proj,
+        normal_mat,
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        [0.1, 0.2, 0.3],
+        [0.4, 0.5, 0.6],
+        [0.7, 0.8, 0.9],
+        [1.0, 1.0, 1.0],
+        .None,
+        0.25,
+        0.5,
+    )
+    assert u2.len() == 96u64
+    assert u2[88] == 0.0 && u2[91] == 0.0 && u2[92] == 0.0 && u2[93] == 0.0
 }
 
 test "QuadTransform apply, inverse, rotate, compose and singular cases" {
@@ -283,6 +313,10 @@ test "default option constructors hold the documented values" {
     assert m.emissive[0] == 0.0 && m.emissive_strength == 1.0 && m.alpha == 1.0
     assert !m.blend_alpha && m.cull_back && m.depth_test
     assert m.model.m[0] == 1.0 && m.model.m[15] == 1.0
+    assert m.tint[0] == 1.0 && m.tint[1] == 1.0 && m.tint[2] == 1.0
+    assert m.fog is .None
+    let fg = Fog.new([0.1, 0.2, 0.3], 10.0, 100.0)
+    assert fg.colour[1] == 0.2 && fg.near == 10.0 && fg.far == 100.0
     let q = QuadOpts.default()
     assert q.alpha == 1.0 && q.clip is .None
     assert q.blend is .Normal

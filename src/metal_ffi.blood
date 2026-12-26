@@ -27,6 +27,7 @@ pub extern service GpuMetal {
     fn gpu3d_mesh_free(ctx: u64, id: u64) -> i64 = "gpu3d_mesh_free"
 
     fn gpu3d_tex_new(ctx: u64, rgba: [u8], w: u64, h: u64, srgb: u64) -> i64 = "gpu3d_tex_new"
+    fn gpu3d_tex_new_wrapped(ctx: u64, rgba: [u8], w: u64, h: u64, srgb: u64) -> i64 = "gpu3d_tex_new_wrapped"
     fn gpu3d_tex_free(ctx: u64, id: u64) -> i64 = "gpu3d_tex_free"
 
     fn gpu3d_draw_points(ctx: u64, target: u64, cloud: u64, vp: [f32], w: f32, h: f32, size_scale: f32, fade: f32, attenuate: u64, ref_dist: f32, additive: u64) -> i64 = "gpu3d_draw_points"

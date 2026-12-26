@@ -7,7 +7,7 @@ pub const POINT_FLOATS: u64 = 8
 /// Floats per packed mesh vertex in the GPU vertex buffer.
 pub const MESH_VERTEX_FLOATS: u64 = 8
 /// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`).
-pub const MESH_UNIFORM_FLOATS: u64 = 68
+pub const MESH_UNIFORM_FLOATS: u64 = 96
 
 /// Packs `n` points into `8n` floats: `[x, y, z, r, g, b, a, size]` per point.
 ///
@@ -89,32 +89,42 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
     .Some(out)
 }
 
-/// Packs the 68-float lit-mesh uniform block (column-major matrices, 16-byte
-/// float4 slots) consumed by the Metal shader:
+/// Packs the 96-float lit-mesh uniform block (column-major matrices, 16-byte
+/// float4 slots) consumed by the Metal shader (v0.4.0):
 ///
 /// - floats `0..16`: `model`
-/// - `16..32`: `view_proj`
-/// - `32..48`: `normal_mat` (transpose-inverse of the model's upper-left 3x3)
-/// - `48..52`: `sun_dir.xyz`, `0` (`sun_dir` is the world-space direction
+/// - `16..32`: `view` (world → view; used for the eye distance behind `fog`)
+/// - `32..48`: `view_proj`
+/// - `48..64`: `normal_mat` (transpose-inverse of the model's upper-left 3x3)
+/// - `64..68`: `sun_dir.xyz`, `0` (`sun_dir` is the world-space direction
 ///   **toward** the sun; the shader normalizes it)
-/// - `52..56`: `sun_color.rgb`, `0`
-/// - `56..60`: `ambient.rgb`, `0`
-/// - `60..64`: `emissive.rgb`, `0`
-/// - `64..68`: `emissive_map_strength`, `alpha`, `0`, `0`
+/// - `68..72`: `sun_color.rgb`, `0`
+/// - `72..76`: `ambient.rgb`, `0`
+/// - `76..80`: `emissive.rgb`, `0`
+/// - `80..84`: `emissive_map_strength`, `alpha`, `0`, `0`
+/// - `84..88`: `tint.rgb`, `0` (linear albedo multiplier; `[1,1,1]` = none)
+/// - `88..92`: `fog_colour.rgb`, `fog.near` (0 when no fog)
+/// - `92..96`: `fog.far`, `fog_enabled` (1.0 with a `Fog`, else 0.0), `0`, `0`
 pub fn mesh_uniform_floats(
     model: geom.Mat4,
+    view: geom.Mat4,
     view_proj: geom.Mat4,
     normal_mat: geom.Mat4,
     sun_dir: geom.Vec3,
     sun_color: [f32; 3],
     ambient: [f32; 3],
     emissive: [f32; 3],
+    tint: [f32; 3],
+    fog: Option<Fog>,
     emissive_map_strength: f32,
     alpha: f32,
 ) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
     for i in 0..16u64 {
         out.push(model.m[i])
+    }
+    for i in 0..16u64 {
+        out.push(view.m[i])
     }
     for i in 0..16u64 {
         out.push(view_proj.m[i])
@@ -142,6 +152,32 @@ pub fn mesh_uniform_floats(
     out.push(alpha)
     out.push(0.0)
     out.push(0.0)
+    out.push(tint[0])
+    out.push(tint[1])
+    out.push(tint[2])
+    out.push(0.0)
+    match fog {
+        .Some(f) => {
+            out.push(f.colour[0])
+            out.push(f.colour[1])
+            out.push(f.colour[2])
+            out.push(f.near)
+            out.push(f.far)
+            out.push(1.0)
+            out.push(0.0)
+            out.push(0.0)
+        }
+        .None => {
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+        }
+    }
     out
 }
 

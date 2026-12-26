@@ -6,10 +6,20 @@ textured meshes, affine textured quads (normal or screen blend), pixel
 readback to PNG, and an optional bridge that presents a target's texture
 inside a `pkg/ui` window.
 
-Status: **v0.3.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.4.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.4.0 adds **per-mesh tint** (`MeshOpts.tint`, a linear albedo multiplier like
+Three.js `material.color`), **aerial fog** (`Fog { colour, near, far }`,
+`MeshOpts.fog: Option<Fog>`; `smoothstep(near, far, eye_dist)` mixing the
+shaded colour toward `colour`) and **repeat-addressed textures**
+(`GpuContext.texture_wrapped`; the mesh sampler wraps instead of clamping so
+UVs tile). The lit-mesh uniform block grew from 68 to 96 floats (adds `view`,
+`tint`, `fog_color`, `fog_params`) and `mesh_uniform_floats` takes `view`,
+`tint` and `fog`. Existing behaviour is unchanged with the default options
+(`tint = [1,1,1]`, `fog = .None`, clamp textures).
 
 v0.3.0 adds **UV sub-rect quads** (`UvRect`, `QuadOpts.uv`; sample one cell of
 a texture/atlas without re-uploading), **free-corner quads**
@@ -99,6 +109,7 @@ objects.
 | `Mesh.release(mesh, ctx) fails { GpuError }` | Free vertex + index buffers. |
 | `GpuContext.texture(ctx, rgba: [u8], w: u64, h: u64, srgb: bool) -> Texture fails { GpuError }` | Upload row-major RGBA8 (`w*h*4` bytes) as 2D texture. `srgb = true` → `RGBA8Unorm_sRGB` (samples decode to linear); `false` → `RGBA8Unorm` (raw). |
 | `GpuContext.texture_from_png(ctx, img: png.Image, srgb: bool) -> Texture fails { GpuError }` | Upload a decoded RGBA8 image. |
+| `GpuContext.texture_wrapped(ctx, rgba: [u8], w: u64, h: u64, srgb: bool) -> Texture fails { GpuError }` (v0.4) | Same as `texture` but the mesh sampler uses **repeat** addressing on both axes (UVs beyond `[0,1]` tile the texture). Used as albedo or emissive map; mesh draws pick the repeat sampler when either bound map is wrapped. |
 | `Texture.release(tex, ctx) fails { GpuError }` | Free the texture. |
 | `PointCloud { id, count }`, `Mesh { id, vertex_count, index_count }`, `Texture { id, w, h, srgb }` | Handle structs (`@derive(Copy, Eq, Show)`). |
 
@@ -132,8 +143,9 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | --- | --- |
 | `PointOpts { additive, size_scale, fade, attenuate, ref_dist }`, `PointOpts.default()` | Defaults: additive true, size_scale 1, fade 1, attenuate false, ref_dist 1. |
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
-| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `albedo.rgb * (ambient + sun_color * max(dot(N, sun_dir), 0)) + emissive + emissive_map.rgb * emissive_strength`, alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
+| `Fog { colour: [f32; 3], near: f32, far: f32 }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4) | Linear aerial fog for lit meshes: mixes the shaded colour toward `colour` by `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `colour` is linear RGB; eye distance <= near is unchanged, >= far is pure `colour`. |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
+| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `albedo.rgb * tint * (ambient + sun_color * max(dot(N, sun_dir), 0)) + emissive + emissive_map.rgb * emissive_strength`, then `mix(result, fog.colour, smoothstep(fog.near, fog.far, eye_dist))` when `fog` is `.Some`; alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
 | `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
@@ -146,7 +158,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; the packed alpha is **`colors[3]`**; `alphas` is length-validated only (values ignored, never multiplied). `.None` on length mismatch or `n == 0`. |
 | `pack_points_uniform(positions, colors, size, alpha) -> Option<Vec<f32>>` | Same with `colors` = `3n` and shared size/alpha. |
 | `pack_mesh(positions, normals, uvs) -> Option<Vec<f32>>` | `8n` floats `[px,py,pz, nx,ny,nz, u,v]`. |
-| `mesh_uniform_floats(model, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, emissive_map_strength, alpha) -> Vec<f32>` | The 68-float lit-mesh uniform block (layout documented on the function). |
+| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, emissive_map_strength, alpha) -> Vec<f32>` | The 96-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog). |
 | `QuadTransform { a, b, c, d, tx, ty }` (`@derive(Copy)`) | 2×3 affine map from unit-quad `(u,v)` to viewport pixels. |
 | `QuadTransform.new(a,b,c,d,tx,ty)`, `.identity()`, `.translate(tx,ty)`, `.from_rect(x,y,w,h)`, `.rotate(rad)`, `.compose(outer, inner)` | Constructors and composition (`outer(inner(u,v))`). |
 | `QuadTransform.apply(t, u, v) -> (f32, f32)`, `.inverse(t, x, y) -> Option<(f32, f32)>` | Forward map, and pixel → unit-quad inverse (`.None` when singular). |
@@ -154,7 +166,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `quad_uv(index: u64) -> (f32, f32)` | Corner UVs of the quad's six vertices (`(0,0),(1,0),(0,1)` and `(0,1),(1,0),(1,1)`). |
 | `srgb8_from_linear(v: f32) -> u8` | Linear light → sRGB byte (clamped, NaN → 0, rounded). |
 | `linear_from_srgb8(b: u8) -> f32` | sRGB byte → linear light (exact inverse at byte granularity). |
-| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 68` | Packing constants. |
+| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 96` | Packing constants. |
 
 ### Readback (`src/readback.blood`)
 
@@ -387,14 +399,19 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 - One render pass per frame (clear colour + depth, then draws, store). No
   MSAA, no mipmaps, no shadow maps, no depth prepass, no compute, no instanced
   mesh draws (the point cloud is the only instanced path), no custom shaders.
-- Sampler is fixed: linear min/mag, clamp-to-edge, no mip levels. Textures are
-  2D `RGBA8Unorm`/`RGBA8Unorm_sRGB`, uploaded once; no render-to-texture other
-  than the target itself (a target cannot be sampled by a mesh/quad in v0.2).
+- Sampler is fixed: linear min/mag, no mip levels; textures are clamp-to-edge
+  by default and repeat-addressed when uploaded with `texture_wrapped` (mesh
+  draws pick the repeat sampler when the bound albedo or emissive map is
+  wrapped; quads always clamp). Textures are 2D `RGBA8Unorm`/`RGBA8Unorm_sRGB`,
+  uploaded once; no render-to-texture other than the target itself (a target
+  cannot be sampled by a mesh/quad).
 - `Rgba16f` targets cannot be read back or presented in v0.2 (they exist for a
   future bloom/tonemap pass; pipelines already build for them).
-- `draw_mesh` has one directional sun (Lambert) + ambient + additive emissive;
-  no specular/normal maps/point lights/fog. `emissive_map` is a plain RGB map
-  scaled by `emissive_strength`, not a mask.
+- `draw_mesh` has one directional sun (Lambert) + ambient + additive emissive +
+  per-mesh linear tint + optional smoothstep aerial fog; no specular/normal
+  maps/point lights/exp2 fog. `emissive_map` is a plain RGB map scaled by
+  `emissive_strength`, not a mask. Fog exists only on the lit-mesh pipeline:
+  screen-space textured quads have no view-space position (no fog parameter).
 - `draw_points` has no per-point texture, no rotation and no per-point softness:
   v0.2 round soft sprites use the fixed radial falloff
   `1 - smoothstep(0.55, 1.0, r)` (corners discarded at `r > 1`), and there is
@@ -458,13 +475,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 27 tests: 27 passed (dev)
+blood test .                                                # 28 tests: 28 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-27 tests, all headless (no window except the bridge test's headless pkg/ui
+28 tests, all headless (no window except the bridge test's headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (13, no GPU): `srgb8_from_linear`/`linear_from_srgb8`

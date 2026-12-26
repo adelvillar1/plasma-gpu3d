@@ -50,6 +50,12 @@ pub struct MeshOpts {
     pub ambient: [f32; 3]
     /// Constant additive emissive colour (linear RGB).
     pub emissive: [f32; 3]
+    /// Linear RGB multiplier on the albedo (v0.4.0; `[1,1,1]` = none).
+    /// Equivalent to a Three.js `material.color`; texture alpha is unchanged.
+    pub tint: [f32; 3]
+    /// Optional aerial fog (v0.4.0): mixes the shaded colour toward
+    /// `fog.colour` by `smoothstep(fog.near, fog.far, eye_dist)`.
+    pub fog: Option<Fog>
     /// Multiplier for `emissive_map` (ignored when no map is bound; a map
     /// with strength 0 adds nothing).
     pub emissive_strength: f32
@@ -66,6 +72,29 @@ pub struct MeshOpts {
     pub depth_test: bool
 }
 
+/// Linear aerial fog applied to a lit mesh per draw (v0.4.0): the shaded
+/// colour is mixed toward `colour` by `smoothstep(near, far, eye_dist)`,
+/// where `eye_dist` is the Euclidean view-space distance from the camera eye
+/// to the fragment (`length((view * model * position).xyz)`). `near`/`far`
+/// are in the same world units as the model/view; a fragment at eye distance
+/// <= near is unchanged, >= far is pure `colour`. `colour` is linear light
+/// (an `Srgba8` target encodes it on write). Fog only exists on the lit-mesh
+/// pipeline: screen-space textured quads have no view-space position.
+@derive(Copy)
+pub struct Fog {
+    /// Fog colour in linear RGB.
+    pub colour: [f32; 3]
+    /// Eye distance where the fog factor is 0.
+    pub near: f32
+    /// Eye distance where the fog factor is 1.
+    pub far: f32
+}
+
+/// Builds a `Fog` from colour, near and far.
+pub fn Fog.new(colour: [f32; 3], near: f32, far: f32) -> Fog {
+    Fog { colour: colour, near: near, far: far }
+}
+
 /// Default mesh options: identity model, no textures, sun straight up at
 /// `(0, 1, 0)` with white sun `[1, 1, 1]`, ambient `[0.1, 0.1, 0.1]`, no
 /// emissive, `alpha` 1, opaque (no alpha blend), back-face culling on and
@@ -79,6 +108,8 @@ pub fn MeshOpts.default() -> MeshOpts {
         sun_color: [1.0, 1.0, 1.0],
         ambient: [0.1, 0.1, 0.1],
         emissive: [0.0, 0.0, 0.0],
+        tint: [1.0, 1.0, 1.0],
+        fog: .None,
         emissive_strength: 1.0,
         alpha: 1.0,
         blend_alpha: false,
@@ -199,6 +230,7 @@ pub fn RenderTarget.draw_mesh(
 ) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
     let aspect = rt.w.to_f32() / rt.h.to_f32()
     let vp = cam.view_projection(aspect)
+    let view = cam.view()
     let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
         .Some(nm) => nm
         .None => fail .BadInput
@@ -217,12 +249,15 @@ pub fn RenderTarget.draw_mesh(
     }
     let uniforms = mesh_uniform_floats(
         opts.model,
+        view,
         vp,
         normal_mat,
         opts.sun_dir,
         opts.sun_color,
         opts.ambient,
         opts.emissive,
+        opts.tint,
+        opts.fog,
         em_strength,
         opts.alpha,
     )
