@@ -1892,7 +1892,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
             map_size: 64u64,
             bias: 0.0,
             normal_bias: 0.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         }
         let sm = ctx.shadow_map(cfg_up)?
         assert sm.map_size == 64u64 && sm.cfg.map_size == 64u64 && sm.cfg.bias == 0.0
@@ -1923,7 +1924,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
             map_size: 64u64,
             bias: 0.0,
             normal_bias: 0.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         })?
         run_shadow_pass(sm_x, ctx, box, true)?
         rt.set_shadow(.Some(sm_x))?
@@ -1941,7 +1943,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
             map_size: 64u64,
             bias: 0.0,
             normal_bias: 0.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         })?
         run_shadow_pass(sm_z, ctx, box, true)?
         rt.set_shadow(.Some(sm_z))?
@@ -2000,7 +2003,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
             map_size: 64u64,
             bias: 0.0,
             normal_bias: 0.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         })?
         run_shadow_pass(sm_small, ctx, box, true)?
         rt.set_shadow(.Some(sm_small))?
@@ -2022,7 +2026,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
             map_size: 64u64,
             bias: 0.9,
             normal_bias: 0.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         })?
         run_shadow_pass(sm_pos, ctx, box, true)?
         rt.set_shadow(.Some(sm_pos))?
@@ -2035,7 +2040,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
             map_size: 64u64,
             bias: -0.5,
             normal_bias: 0.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         })?
         run_shadow_pass(sm_neg, ctx, box, true)?
         rt.set_shadow(.Some(sm_neg))?
@@ -2053,7 +2059,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
             map_size: 64u64,
             bias: 0.0,
             normal_bias: 10.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         })?
         run_shadow_pass(sm_nb, ctx, box, true)?
         rt.set_shadow(.Some(sm_nb))?
@@ -2084,7 +2091,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
                 map_size: 64u64,
                 bias: 0.0,
                 normal_bias: 0.0,
-                slope_bias: 0.0
+                slope_bias: 0.0,
+                pcf: .Normal
             }
             let sm0 = ctx.shadow_map(cfg0)?
             sm0.begin(ctx)?
@@ -2121,7 +2129,8 @@ test "directional shadow darkens the ground under a caster and moves with the li
                 map_size: 64u64,
                 bias: 0.0,
                 normal_bias: 0.0,
-                slope_bias: 0.008
+                slope_bias: 0.008,
+                pcf: .Normal
             }
             let sm1 = ctx.shadow_map(cfg1)?
             sm1.begin(ctx)?
@@ -2191,7 +2200,7 @@ test "shadow map lifecycle, binding and errors are typed" {
 
         // Bad map sizes -> BadInput.
         let bad0 = try {
-            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 0u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0 })?
+            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 0u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0, pcf: .Normal })?
             0u64
         } catch {
             GpuError.BadInput { .. } => 1u64
@@ -2199,7 +2208,7 @@ test "shadow map lifecycle, binding and errors are typed" {
         }
         assert bad0 == 1u64
         let bad_big = try {
-            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 8192u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0 })?
+            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 8192u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0 , pcf: .Normal})?
             0u64
         } catch {
             GpuError.BadInput { .. } => 1u64
@@ -2212,7 +2221,8 @@ test "shadow map lifecycle, binding and errors are typed" {
             map_size: 64u64,
             bias: 0.0,
             normal_bias: 0.0,
-            slope_bias: 0.0
+            slope_bias: 0.0,
+            pcf: .Normal
         }
         let sm = ctx.shadow_map(cfg)?
 

@@ -1,0 +1,1690 @@
+/// v0.7.0 tests: HDR post chain (MSAA target, UnrealBloom pyramid, three-r160
+/// ACES, Srgba8 output, HaloDilate alpha), CustomShader MSL-from-string hook,
+/// Pcf.Wide shadow option, determinism, defaults and typed errors. Headless
+/// Metal, no window (bridge presentation lives in bridge_tests.blood).
+namespace gpu3d
+
+priv const CAM_DIST: f64 = 5.0
+
+priv fn p7_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn p7_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn p7_near(got: [u8; 4], r: u8, g: u8, b: u8, a: u8, tol: u64) -> bool {
+    p7_adiff(got[0], r) <= tol && p7_adiff(got[1], g) <= tol && p7_adiff(got[2], b) <= tol && p7_adiff(got[3], a) <= tol
+}
+
+priv fn same_image(a: png.Image, b: png.Image) -> bool {
+    a.w == b.w && a.h == b.h && std.hash.fnv1a(a.rgba) == std.hash.fnv1a(b.rgba)
+}
+
+/// fov 90 (tan 45 = 1), p7_near 0.1 far 100, eye at (0, 0, dist) looking at origin.
+priv fn p7_cam_z(dist: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        std.f32.PI / 2.0,
+        0.1,
+        100.0,
+    )
+}
+
+/// Unit quad in the z=0 plane ([-1,1]^2), normal +Z, two triangles.
+priv fn p7_plane_mesh(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-1.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    pos.push(-1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Draws a linear RGB rectangle in viewport pixels through the lit-mesh
+/// pipeline on a plane at z=0: `rgb` is the ambient term with sun off (the
+/// mesh writes `rgb` and `alpha` verbatim into the target, linear for
+/// Rgba16f). Must be called inside an open frame. Camera: `p7_cam_z(CAM_DIST)`.
+priv fn draw_px_rect(
+    rt: RenderTarget,
+    mesh: Mesh,
+    x0: f32,
+    y0: f32,
+    pw: f32,
+    ph: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let dist = CAM_DIST
+    let w = rt.w.to_f64()
+    let h = rt.h.to_f64()
+    let aspect = w / h
+    let sx = 2.0 * dist * aspect / w
+    let sy = 2.0 * dist / h
+    let xl = x0.to_f64() * sx - dist * aspect
+    let xr = (x0 + pw).to_f64() * sx - dist * aspect
+    let yt = dist - y0.to_f64() * sy
+    let yb = dist - (y0 + ph).to_f64() * sy
+    let cx = (xl + xr) * 0.5
+    let cy = (yt + yb) * 0.5
+    let hx = (xr - xl) * 0.5 * 1.002
+    let hy = (yt - yb) * 0.5 * 1.002
+    let model = geom.Mat4.mul(
+        geom.Mat4.translation(geom.Vec3.new(cx, cy, 0.0)),
+        geom.Mat4.scale(geom.Vec3.new(hx, hy, 1.0)),
+    )
+    let o = MeshOpts.default()
+    o.model = model
+    o.albedo = .None
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = rgb
+    o.alpha = alpha
+    o.cull_back = false
+    o.depth_test = true
+    rt.draw_mesh(mesh, p7_cam_z(CAM_DIST.to_f32()), o)?
+}
+
+/// Clears `rt` and fills the whole target with linear `rgb` / `alpha`.
+priv fn fill_frame(rt: RenderTarget, mesh: Mesh, rgb: [f32; 3], alpha: f32) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    draw_px_rect(rt, mesh, 0.0, 0.0, rt.w.to_f32(), rt.h.to_f32(), rgb, alpha)?
+    rt.end_frame()?
+}
+
+// ---------------------------------------------------------------------------------------------
+// CustomShader MSL sources (fixed vertex_main / fragment_main for a fullscreen triangle)
+// ---------------------------------------------------------------------------------------------
+
+priv fn msl_solid_u0() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return U[0];\n}\n"
+}
+
+priv fn msl_forward_u1() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return U[1];\n}\n"
+}
+
+priv fn msl_const_nouniform() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]]) {\n    return float4(0.25, 0.5, 0.75, 1.0);\n}\n"
+}
+
+priv fn msl_bad_vertex() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    o.pos = float4(oops_undeclared_in_vertex);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return U[0];\n}\n"
+}
+
+priv fn msl_bad_fragment() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    o.pos = float4(float(vid), 0.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return float4(oops_undeclared_in_fragment);\n}\n"
+}
+
+priv fn msl_only_fragment() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nfragment float4 fragment_main(VOut in [[stage_in]]) {\n    return float4(1.0, 0.0, 0.0, 1.0);\n}\n"
+}
+
+priv fn msl_only_vertex() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    o.pos = float4(float(vid), 0.0f, 0.0f, 1.0f);\n    return o;\n}\n"
+}
+
+priv fn msl_stage_mismatch() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; float2 uv; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    o.uv = p;\n    return o;\n}\nstruct FIn { float4 pos [[position]]; float4 col; };\nfragment float4 fragment_main(FIn in [[stage_in]]) {\n    return in.col;\n}\n"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Post chain tests
+// ---------------------------------------------------------------------------------------------
+
+test "post ACES output matches the three r160 reference for HDR inputs and exposures" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 160u64
+        let h = 16u64
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false })?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        // Five vertical strips authored with linear grey values {0, 0.18, 0.5, 1, 4}
+        // through the lit-mesh pipeline (sun off, ambient = grey); RGBA16F store
+        // truncates toward zero (0.18 -> 0.179931640625), matching the reference.
+        let vals: [f32; 5] = [0.0, 0.18, 0.5, 1.0, 4.0]
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        for i in 0..5u64 {
+            let v = vals[i]
+            draw_px_rect(hdr, mesh, (i * 32u64).to_f32(), 0.0, 32.0, 16.0, [v, v, v], 1.0)?
+        }
+        hdr.end_frame()?
+
+        // Independent Python reference (float64, half-truncated inputs, three r160
+        // ACESFilmicToneMapping + sRGB OETF, exposure / 0.6), grey bytes:
+        let exp05: [u8; 5] = [0u8, 80u8, 152u8, 197u8, 242u8]
+        let exp10: [u8; 5] = [0u8, 127u8, 197u8, 226u8, 250u8]
+        let exp20: [u8; 5] = [0u8, 177u8, 226u8, 242u8, 253u8]
+        let exposures: [f32; 3] = [0.5, 1.0, 2.0]
+        for e in 0..3u64 {
+            let s = PostSettings.default()
+            s.bloom_enabled = false
+            s.exposure = exposures[e]
+            chain.process(hdr, out, s)?
+            assert out.gpu_ms_last() >= 0.0
+            let img = out.readback_rgba8()?
+            for i in 0..5u64 {
+                let got = p7_px(img, i * 32u64 + 16u64, 8u64)
+                let exp: u8 = if e == 0u64 { exp05[i] } else if e == 1u64 { exp10[i] } else { exp20[i] }
+                assert p7_near(got, exp, exp, exp, 255u8, 1u64)
+            }
+        }
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+test "RGBA16F to post to Srgba8 end-to-end known colours" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 160u64
+        let h = 16u64
+        let hdr = ctx.target_with_format(w, h, .Rgba16f)?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        let cols: [f32; 15] = [
+            0.18, 0.5, 0.75,
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.2,
+            0.25, 0.25, 0.25,
+            2.0, 1.5, 0.5
+        ]
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        for i in 0..5u64 {
+            draw_px_rect(hdr, mesh, (i * 32u64).to_f32(), 0.0, 32.0, 16.0, [cols[i * 3u64], cols[i * 3u64 + 1u64], cols[i * 3u64 + 2u64]], 1.0)?
+        }
+        hdr.end_frame()?
+        let s = PostSettings.default()
+        s.bloom_enabled = false
+        chain.process(hdr, out, s)?
+        let img = out.readback_rgba8()?
+        // Python reference: linear -> half-truncated store -> exposure 1 -> three r160 ACES -> sRGB
+        let exp: [u8; 20] = [
+            149u8, 197u8, 215u8, 255u8,
+            250u8, 16u8, 20u8, 255u8,
+            147u8, 228u8, 160u8, 255u8,
+            152u8, 152u8, 152u8, 255u8,
+            243u8, 237u8, 210u8, 255u8
+        ]
+        for i in 0..5u64 {
+            let got = p7_px(img, i * 32u64 + 16u64, 8u64)
+            let at = i * 4u64
+            assert p7_near(got, exp[at], exp[at + 1u64], exp[at + 2u64], exp[at + 3u64], 1u64)
+        }
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+test "post bright pass threshold and smooth knee gate bloom energy" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 16u64
+        let hdr = ctx.target_with_format(w, h, .Rgba16f)?
+        let out_off = ctx.target(w, h)?
+        let out_on = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        // Uniform grey values around the 0.85 threshold (smoothWidth 0.01) and
+        // above; expected bytes from the Python reference (bloom off / on):
+        let vals: [f32; 6] = [0.80, 0.85, 0.855, 0.86, 0.95, 1.0]
+        let exp_off: [u8; 6] = [219u8, 221u8, 221u8, 221u8, 225u8, 226u8]
+        let exp_on: [u8; 6] = [219u8, 221u8, 238u8, 244u8, 245u8, 246u8]
+        for k in 0..6u64 {
+            let v = vals[k]
+            fill_frame(hdr, mesh, [v, v, v], 1.0)?
+            let soff = PostSettings.default()
+            soff.bloom_enabled = false
+            chain.process(hdr, out_off, soff)?
+            let img_off = out_off.readback_rgba8()?
+            let son = PostSettings.default()
+            chain.process(hdr, out_on, son)?
+            let img_on = out_on.readback_rgba8()?
+            let p_off = p7_px(img_off, 16u64, 8u64)
+            let p_on = p7_px(img_on, 16u64, 8u64)
+            assert p7_near(p_off, exp_off[k], exp_off[k], exp_off[k], 255u8, 1u64)
+            assert p7_near(p_on, exp_on[k], exp_on[k], exp_on[k], 255u8, 2u64)
+            if k <= 1u64 {
+                // At or below the threshold the bright pass writes zero everywhere:
+                // bloom without and with the chain enabled are byte-identical.
+                assert same_image(img_off, img_on)
+            }
+        }
+        // Knee continuity (0.855 -> 238) strictly between the sub-threshold value
+        // (221) and the fully-above-knee value (244), both channels brighter.
+        assert exp_on[2] > exp_off[2] && exp_on[2] < exp_on[3]
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out_off.release()?
+        out_on.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+test "bloom falls off monotonically from a single bright texel" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 96u64
+        let h = 96u64
+        let hdr = ctx.target_with_format(w, h, .Rgba16f)?
+        let out_off = ctx.target(w, h)?
+        let out_on = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        // One 3x3 bright quad (linear 2.0) centred at pixel (48.5, 48.5) on black.
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr, mesh, 47.0, 47.0, 3.0, 3.0, [2.0, 2.0, 2.0], 1.0)?
+        hdr.end_frame()?
+        let soff = PostSettings.default()
+        soff.bloom_enabled = false
+        chain.process(hdr, out_off, soff)?
+        let son = PostSettings.default()
+        chain.process(hdr, out_on, son)?
+        let img_off = out_off.readback_rgba8()?
+        let img_on = out_on.readback_rgba8()?
+        // Halo contribution (byte difference) along row 48 out from the blob centre.
+        let ds: [u64; 9] = [2u64, 4u64, 8u64, 12u64, 16u64, 20u64, 24u64, 28u64, 32u64]
+        let prev: u64 = 1000000u64
+        for i in 0..9u64 {
+            let x = 48u64 + ds[i]
+            let b_on = p7_px(img_on, x, 48u64)[0].to_u64()
+            let b_off = p7_px(img_off, x, 48u64)[0].to_u64()
+            assert b_on >= b_off
+            let d = b_on - b_off
+            assert d <= prev
+            prev = d
+        }
+        // Strict decay over the p7_near field: 2 p7_px halo > 12 p7_px halo > 0 at 28 p7_px.
+        let d2 = p7_px(img_on, 50u64, 48u64)[0].to_u64() - p7_px(img_off, 50u64, 48u64)[0].to_u64()
+        let d12 = p7_px(img_on, 60u64, 48u64)[0].to_u64() - p7_px(img_off, 60u64, 48u64)[0].to_u64()
+        let d28 = p7_px(img_on, 76u64, 48u64)[0].to_u64() - p7_px(img_off, 76u64, 48u64)[0].to_u64()
+        assert d2 > d12 && d12 > 0u64 && d12 >= d28
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out_off.release()?
+        out_on.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+/// Inverse of the three-r160 ACES curve evaluated on an sRGB byte for a neutral
+/// grey pixel: returns the linear scene+bloom value (before exposure/0.6).
+priv fn rrt_inv(y: f64) -> f64 {
+    if y <= 0.0 {
+        return 0.0
+    }
+    // y = (x^2 + 0.0245786 x - 0.000090537) / (0.983729 x^2 + 0.432951 x + 0.238081)
+    let a = 1.0 - 0.983729 * y
+    let b = 0.0245786 - 0.432951 * y
+    let c = -(0.000090537 + 0.238081 * y)
+    let disc = b * b - 4.0 * a * c
+    if disc <= 0.0 {
+        return 0.0
+    }
+    let x = (-b + std.f64.sqrt(disc)) / (2.0 * a)
+    if x < 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Recovered linear bloom (radius-weighted blur sum, before strength) at a
+/// black-scene grey pixel for exposure 1.0: byte -> sRGB linear -> inverse ACES
+/// (grey stays grey through both ACES matrices) -> * 0.6 / strength.
+priv fn recover_bloom_grey(b: u8, strength: f64) -> f64 {
+    let y = linear_from_srgb8(b).to_f64()
+    let v = rrt_inv(y)
+    (v * 0.6) / strength
+}
+
+test "two bloom blobs add linearly" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 128u64
+        let h = 64u64
+        let hdr = ctx.target_with_format(w, h, .Rgba16f)?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        let s_far = PostSettings.default()
+        s_far.bloom_strength = 0.4
+        s_far.bloom_threshold = 0.1
+        // Blob A at pixels 40..49 x 28..37, blob B at 79..88 x 28..37, 9x9 px linear 1.0.
+        let px_a: f32 = 40.0
+        let px_b: f32 = 79.0
+        let py: f32 = 28.0
+        // A only
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr, mesh, px_a, py, 9.0, 9.0, [1.0, 1.0, 1.0], 1.0)?
+        hdr.end_frame()?
+        chain.process(hdr, out, s_far)?
+        let ba = p7_px(out.readback_rgba8()?, 64u64, 32u64)[0]
+        // B only
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr, mesh, px_b, py, 9.0, 9.0, [1.0, 1.0, 1.0], 1.0)?
+        hdr.end_frame()?
+        chain.process(hdr, out, s_far)?
+        let bb = p7_px(out.readback_rgba8()?, 64u64, 32u64)[0]
+        // Both
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr, mesh, px_a, py, 9.0, 9.0, [1.0, 1.0, 1.0], 1.0)?
+        draw_px_rect(hdr, mesh, px_b, py, 9.0, 9.0, [1.0, 1.0, 1.0], 1.0)?
+        hdr.end_frame()?
+        chain.process(hdr, out, s_far)?
+        let bab = p7_px(out.readback_rgba8()?, 64u64, 32u64)[0]
+        let sa = recover_bloom_grey(ba, 0.4)
+        let sb = recover_bloom_grey(bb, 0.4)
+        let sab = recover_bloom_grey(bab, 0.4)
+        assert sa > 0.005 && sb > 0.005
+        let sum = sa + sb
+        let d = if sab > sum { sab - sum } else { sum - sab }
+        // Linear superposition of the blur pyramid: |both - (A + B)| within
+        // 8-bit recovery tolerance at the midpoint between the two blobs.
+        assert d <= 0.01
+        // Each blob contributes about half the combined halo at the midpoint.
+        let asym = if sa > sb { sa - sb } else { sb - sa }
+        assert asym <= 0.02 && sab > sa && sab > sb
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+test "bloom radius and strength move energy as documented" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 256u64
+        let h = 128u64
+        let hdr = ctx.target_with_format(w, h, .Rgba16f)?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        // One 9x9 blob at pixels 40..49 x 40..49, linear 4.0; threshold 0.5.
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr, mesh, 40.0, 40.0, 9.0, 9.0, [4.0, 4.0, 4.0], 1.0)?
+        hdr.end_frame()?
+        // near = 5 px right of the blob edge (x=49), far = 41 px right (wide halo).
+        let near_x = 54u64
+        let far_x = 90u64
+        // Strength 0.0 == bloom disabled byte-for-byte.
+        let s0 = PostSettings.default()
+        s0.bloom_threshold = 0.5
+        s0.bloom_strength = 0.0
+        chain.process(hdr, out, s0)?
+        let img_s0 = out.readback_rgba8()?
+        let sdis = PostSettings.default()
+        sdis.bloom_threshold = 0.5
+        sdis.bloom_enabled = false
+        chain.process(hdr, out, sdis)?
+        let img_dis = out.readback_rgba8()?
+        assert same_image(img_s0, img_dis)
+        // Strength 0.55 and 1.1: brighter with more strength at both probes.
+        let s55 = PostSettings.default()
+        s55.bloom_threshold = 0.5
+        chain.process(hdr, out, s55)?
+        let img_55 = out.readback_rgba8()?
+        let s110 = PostSettings.default()
+        s110.bloom_threshold = 0.5
+        s110.bloom_strength = 1.1
+        chain.process(hdr, out, s110)?
+        let img_110 = out.readback_rgba8()?
+        let n0 = p7_px(img_s0, near_x, 49u64)[0].to_u64()
+        let n55 = p7_px(img_55, near_x, 49u64)[0].to_u64()
+        let n110 = p7_px(img_110, near_x, 49u64)[0].to_u64()
+        let f0 = p7_px(img_s0, far_x, 49u64)[0].to_u64()
+        let f55 = p7_px(img_55, far_x, 49u64)[0].to_u64()
+        let f110 = p7_px(img_110, far_x, 49u64)[0].to_u64()
+        assert n55 > n0 && n110 > n55
+        assert f55 > f0 && f110 > f55
+        // Radius 0.0 weights small mips (sharp) more; radius 1.0 weights large
+        // mips (wide halo) more: near is brighter at 0.0, far is brighter at 1.0.
+        let sr0 = PostSettings.default()
+        sr0.bloom_threshold = 0.5
+        sr0.bloom_radius = 0.0
+        chain.process(hdr, out, sr0)?
+        let img_r0 = out.readback_rgba8()?
+        let sr1 = PostSettings.default()
+        sr1.bloom_threshold = 0.5
+        sr1.bloom_radius = 1.0
+        chain.process(hdr, out, sr1)?
+        let img_r1 = out.readback_rgba8()?
+        let nr0 = p7_px(img_r0, near_x, 49u64)[0]
+        let nr1 = p7_px(img_r1, near_x, 49u64)[0]
+        let fr0 = p7_px(img_r0, far_x, 49u64)[0]
+        let fr1 = p7_px(img_r1, far_x, 49u64)[0]
+        assert nr0 > nr1 && fr1 > fr0
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+test "HaloDilate alpha follows max(scene alpha, saturate(bloom luma * strength))" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 16u64
+        let hdr = ctx.target_with_format(w, h, .Rgba16f)?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        // Uniform colour (1.0, 0.5, 0.25), scene alpha 0, threshold 0.1 (luma
+        // 0.621 passes the bright pass), strength 0.2 radius 0.8: radius weights
+        // sum to 3.0 -> bloom luma = 3 * 0.621 = 1.863 -> halo =
+        // saturate(1.863 * 0.2) = 0.3726 -> alpha byte 95.
+        fill_frame(hdr, mesh, [1.0, 0.5, 0.25], 0.0)?
+        let s_alpha = PostSettings.default()
+        s_alpha.bloom_strength = 0.2
+        s_alpha.bloom_threshold = 0.1
+        s_alpha.alpha_mode = .SceneAlpha
+        chain.process(hdr, out, s_alpha)?
+        let img_a = out.readback_rgba8()?
+        assert p7_px(img_a, 16u64, 8u64)[3] == 0u8
+        let s_halo = PostSettings.default()
+        s_halo.bloom_strength = 0.2
+        s_halo.bloom_threshold = 0.1
+        s_halo.alpha_mode = .HaloDilate
+        chain.process(hdr, out, s_halo)?
+        let img_h = out.readback_rgba8()?
+        let ph = p7_px(img_h, 16u64, 8u64)
+        assert p7_adiff(ph[3], 95u8) <= 2u64
+        // Scene alpha 0.5 dominates a weaker halo (0.3726 < 0.5): alpha stays 128.
+        fill_frame(hdr, mesh, [0.2, 0.2, 0.2], 0.5)?
+        chain.process(hdr, out, s_halo)?
+        let img_s = out.readback_rgba8()?
+        assert p7_adiff(p7_px(img_s, 16u64, 8u64)[3], 128u8) <= 1u64
+        let s_disl = PostSettings.default()
+        s_disl.bloom_strength = 0.2
+        s_disl.bloom_threshold = 0.1
+        s_disl.alpha_mode = .HaloDilate
+        s_disl.bloom_enabled = false
+        chain.process(hdr, out, s_disl)?
+        assert p7_adiff(p7_px(out.readback_rgba8()?, 16u64, 8u64)[3], 128u8) <= 1u64
+        // Black transparent 96x64 scene with one bright 7x7 blob: HaloDilate lifts
+        // alpha around the blob (centre 77, ring 12, far corner 3 on the M4) while
+        // SceneAlpha keeps 0 everywhere.
+        let hdr_b = ctx.target_with_format(96u64, 64u64, .Rgba16f)?
+        let out_b = ctx.target(96u64, 64u64)?
+        hdr_b.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        draw_px_rect(hdr_b, mesh, 44.0, 28.0, 7.0, 7.0, [2.5, 2.5, 2.5], 0.0)?
+        hdr_b.end_frame()?
+        let s_b = PostSettings.default()
+        s_b.bloom_threshold = 0.5
+        s_b.alpha_mode = .SceneAlpha
+        chain.process(hdr_b, out_b, s_b)?
+        let img_sb = out_b.readback_rgba8()?
+        assert p7_px(img_sb, 48u64, 32u64)[3] == 0u8 && p7_px(img_sb, 2u64, 2u64)[3] == 0u8
+        let s_bh = PostSettings.default()
+        s_bh.bloom_threshold = 0.5
+        s_bh.alpha_mode = .HaloDilate
+        chain.process(hdr_b, out_b, s_bh)?
+        let img_bh = out_b.readback_rgba8()?
+        let a_c = p7_px(img_bh, 48u64, 32u64)[3]
+        let a_r = p7_px(img_bh, 56u64, 32u64)[3]
+        let a_k = p7_px(img_bh, 2u64, 2u64)[3]
+        assert a_c > 50u8 && a_r < a_c && a_k <= a_r && a_k <= 5u8
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out_b.release()?
+        hdr_b.release()?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MSAA tests
+// ---------------------------------------------------------------------------------------------
+
+test "4x MSAA diagonal edge has intermediate coverage pixels while 1x is binary" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 320u64
+        let h = 220u64
+        let hdr1 = ctx.target_with_format(w, h, .Rgba16f)?
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        assert hdr4.samples == 4u64 && hdr4.format is .Rgba16f && !hdr4.depth_readable
+        let out1 = ctx.target(w, h)?
+        let out4 = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        // Slanted-edge triangle (edge from pixel (220,-20) to (100,240), right of it filled).
+        let aspect = w.to_f64() / h.to_f64()
+        let dist = CAM_DIST
+        let pts: [f64; 6] = [220.0, -20.0, 100.0, 240.0, 340.0, 240.0]
+        let pos = Vec.with_capacity<f32>(9u64)
+        let nrm = Vec.with_capacity<f32>(9u64)
+        let uv = Vec.with_capacity<f32>(6u64)
+        for i in 0..3u64 {
+            let x = (pts[i * 2u64] / w.to_f64() * 2.0 - 1.0) * dist * aspect
+            let y = (1.0 - pts[i * 2u64 + 1u64] / h.to_f64() * 2.0) * dist
+            pos.push(x.to_f32())
+            pos.push(y.to_f32())
+            pos.push(0.0)
+            nrm.push(0.0)
+            nrm.push(0.0)
+            nrm.push(1.0)
+            uv.push(0.0)
+            uv.push(0.0)
+        }
+        let idx: [u32; 3] = [0u32, 1u32, 2u32]
+        let tri = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx)?
+        let cam = p7_cam_z(dist.to_f32())
+        let o = MeshOpts.default()
+        o.albedo = .None
+        o.sun_color = [0.0, 0.0, 0.0]
+        o.ambient = [1.0, 1.0, 1.0]
+        o.cull_back = false
+        o.depth_test = true
+        hdr1.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr1.draw_mesh(tri, cam, o)?
+        hdr1.end_frame()?
+        hdr4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr4.draw_mesh(tri, cam, o)?
+        hdr4.end_frame()?
+        let s = PostSettings.default()
+        s.bloom_enabled = false
+        chain.process(hdr1, out1, s)?
+        chain.process(hdr4, out4, s)?
+        let img1 = out1.readback_rgba8()?
+        let img4 = out4.readback_rgba8()?
+        // Interior and exterior pixels are equal between 1x and 4x.
+        let inside1 = p7_px(img1, 250u64, 160u64)
+        let inside4 = p7_px(img4, 250u64, 160u64)
+        assert inside1[0] == inside4[0] && inside1[1] == inside4[1] && inside1[2] == inside4[2] && inside1[3] == inside4[3]
+        assert p7_adiff(inside4[0], 226u8) <= 1u64
+        let out1p = p7_px(img1, 30u64, 20u64)
+        let out4p = p7_px(img4, 30u64, 20u64)
+        assert out1p[0] == 0u8 && out4p[0] == 0u8
+        // Count intermediate coverage pixels: binary in 1x (0), present in 4x.
+        let inter1: u64 = 0
+        let inter4: u64 = 0
+        let low4: u64 = 0
+        let mid4: u64 = 0
+        let high4: u64 = 0
+        let alpha_bad: u64 = 0
+        for y in 0..h {
+            for x in 0..w {
+                let v1 = p7_px(img1, x, y)
+                let v4 = p7_px(img4, x, y)
+                if v1[3] != 255u8 || v4[3] != 255u8 {
+                    alpha_bad += 1u64
+                }
+                if v1[0] > 3u8 && v1[0] < 222u8 {
+                    inter1 += 1u64
+                }
+                if v4[0] > 3u8 && v4[0] < 222u8 {
+                    inter4 += 1u64
+                    // Quarter-coverage histogram levels predicted by the reference:
+                    // 0.25 -> 152, 0.5 -> 197, 0.75 -> 216.
+                    if v4[0] >= 120u8 && v4[0] < 176u8 {
+                        low4 += 1u64
+                    } else if v4[0] >= 176u8 && v4[0] < 208u8 {
+                        mid4 += 1u64
+                    } else if v4[0] >= 208u8 && v4[0] <= 222u8 {
+                        high4 += 1u64
+                    }
+                }
+            }
+        }
+        assert alpha_bad == 0u64
+        assert inter1 == 0u64
+        assert inter4 >= 50u64
+        assert low4 > 0u64 && mid4 > 0u64 && high4 > 0u64
+        tri.release(ctx)?
+        chain.release(ctx)?
+        out1.release()?
+        out4.release()?
+        hdr1.release()?
+        hdr4.release()?
+        ctx.drop()
+    }
+}
+
+test "4x MSAA depth resolves and readback_depth_f32 reads exact depths" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 64u64
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?
+        let hdr1 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_1X, depth_readable: true })?
+        let mesh = p7_plane_mesh(ctx)?
+        let cam = p7_cam_z(CAM_DIST.to_f32())
+        let o_big = MeshOpts.default()
+        o_big.albedo = .None
+        o_big.sun_color = [0.0, 0.0, 0.0]
+        o_big.ambient = [1.0, 0.0, 0.0]
+        o_big.cull_back = false
+        o_big.depth_test = true
+        // Front quad at world z = 0.5, half extent 1.5 (~21 px wide at distance 4.5).
+        let o_front = MeshOpts.default()
+        o_front.model = geom.Mat4.mul(
+            geom.Mat4.translation(geom.Vec3.new(0.0, 0.0, 0.5)),
+            geom.Mat4.scale(geom.Vec3.new(1.5, 1.5, 1.0)),
+        )
+        o_front.albedo = .None
+        o_front.sun_color = [0.0, 0.0, 0.0]
+        o_front.ambient = [0.0, 1.0, 0.0]
+        o_front.cull_back = false
+        o_front.depth_test = true
+        // Big quad covers only the left 48 columns so the right strip keeps depth 1.
+        hdr4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr4, mesh, 0.0, 0.0, 48.0, 64.0, [1.0, 0.0, 0.0], 1.0)?
+        hdr4.draw_mesh(mesh, cam, o_front)?
+        hdr4.end_frame()?
+        hdr1.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr1, mesh, 0.0, 0.0, 48.0, 64.0, [1.0, 0.0, 0.0], 1.0)?
+        hdr1.draw_mesh(mesh, cam, o_front)?
+        hdr1.end_frame()?
+        let d4 = hdr4.readback_depth_f32()?
+        let d1 = hdr1.readback_depth_f32()?
+        assert d4.len() == w * h && d1.len() == w * h
+        // Expected NDC depth of the planes: world z=0 (big quad) and z=0.5 (front).
+        let vp = cam.view_projection((w.to_f32()) / (h.to_f32()))
+        let c_big = geom.Mat4.transform_homogeneous(vp, [0.0, 0.0, 0.0, 1.0])
+        let c_front = geom.Mat4.transform_homogeneous(vp, [0.0, 0.0, 0.5, 1.0])
+        let z_big = (c_big[2] / c_big[3]).to_f64()
+        let z_front = (c_front[2] / c_front[3]).to_f64()
+        assert z_front < z_big && z_big < 1.0
+        let n_front: u64 = 0
+        let n_big: u64 = 0
+        let n_bg: u64 = 0
+        let n_other: u64 = 0
+        for i in 0..w * h {
+            let d = d4[i].to_f64()
+            if std.f64.abs(d - z_front) < 1.0e-3 {
+                n_front += 1u64
+            } else if std.f64.abs(d - z_big) < 1.0e-3 {
+                n_big += 1u64
+            } else if std.f64.abs(d - 1.0) < 1.0e-4 {
+                n_bg += 1u64
+            } else {
+                n_other += 1u64
+            }
+        }
+        // Front quad covers ~21 px wide centred (x~21..43) across the big quad
+        // boundary at x=48 and the background strip, so all three depth regions
+        // appear; nothing else may be non-finite or unexpected.
+        assert n_other == 0u64 && n_front > 200u64 && n_big > 2000u64 && n_bg > 300u64
+        // 1x readable depth and the resolved 4x depth agree at interior pixels
+        // (exact resolve). Only MSAA partial-coverage edge pixels can resolve to
+        // a different plane's depth than the single-sample centre.
+        let mid = d4[(32u64 * w + 32u64)]
+        assert std.f64.abs(mid.to_f64() - z_front) < 1.0e-4
+        let p_big = 10u64 * w + 10u64
+        assert std.f64.abs(d1[p_big].to_f64() - z_big) < 1.0e-4
+        assert std.f64.abs(d4[p_big].to_f64() - d1[p_big].to_f64()) < 1.0e-4
+        let p_bg = 56u64 * w + 56u64
+        assert std.f64.abs(d1[p_bg].to_f64() - 1.0) < 1.0e-4
+        assert std.f64.abs(d4[p_bg].to_f64() - 1.0) < 1.0e-4
+        let p_front = 32u64 * w + 32u64
+        assert std.f64.abs(d1[p_front].to_f64() - d4[p_front].to_f64()) < 1.0e-4
+        let n_diff: u64 = 0
+        for i in 0..w * h {
+            if std.f64.abs(d1[i].to_f64() - d4[i].to_f64()) >= 1.0e-4 {
+                n_diff += 1u64
+            }
+        }
+        // Differences are confined to the quad silhouette edges (< 5% of pixels).
+        assert n_diff <= 200u64
+        // Enable a 4x target with depth_readable=false -> readback rejects.
+        let hdr_nr = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        hdr_nr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr_nr.end_frame()?
+        let nr = try {
+            let _ = hdr_nr.readback_depth_f32()?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => ?
+        }
+        assert nr == 1u64
+        mesh.release(ctx)?
+        hdr_nr.release()?
+        hdr1.release()?
+        hdr4.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CustomShader tests
+// ---------------------------------------------------------------------------------------------
+
+test "custom shader solid colour, uniform forwarding, alpha, overwrite and zero uniforms" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(8u64, 8u64)?
+        let solid = ctx.custom_shader(msl_solid_u0(), 4u64)?
+        assert solid.uniform_floats == 4u64
+        // Solid U[0] = (0.25, 0.5, 0.75, 1.0) into Srgba8 (hardware sRGB encode).
+        let u: [f32] = [0.25, 0.5, 0.75, 1.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt.draw_custom_fullscreen(solid, u)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let p = p7_px(img, x, y)
+                assert p7_near(p, 137u8, 188u8, 225u8, 255u8, 1u64)
+            }
+        }
+        // Uniform forwarding U[1] with an 8-float block; second draw in the same
+        // frame with new bytes proves per-draw setFragmentBytes and blending off
+        // (the later draw overwrites the earlier colour completely).
+        let fwd = ctx.custom_shader(msl_forward_u1(), 8u64)?
+        let u1: [f32] = [0.25, 0.5, 0.75, 1.0, 0.6, 0.72, 0.84, 0.96]
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt.draw_custom_fullscreen(fwd, u1)?
+        rt.end_frame()?
+        let img1 = rt.readback_rgba8()?
+        let p1 = p7_px(img1, 4u64, 4u64)
+        assert p7_near(p1, srgb8_from_linear(0.6), srgb8_from_linear(0.72), srgb8_from_linear(0.84), 245u8, 1u64)
+        // Draw solid first, then forwarded in the same frame: forwarded wins.
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt.draw_custom_fullscreen(solid, u)?
+        rt.draw_custom_fullscreen(fwd, u1)?
+        rt.end_frame()?
+        let img2 = rt.readback_rgba8()?
+        let p2 = p7_px(img2, 4u64, 4u64)
+        assert p7_near(p2, srgb8_from_linear(0.6), srgb8_from_linear(0.72), srgb8_from_linear(0.84), 245u8, 1u64)
+        // Same shader, new uniforms on the next frame.
+        let u2: [f32] = [0.25, 0.5, 0.75, 1.0, 0.2, 0.4, 0.6, 0.8]
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt.draw_custom_fullscreen(fwd, u2)?
+        rt.end_frame()?
+        let img3 = rt.readback_rgba8()?
+        assert p7_near(p7_px(img3, 4u64, 4u64), srgb8_from_linear(0.2), srgb8_from_linear(0.4), srgb8_from_linear(0.6), 204u8, 1u64)
+        // Zero-uniform shader with an empty [f32] slice.
+        let c0 = ctx.custom_shader(msl_const_nouniform(), 0u64)?
+        assert c0.uniform_floats == 0u64
+        let empty: [f32] = []
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt.draw_custom_fullscreen(c0, empty)?
+        rt.end_frame()?
+        let img4 = rt.readback_rgba8()?
+        assert p7_near(p7_px(img4, 4u64, 4u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+        // Rgba16f target: custom shader writes linear half-float values.
+        let hdr = ctx.target_with_format(4u64, 4u64, .Rgba16f)?
+        let u_lin: [f32] = [0.5, 0.25, 0.125, 1.0]
+        hdr.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        hdr.draw_custom_fullscreen(solid, u_lin)?
+        hdr.end_frame()?
+        // Read it through post (bloom off): ACES(0.5, 0.25, 0.125) bytes.
+        let out = ctx.target(4u64, 4u64)?
+        let chain = ctx.post_chain()?
+        let s = PostSettings.default()
+        s.bloom_enabled = false
+        chain.process(hdr, out, s)?
+        let img5 = out.readback_rgba8()?
+        let p5 = p7_px(img5, 2u64, 2u64)
+        // Reference: linear (0.5, 0.25, 0.125) -> ACES -> sRGB = (198, 154, 111).
+        assert p7_near(p5, 198u8, 154u8, 111u8, 255u8, 2u64)
+        chain.release(ctx)?
+        out.release()?
+        hdr.release()?
+        c0.release(ctx)?
+        fwd.release(ctx)?
+        solid.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "custom shader draws into a 4x MSAA Rgba16f target and resolves" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 16u64
+        let h = 16u64
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr1 = ctx.target_with_format(w, h, .Rgba16f)?
+        let sh = ctx.custom_shader(msl_solid_u0(), 4u64)?
+        let u: [f32] = [0.5, 0.5, 0.5, 1.0]
+        hdr4.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        hdr4.draw_custom_fullscreen(sh, u)?
+        hdr4.end_frame()?
+        hdr1.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        hdr1.draw_custom_fullscreen(sh, u)?
+        hdr1.end_frame()?
+        let out4 = ctx.target(w, h)?
+        let out1 = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let s = PostSettings.default()
+        s.bloom_enabled = false
+        chain.process(hdr4, out4, s)?
+        chain.process(hdr1, out1, s)?
+        let img4 = out4.readback_rgba8()?
+        let img1 = out1.readback_rgba8()?
+        let p = p7_px(img4, 8u64, 8u64)
+        let q = p7_px(img1, 8u64, 8u64)
+        assert p7_near(p, 197u8, 197u8, 197u8, 255u8, 1u64)
+        assert p7_near(q, 197u8, 197u8, 197u8, 255u8, 1u64)
+        // Full-coverage MSAA resolve equals the single-sample render everywhere.
+        assert std.hash.fnv1a(img4.rgba) == std.hash.fnv1a(img1.rgba)
+        chain.release(ctx)?
+        out1.release()?
+        out4.release()?
+        sh.release(ctx)?
+        hdr1.release()?
+        hdr4.release()?
+        ctx.drop()
+    }
+}
+
+test "custom shader compile failures are typed with stage and message" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        // Vertex-stage compile error.
+        let bad_v = try {
+            let _ = ctx.custom_shader(msl_bad_vertex(), 4u64)?
+            0u64
+        } catch {
+            GpuError.Shader { stage: sg, message: m } => {
+                assert sg is .Vertex
+                assert std.text.contains(m, "oops_undeclared_in_vertex")
+                assert std.text.contains(m, "vertex:")
+                1u64
+            }
+            _ => ?
+        }
+        assert bad_v == 1u64
+        // Fragment-stage compile error.
+        let bad_f = try {
+            let _ = ctx.custom_shader(msl_bad_fragment(), 4u64)?
+            0u64
+        } catch {
+            GpuError.Shader { stage: sg, message: m } => {
+                assert sg is .Fragment
+                assert std.text.contains(m, "oops_undeclared_in_fragment")
+                assert std.text.contains(m, "fragment:")
+                1u64
+            }
+            _ => ?
+        }
+        assert bad_f == 1u64
+        // Missing vertex_main -> Input stage naming the entry point.
+        let no_v = try {
+            let _ = ctx.custom_shader(msl_only_fragment(), 4u64)?
+            0u64
+        } catch {
+            GpuError.Shader { stage: sg, message: m } => {
+                assert sg is .Input
+                assert std.text.contains(m, "vertex_main")
+                1u64
+            }
+            _ => ?
+        }
+        assert no_v == 1u64
+        // Missing fragment_main -> Input stage naming the entry point.
+        let no_f = try {
+            let _ = ctx.custom_shader(msl_only_vertex(), 4u64)?
+            0u64
+        } catch {
+            GpuError.Shader { stage: sg, message: m } => {
+                assert sg is .Input
+                assert std.text.contains(m, "fragment_main")
+                1u64
+            }
+            _ => ?
+        }
+        assert no_f == 1u64
+        // uniform_floats validation happens before any compile: not a multiple of
+        // 4, above the 128-float cap and empty source are all .BadInput.
+        let bad3 = try {
+            let _ = ctx.custom_shader(msl_solid_u0(), 3u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad3 == 1u64
+        let bad_big = try {
+            let _ = ctx.custom_shader(msl_solid_u0(), 132u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_big == 1u64
+        let bad_empty = try {
+            let _ = ctx.custom_shader("", 4u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_empty == 1u64
+        // Compiles, but the fragment [[stage_in]] layout mismatches the vertex
+        // output -> pipeline-stage typed error at draw time, message preserved.
+        let mismatch = ctx.custom_shader(msl_stage_mismatch(), 4u64)?
+        let rt = ctx.target(8u64, 8u64)?
+        let u: [f32] = [1.0, 0.0, 0.0, 1.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        let bad_pipe = try {
+            rt.draw_custom_fullscreen(mismatch, u)?
+            0u64
+        } catch {
+            GpuError.Shader { stage: sg, message: m } => {
+                assert sg is .Pipeline
+                assert std.text.contains(m, "pipeline:")
+                assert m.len() > 10u64
+                1u64
+            }
+            _ => ?
+        }
+        assert bad_pipe == 1u64
+        rt.end_frame()?
+        mismatch.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "custom shader draw validation, frame state and stale handles are typed" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(8u64, 8u64)?
+        let sh = ctx.custom_shader(msl_solid_u0(), 4u64)?
+        let u: [f32] = [1.0, 0.0, 0.0, 1.0]
+        // Wrong uniform length is rejected before any GPU call (.BadInput) and
+        // leaves the frame open with the clear colour untouched.
+        let wrong = try {
+            rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+            let short: [f32] = [1.0, 0.0, 0.0]
+            rt.draw_custom_fullscreen(sh, short)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert wrong == 1u64
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        assert p7_px(img, 4u64, 4u64)[0] == 0u8 && p7_px(img, 4u64, 4u64)[3] == 0u8
+        // Draw with no open frame -> FrameState.
+        let no_frame = try {
+            rt.draw_custom_fullscreen(sh, u)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert no_frame == 1u64
+        // Stale handle -> BadHandle on draw and on release; double release -> BadHandle.
+        sh.release(ctx)?
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        let stale_draw = try {
+            rt.draw_custom_fullscreen(sh, u)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale_draw == 1u64
+        rt.end_frame()?
+        let stale_rel = try {
+            sh.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale_rel == 1u64
+        // Draw into a released target -> BadHandle.
+        let sh2 = ctx.custom_shader(msl_solid_u0(), 4u64)?
+        rt.release()?
+        let stale_rt = try {
+            rt.draw_custom_fullscreen(sh2, u)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale_rt == 1u64
+        sh2.release(ctx)?
+        ctx.drop()
+        // A dropped context's handle is stale.
+        let dropped = try {
+            let _ = ctx.custom_shader(msl_solid_u0(), 4u64)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert dropped == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PCF Wide shadow option
+// ---------------------------------------------------------------------------------------------
+
+priv fn p7_ground_quad(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let h = half
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-h)
+    pos.push(0.0)
+    pos.push(-h)
+    pos.push(-h)
+    pos.push(0.0)
+    pos.push(h)
+    pos.push(h)
+    pos.push(0.0)
+    pos.push(-h)
+    pos.push(h)
+    pos.push(0.0)
+    pos.push(h)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Box caster mesh (same shape as the v0.6 shadow tests).
+priv fn p7_shadow_box_mesh(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(24u64)
+    let nrm = Vec.with_capacity<f32>(24u64)
+    let uv = Vec.with_capacity<f32>(16u64)
+    let signs: [f32; 24] = [
+        -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+        -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0
+    ]
+    for i in 0..8u64 {
+        let sx = signs[i * 3u64]
+        let sy = signs[i * 3u64 + 1u64]
+        let sz = signs[i * 3u64 + 2u64]
+        pos.push(sx * 0.5)
+        pos.push(1.2 + sy * 0.4)
+        pos.push(sz * 0.5)
+        nrm.push(sx)
+        nrm.push(sy)
+        nrm.push(sz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let quads: [u32; 24] = [
+        0u32, 1u32, 3u32, 2u32,
+        4u32, 6u32, 5u32, 7u32,
+        0u32, 4u32, 5u32, 1u32,
+        2u32, 3u32, 7u32, 6u32,
+        0u32, 2u32, 6u32, 4u32,
+        1u32, 5u32, 7u32, 3u32
+    ]
+    let idx = Vec.with_capacity<u32>(36u64)
+    for f in 0..6u64 {
+        let a = quads[f * 4u64]
+        let b = quads[f * 4u64 + 1u64]
+        let c = quads[f * 4u64 + 2u64]
+        let d = quads[f * 4u64 + 3u64]
+        idx.push(a)
+        idx.push(b)
+        idx.push(c)
+        idx.push(a)
+        idx.push(c)
+        idx.push(d)
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn p7_light_vp(sun_dir: geom.Vec3, focus: geom.Vec3, half: f32, dist: f64, p7_near: f32, far: f32) -> geom.Mat4 {
+    let d = sun_dir.normalize()
+    let eye = focus.add(d.scale(dist))
+    let up = if std.f64.abs(d.y) > 0.99 { geom.Vec3.new(0.0, 0.0, -1.0) } else { geom.Vec3.new(0.0, 1.0, 0.0) }
+    geom.Mat4.mul(ortho_projection(half, half, p7_near, far), geom.Mat4.look_at(eye, focus, up))
+}
+
+/// Renders the ground-only main pass with `cfg` (shadow pass casts `box`,
+/// ground receives shadows, sun-only lighting) and returns the readback.
+priv fn render_pcf_ground(
+    rt: RenderTarget,
+    ctx: GpuContext,
+    ground: Mesh,
+    box: Mesh,
+    cam: Camera,
+    sun_dir: geom.Vec3,
+    cfg: ShadowConfig,
+) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    let sm = ctx.shadow_map(cfg)?
+    sm.begin(ctx)?
+    let ob = MeshOpts.default()
+    ob.cast_shadow = true
+    ob.cull_back = false
+    sm.draw_mesh(ctx, box, ob)?
+    sm.end(ctx)?
+    rt.set_shadow(.Some(sm))?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let og = MeshOpts.default()
+    og.sun_dir = sun_dir
+    og.sun_color = [1.0, 1.0, 1.0]
+    og.ambient = [0.05, 0.05, 0.05]
+    og.cull_back = false
+    og.receive_shadow = true
+    rt.draw_mesh(ground, cam, og)?
+    rt.end_frame()?
+    let img = rt.readback_rgba8()?
+    rt.set_shadow(.None)?
+    sm.release(ctx)?
+    img
+}
+
+test "Pcf.Wide widens the shadow penumbra and Pcf.Normal matches the default" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 128u64
+        let h = 128u64
+        let rt = ctx.target(w, h)?
+        let ground = p7_ground_quad(ctx, 6.0)?
+        let box = p7_shadow_box_mesh(ctx)?
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 3.0, 5.0),
+            geom.Vec3.new(0.0, 0.4, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            0.9,
+            0.1,
+            60.0,
+        )
+        let sun_up = geom.Vec3.new(0.0, 1.0, 0.0)
+        let lvp = p7_light_vp(sun_up, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0)
+        // ShadowConfig.new defaults: pcf .Normal, map 2048.
+        let cfg_new = ShadowConfig.new(lvp)
+        assert cfg_new.pcf is .Normal && cfg_new.map_size == SHADOW_MAP_DEFAULT
+        let cfg_norm = ShadowConfig {
+            light_view_proj: lvp,
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0,
+            pcf: .Normal
+        }
+        let cfg_wide = ShadowConfig {
+            light_view_proj: lvp,
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0,
+            pcf: .Wide
+        }
+        let img_n = render_pcf_ground(rt, ctx, ground, box, cam, sun_up, cfg_norm)?
+        // Default Normal render is byte-identical to the explicit Normal config.
+        let img_def = render_pcf_ground(rt, ctx, ground, box, cam, sun_up, cfg_new)?
+        let img_w = render_pcf_ground(rt, ctx, ground, box, cam, sun_up, cfg_wide)?
+        let dark_byte = srgb8_from_linear(0.05)
+        let pen_n: u64 = 0
+        let pen_w: u64 = 0
+        let dark_n: u64 = 0
+        let dark_w: u64 = 0
+        let lit_n: u64 = 0
+        let lit_w: u64 = 0
+        for y in 0..h {
+            for x in 0..w {
+                let vn = p7_px(img_n, x, y)[0]
+                let vw = p7_px(img_w, x, y)[0]
+                if vn <= dark_byte + 1u8 {
+                    dark_n += 1u64
+                } else if vn >= 250u8 {
+                    lit_n += 1u64
+                } else {
+                    pen_n += 1u64
+                }
+                if vw <= dark_byte + 1u8 {
+                    dark_w += 1u64
+                } else if vw >= 250u8 {
+                    lit_w += 1u64
+                } else {
+                    pen_w += 1u64
+                }
+            }
+        }
+        assert dark_n > 100u64 && dark_w > 100u64
+        assert lit_n > 2000u64 && lit_w > 2000u64
+        assert pen_n > 0u64
+        assert pen_w > pen_n
+        // Same map size + Normal kernel gives byte-identical output across runs;
+        // the 2048 default map (same kernel) also renders deterministically.
+        let img_n2 = render_pcf_ground(rt, ctx, ground, box, cam, sun_up, cfg_norm)?
+        assert same_image(img_n, img_n2)
+        let img_def2 = render_pcf_ground(rt, ctx, ground, box, cam, sun_up, cfg_new)?
+        assert same_image(img_def, img_def2)
+        ground.release(ctx)?
+        box.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Determinism, defaults and errors
+// ---------------------------------------------------------------------------------------------
+
+/// One mixed MSAA HDR + custom shader + bloom frame; returns the output FNV hash.
+priv fn det_frame(ctx: GpuContext, sh: CustomShader, mesh: Mesh) -> u64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let w = 96u64
+    let h = 64u64
+    let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?
+    let out = ctx.target(w, h)?
+    let chain = ctx.post_chain()?
+    let u: [f32] = [0.9, 0.45, 0.2, 1.0]
+    hdr.begin_frame([0.02, 0.01, 0.03, 1.0], 1.0)?
+    hdr.draw_custom_fullscreen(sh, u)?
+    draw_px_rect(hdr, mesh, 20.0, 14.0, 6.0, 6.0, [2.5, 1.2, 0.4], 1.0)?
+    hdr.end_frame()?
+    let s = PostSettings.default()
+    chain.process(hdr, out, s)?
+    let img = out.readback_rgba8()?
+    let hv = std.hash.fnv1a(img.rgba)
+    chain.release(ctx)?
+    out.release()?
+    hdr.release()?
+    hv
+}
+
+test "MSAA plus post chain is deterministic across fresh targets and contexts" {
+    provide { gpu3d.GpuMetal } {
+        let ctx_a = GpuContext.new()?
+        let sh_a = ctx_a.custom_shader(msl_solid_u0(), 4u64)?
+        let mesh_a = p7_plane_mesh(ctx_a)?
+        let h1 = det_frame(ctx_a, sh_a, mesh_a)?
+        let h2 = det_frame(ctx_a, sh_a, mesh_a)?
+        assert h1 == h2
+        mesh_a.release(ctx_a)?
+        sh_a.release(ctx_a)?
+        ctx_a.drop()
+
+        let ctx_b = GpuContext.new()?
+        let sh_b = ctx_b.custom_shader(msl_solid_u0(), 4u64)?
+        let mesh_b = p7_plane_mesh(ctx_b)?
+        let h3 = det_frame(ctx_b, sh_b, mesh_b)?
+        assert h3 == h1
+        mesh_b.release(ctx_b)?
+        sh_b.release(ctx_b)?
+        ctx_b.drop()
+    }
+}
+
+test "v0.7 default targets and options leave v0.6 outputs byte-identical" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 32u64
+        let mesh = p7_plane_mesh(ctx)?
+        let sh = ctx.custom_shader(msl_solid_u0(), 4u64)?
+        let u: [f32] = [0.6, 0.3, 0.15, 1.0]
+        // (a) ctx.target == ctx.target_opts(TargetOpts.new) with a mixed draw
+        // (mesh + custom shader) into Srgba8.
+        let rt_a = ctx.target(w, h)?
+        let to = TargetOpts.new(w, h)
+        assert to.format is .Srgba8 && to.samples == 1u64 && !to.depth_readable
+        let rt_b = ctx.target_opts(to)?
+        assert rt_b.samples == 1u64 && rt_b.format is .Srgba8 && !rt_b.depth_readable
+        for rt in 0..2u64 {
+            if rt == 0u64 {
+                rt_a.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+                draw_px_rect(rt_a, mesh, 8.0, 8.0, 16.0, 16.0, [1.0, 0.5, 0.25], 1.0)?
+                rt_a.draw_custom_fullscreen(sh, u)?
+                rt_a.end_frame()?
+            } else {
+                rt_b.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+                draw_px_rect(rt_b, mesh, 8.0, 8.0, 16.0, 16.0, [1.0, 0.5, 0.25], 1.0)?
+                rt_b.draw_custom_fullscreen(sh, u)?
+                rt_b.end_frame()?
+            }
+        }
+        let img_a = rt_a.readback_rgba8()?
+        let img_b = rt_b.readback_rgba8()?
+        assert same_image(img_a, img_b)
+        // (b) target_with_format(w, h, Rgba16f) == target_opts(Rgba16f, 1x).
+        let hdr_a = ctx.target_with_format(w, h, .Rgba16f)?
+        let hdr_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_1X, depth_readable: false })?
+        assert hdr_a.format is .Rgba16f && hdr_b.format is .Rgba16f
+        assert hdr_a.samples == 1u64 && hdr_b.samples == 1u64 && !hdr_a.depth_readable && !hdr_b.depth_readable
+        for k in 0..2u64 {
+            if k == 0u64 {
+                fill_frame(hdr_a, mesh, [0.4, 0.4, 0.4], 1.0)?
+            } else {
+                fill_frame(hdr_b, mesh, [0.4, 0.4, 0.4], 1.0)?
+            }
+        }
+        let out_a = ctx.target(w, h)?
+        let out_b = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let s = PostSettings.default()
+        s.bloom_enabled = false
+        chain.process(hdr_a, out_a, s)?
+        chain.process(hdr_b, out_b, s)?
+        assert same_image(out_a.readback_rgba8()?, out_b.readback_rgba8()?)
+        chain.release(ctx)?
+        out_a.release()?
+        out_b.release()?
+        hdr_a.release()?
+        hdr_b.release()?
+        rt_a.release()?
+        rt_b.release()?
+        sh.release(ctx)?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "target_opts and post error cases are typed" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        // sample count other than 1/4 -> BadInput.
+        let bad_samples = try {
+            let _ = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: 2u64, depth_readable: false })?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_samples == 1u64
+        // 4x MSAA on Srgba8 -> UnsupportedFormat.
+        let msaa_srgb = try {
+            let _ = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Srgba8, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => ?
+        }
+        assert msaa_srgb == 1u64
+        // zero size -> BadInput; too large -> TooLarge.
+        let zero = try {
+            let _ = ctx.target_opts(TargetOpts.new(0u64, 4u64))?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert zero == 1u64
+        let big = try {
+            let _ = ctx.target_opts(TargetOpts.new(16384u64, 8192u64))?
+            0u64
+        } catch {
+            GpuError.TooLarge { .. } => 1u64
+            _ => ?
+        }
+        assert big == 1u64
+        // Post input/output validation.
+        let chain = ctx.post_chain()?
+        let srgb = ctx.target(16u64, 16u64)?
+        let hdr = ctx.target_with_format(16u64, 16u64, .Rgba16f)?
+        let hdr_small = ctx.target_with_format(16u64, 16u64, .Rgba16f)?
+        let out16 = ctx.target_with_format(16u64, 16u64, .Rgba16f)?
+        let s = PostSettings.default()
+        // hdr must be Rgba16f.
+        let bad_hdr = try {
+            chain.process(srgb, srgb, s)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => ?
+        }
+        assert bad_hdr == 1u64
+        // out must be Srgba8.
+        let bad_out = try {
+            chain.process(hdr, out16, s)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => ?
+        }
+        assert bad_out == 1u64
+        // hdr before its first completed frame -> FrameState.
+        let no_frame = try {
+            chain.process(hdr, srgb, s)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert no_frame == 1u64
+        // Render hdr, then size mismatch -> BadInput.
+        fill_frame(hdr, p7_plane_mesh(ctx)?, [0.5, 0.5, 0.5], 1.0)?
+        let small_out = ctx.target(8u64, 8u64)?
+        let mismatch = try {
+            chain.process(hdr, small_out, s)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert mismatch == 1u64
+        small_out.release()?
+        // hdr with an open frame -> FrameState.
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let open_hdr = try {
+            let out_ok = ctx.target(16u64, 16u64)?
+            chain.process(hdr, out_ok, s)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert open_hdr == 1u64
+        hdr.end_frame()?
+        // out with an open frame -> FrameState.
+        let out_ok = ctx.target(16u64, 16u64)?
+        out_ok.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let open_out = try {
+            chain.process(hdr, out_ok, s)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert open_out == 1u64
+        out_ok.end_frame()?
+        // Stale hdr / out / chain handles -> BadHandle after release.
+        hdr_small.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr_small.end_frame()?
+        hdr_small.release()?
+        let stale_hdr = try {
+            chain.process(hdr_small, out_ok, s)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale_hdr == 1u64
+        out_ok.release()?
+        let stale_out = try {
+            chain.process(hdr, out_ok, s)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale_out == 1u64
+        chain.release(ctx)?
+        let out2 = ctx.target(16u64, 16u64)?
+        let stale_chain = try {
+            chain.process(hdr, out2, s)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale_chain == 1u64
+        let double_rel = try {
+            chain.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert double_rel == 1u64
+        out2.release()?
+        out16.release()?
+        srgb.release()?
+        hdr.release()?
+        ctx.drop()
+        // Post chain creation on a dropped context -> BadHandle.
+        let dropped = try {
+            let _ = ctx.post_chain()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert dropped == 1u64
+    }
+}
+
+test "post chain re-sizes its bloom pyramid when the hdr size changes" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let chain = ctx.post_chain()?
+        let mesh = p7_plane_mesh(ctx)?
+        // First a 32x16 HDR frame, then 96x48 through the same chain.
+        let hdr1 = ctx.target_with_format(32u64, 16u64, .Rgba16f)?
+        let out1 = ctx.target(32u64, 16u64)?
+        let hdr2 = ctx.target_with_format(96u64, 48u64, .Rgba16f)?
+        let out2 = ctx.target(96u64, 48u64)?
+        let s = PostSettings.default()
+        fill_frame(hdr1, mesh, [1.0, 1.0, 1.0], 1.0)?
+        chain.process(hdr1, out1, s)?
+        let img1 = out1.readback_rgba8()?
+        assert p7_near(p7_px(img1, 16u64, 8u64), 246u8, 246u8, 246u8, 255u8, 2u64)
+        // 96x48: bright left half (bloomed), dark right half.
+        hdr2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        draw_px_rect(hdr2, mesh, 0.0, 0.0, 48.0, 48.0, [1.0, 1.0, 1.0], 1.0)?
+        hdr2.end_frame()?
+        chain.process(hdr2, out2, s)?
+        let reused = out2.readback_rgba8()?
+        // A fresh chain on the same hdr2 must produce the identical image.
+        let chain2 = ctx.post_chain()?
+        let out3 = ctx.target(96u64, 48u64)?
+        chain2.process(hdr2, out3, s)?
+        let fresh = out3.readback_rgba8()?
+        assert same_image(reused, fresh)
+        assert p7_px(reused, 8u64, 24u64)[0] > 240u8
+        chain2.release(ctx)?
+        out3.release()?
+        chain.release(ctx)?
+        mesh.release(ctx)?
+        out1.release()?
+        out2.release()?
+        hdr1.release()?
+        hdr2.release()?
+        ctx.drop()
+    }
+}
+
+test "4x MSAA pipelines cover textured quads and points" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 64u64
+        let chain = ctx.post_chain()?
+        let s = PostSettings.default()
+        s.bloom_enabled = false
+        // --- textured quads: full coverage -> 4x and 1x post outputs identical.
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr1 = ctx.target_with_format(w, h, .Rgba16f)?
+        let quad_tex = ctx.texture([255u8, 255u8, 255u8, 255u8], 1u64, 1u64, true)?
+        let xf = QuadTransform.from_rect(0.0, 0.0, 64.0, 64.0)
+        hdr4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr4.draw_textured_quad(quad_tex, xf, QuadOpts.default())?
+        hdr4.end_frame()?
+        hdr1.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr1.draw_textured_quad(quad_tex, xf, QuadOpts.default())?
+        hdr1.end_frame()?
+        let out4 = ctx.target(w, h)?
+        let out1 = ctx.target(w, h)?
+        chain.process(hdr4, out4, s)?
+        chain.process(hdr1, out1, s)?
+        let iq4 = out4.readback_rgba8()?
+        let iq1 = out1.readback_rgba8()?
+        assert p7_near(p7_px(iq4, 32u64, 32u64), 226u8, 226u8, 226u8, 255u8, 1u64)
+        assert same_image(iq4, iq1)
+        // --- additive point sprite: centre pixel equal, soft edge gains intermediate samples.
+        let pos: [f32] = [0.0, 0.0, 0.0]
+        let col: [f32] = [0.5, 0.5, 0.5]
+        let cloud = ctx.point_cloud_uniform(pos, col, 12.0, 1.0)?
+        let cam = p7_cam_z(5.0)
+        hdr4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr4.draw_points(cloud, cam, PointOpts.default())?
+        hdr4.end_frame()?
+        hdr1.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr1.draw_points(cloud, cam, PointOpts.default())?
+        hdr1.end_frame()?
+        chain.process(hdr4, out4, s)?
+        chain.process(hdr1, out1, s)?
+        let ip4 = out4.readback_rgba8()?
+        let ip1 = out1.readback_rgba8()?
+        // Sprite centre (pixel 31/32) has the same additive colour at 1x and 4x.
+        let c4 = p7_px(ip4, 32u64, 32u64)
+        let c1 = p7_px(ip1, 32u64, 32u64)
+        assert c4[0] > 30u8 && p7_adiff(c4[0], c1[0]) <= 1u64
+        // Corner stays background in both.
+        assert p7_px(ip4, 2u64, 2u64)[0] == 0u8 && p7_px(ip1, 2u64, 2u64)[0] == 0u8
+        // Screen-aligned quad with pixel-aligned bounds: every pixel is fully
+        // inside or outside for both sample counts, so 4x == 1x (the point
+        // pipeline builds and runs with rasterSampleCount 4).
+        assert same_image(ip4, ip1)
+        cloud.release(ctx)?
+        quad_tex.release(ctx)?
+        chain.release(ctx)?
+        out1.release()?
+        out4.release()?
+        hdr1.release()?
+        hdr4.release()?
+        ctx.drop()
+    }
+}

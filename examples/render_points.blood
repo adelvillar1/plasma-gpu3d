@@ -68,13 +68,13 @@ fn main() -> u8 {
             try {
                 bench()?
             } catch {
-                GpuError.NoDevice | GpuError.BadInput | GpuError.TooLarge { .. } | GpuError.OutOfMemory | GpuError.BadHandle | GpuError.UnsupportedFormat | GpuError.ShaderCompile | GpuError.Pipeline | GpuError.ReadbackFailed | GpuError.FrameState | GpuError.GpuFailure => 1u8
+                GpuError.NoDevice | GpuError.BadInput | GpuError.TooLarge { .. } | GpuError.OutOfMemory | GpuError.BadHandle | GpuError.UnsupportedFormat | GpuError.ShaderCompile | GpuError.Shader { .. } | GpuError.Pipeline | GpuError.ReadbackFailed | GpuError.FrameState | GpuError.GpuFailure => 1u8
             }
         } else {
             try {
                 example_run()?
             } catch {
-                GpuError.NoDevice | GpuError.BadInput | GpuError.TooLarge { .. } | GpuError.OutOfMemory | GpuError.BadHandle | GpuError.UnsupportedFormat | GpuError.ShaderCompile | GpuError.Pipeline | GpuError.ReadbackFailed | GpuError.FrameState | GpuError.GpuFailure | std.sys.IoError { .. } => 1u8
+                GpuError.NoDevice | GpuError.BadInput | GpuError.TooLarge { .. } | GpuError.OutOfMemory | GpuError.BadHandle | GpuError.UnsupportedFormat | GpuError.ShaderCompile | GpuError.Shader { .. } | GpuError.Pipeline | GpuError.ReadbackFailed | GpuError.FrameState | GpuError.GpuFailure | std.sys.IoError { .. } => 1u8
             }
         }
     }

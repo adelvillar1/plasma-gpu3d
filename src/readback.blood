@@ -37,3 +37,26 @@ pub fn readback_png(rt: RenderTarget) -> Vec<u8> needs { gpu3d.GpuMetal } fails 
 pub fn readback_image(rt: RenderTarget) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
     rt.readback_rgba8()?
 }
+
+/// Reads the target's depth buffer as `w * h` f32 NDC depths (0 near .. 1 far,
+/// row-major top-to-bottom; v0.7.0). Requires a target created with
+/// `TargetOpts.depth_readable = true`; for 4x MSAA it reads the resolved
+/// single-sample depth texture (spike-verified exact 0.5/1.0 values).
+/// Fails `.UnsupportedFormat` when depth is not readable, `.FrameState` while
+/// a frame is open or before the first completed frame, `.BadHandle` for a
+/// stale target, `.ReadbackFailed` on a blit failure.
+pub fn RenderTarget.readback_depth_f32(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !rt.depth_readable {
+        fail .UnsupportedFormat
+    }
+    let n = rt.w * rt.h
+    let buf = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        buf.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_target_readback_depth(rt.ctx.handle, rt.id, mut buf)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    buf
+}

@@ -53,6 +53,56 @@ blood run --release gpu3d.main -- --bench
 blood test . --release -k "release bench" --show-output
 ```
 
+## v0.7.0 results — HDR post chain + 4× MSAA at 1280×880
+
+v0.7.0 adds two scenes to the same bench harness: `hdr_post post_only` and
+`hdr_post scene+post` (see Scenes). Measured 2026-12-26 on the same Apple M4 /
+macOS 27.2.1 / Blood 0.0.19 (release build, 30 frames, 3 warm-up):
+
+| Scene | wall ms avg | GPU ms avg | fps (wall) | Gate ≥ 30 fps |
+| --- | --- | --- | --- | --- |
+| hdr_post post_only (4× MSAA → bloom+ACES) | 0.92 – 1.23 | 0.49 – 0.70 | 810 – 1,084 | PASS (~27–36×) |
+| hdr_post scene+post (32k tris + 1024 pts + 4× MSAA → bloom+ACES) | 1.28 – 1.36 (2.70 in the gated test run) | 0.56 – 0.67 (1.32) | 737 – 778 (371) | PASS (~25–26×) |
+| clear (baseline) | 0.31 – 0.68 | 0.007 – 0.017 | 1,476 – 3,211 | — |
+| points 200,000 | 2.17 – 2.22 | 1.76 – 1.79 | 450 – 460 | PASS (~15×) |
+| points 280,000 | 2.97 | 2.54 – 2.60 | 335 – 337 | PASS (~11×) |
+| mesh 51,200 tris + 256² tex | 0.30 – 0.32 | 0.070 – 0.085 | 2,863 – 3,123 | PASS (~95–104×) |
+
+Post-only stays ≈ 1 ms wall (≈ 0.5 ms GPU) for a full 1280×880 4× MSAA HDR pass
+plus bloom pyramid and ACES; adding a 32k-triangle lit sphere + 1k points
+keeps the combined frame around 1.3 ms wall in the report runs. All runs:
+`gate: PASS (all scenes >= 30 fps wall at 1280x880)`.
+
+### Raw output (v0.7.0)
+
+Report run (`blood run --release gpu3d.main -- --bench`):
+
+```text
+hdr_post post_only hdr=1280x880 msaa=4 bloom=0.55/0.8/0.85 frames=30 wall_ms avg=0.9225027333333333 gpu_ms avg=0.49092500121332705 fps=1084.0076282339471 gate_30fps=true
+hdr_post scene+post hdr=1280x880 msaa=4 tris=32768 points=1024 frames=30 wall_ms avg=1.3564083666666666 gpu_ms avg=0.6671986057578275 fps=737.2411027347689 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Second report run:
+
+```text
+hdr_post post_only hdr=1280x880 msaa=4 bloom=0.55/0.8/0.85 frames=30 wall_ms avg=0.9599125999999999 gpu_ms avg=0.5067319376394153 fps=1041.7615103708401 gate_30fps=true
+hdr_post scene+post hdr=1280x880 msaa=4 tris=32768 points=1024 frames=30 wall_ms avg=1.2845611333333333 gpu_ms avg=0.5576097193018844 fps=778.4759900099733 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Release gate test (`blood test . --release -k "release bench" --show-output`):
+
+```text
+gpu3d.release bench: 200k/280k points and a 51k-triangle textured mesh hold 30 fps (depth 0, Direct) release
+  pass cases=1
+hdr_post post_only hdr=1280x880 msaa=4 bloom=0.55/0.8/0.85 frames=30 wall_ms avg=1.2340694333333333 gpu_ms avg=0.6960152706597 fps=810.3271768906142 gate_30fps=true
+hdr_post scene+post hdr=1280x880 msaa=4 tris=32768 points=1024 frames=30 wall_ms avg=2.6965249666666664 gpu_ms avg=1.3189124855368088 fps=370.84766963465535 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+```
+
 ## v0.2.0 results — round soft point sprites (four release runs)
 
 v0.2.0 changes only the point fragment shader (radial falloff + corner

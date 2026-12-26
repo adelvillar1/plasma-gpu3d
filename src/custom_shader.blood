@@ -1,0 +1,149 @@
+/// Runtime MSL custom fullscreen shaders for gpu3d v0.7.0.
+///
+/// `GpuContext.custom_shader(msl_source, uniform_floats)` compiles one MSL
+/// source string once per context and returns a `CustomShader` handle. The
+/// source must declare exactly two entry points for a fullscreen triangle:
+///
+/// ```metal
+/// #include <metal_stdlib>
+/// using namespace metal;
+/// struct VOut { float4 pos [[position]]; float4 col; };
+/// vertex VOut vertex_main(uint vid [[vertex_id]]) {
+///     VOut o;
+///     float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));
+///     o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+///     o.col = float4(1.0);
+///     return o;
+/// }
+/// // Uniforms: `uniform_floats` floats bound at fragment buffer(0) as a float4 array.
+/// fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {
+///     return U[0];
+/// }
+/// ```
+///
+/// `uniform_floats` must be a multiple of 4 and at most
+/// `CUSTOM_SHADER_MAX_UNIFORM_FLOATS` (128 floats / 512 bytes / 32 float4
+/// entries); it must cover the largest `U[i]` index the shader reads (bounds
+/// are not enforced by Metal). `draw_custom_fullscreen` binds the uniforms with
+/// `setFragmentBytes`; the fragment coordinate `in.pos.xy` is the framebuffer
+/// pixel centre in window coordinates (origin top-left, y down). Compiles with
+/// `MTLMathModeSafe` and fast math off; compile once, never per frame (cold
+/// ~39 ms, warm ~0.2–1.1 ms on the M4).
+namespace gpu3d
+
+/// Maximum number of uniform floats accepted by `GpuContext.custom_shader`
+/// (multiple-of-4; 128 floats = 512 bytes = 32 `float4` entries).
+pub const CUSTOM_SHADER_MAX_UNIFORM_FLOATS: u64 = 128
+/// Capacity of the diagnostic message buffer (bytes) used for typed shader errors.
+pub const CUSTOM_SHADER_MESSAGE_BYTES: u64 = 2048
+
+/// A compiled runtime MSL custom fullscreen shader owned by a `GpuContext`
+/// (v0.7.0). Draw with `RenderTarget.draw_custom_fullscreen`, release with
+/// `CustomShader.release`.
+@derive(Copy, Eq, Show)
+pub struct CustomShader {
+    /// Context-local handle.
+    pub id: u64
+    /// Number of floats in the fragment `float4` uniform block (multiple of 4,
+    /// `<= CUSTOM_SHADER_MAX_UNIFORM_FLOATS`).
+    pub uniform_floats: u64
+}
+
+priv fn shader_message(buf: Vec<u8>) -> str {
+    let all = buf.view_of()
+    let end: u64 = 0
+    while end < all.len() && all[end] != 0u8 {
+        end += 1u64
+    }
+    let trimmed = Vec.with_capacity<u8>(end)
+    for i in 0..end {
+        trimmed.push(all[i])
+    }
+    std.text.from_utf8_lossy(trimmed.view_of())
+}
+
+/// Compiles `msl_source` (MSL declaring `vertex_main` and `fragment_main` for a
+/// fullscreen triangle) with `uniform_floats` floats in the fragment `float4`
+/// uniform block. Compiled once here; pipelines are built lazily per target
+/// format / sample count on first draw.
+///
+/// Fails `.BadInput` when `uniform_floats` is not a multiple of 4, exceeds
+/// `CUSTOM_SHADER_MAX_UNIFORM_FLOATS` (128) or the source is empty;
+/// `.Shader { stage, message }` with stage `.Vertex`, `.Fragment` or `.Input`
+/// (missing entry point) and Metal's diagnostic text on compile failure;
+/// `.BadHandle` for a stale context; `.OutOfMemory` on allocation failure.
+pub fn GpuContext.custom_shader(
+    ctx: GpuContext,
+    msl_source: str,
+    uniform_floats: u64,
+) -> CustomShader needs { gpu3d.GpuMetal } fails { GpuError } {
+    if uniform_floats % 4u64 != 0u64 || uniform_floats > CUSTOM_SHADER_MAX_UNIFORM_FLOATS {
+        fail .BadInput
+    }
+    if msl_source.len() == 0u64 {
+        fail .BadInput
+    }
+    let src = std.bytes.of_str(msl_source)
+    let msg = Vec.with_capacity<u8>(CUSTOM_SHADER_MESSAGE_BYTES)
+    for _ in 0..CUSTOM_SHADER_MESSAGE_BYTES {
+        msg.push(0u8)
+    }
+    let rc = GpuMetal.gpu3d_custom_new(ctx.handle, src.view_of(), uniform_floats, mut msg)
+    if rc < 0i64 {
+        if rc == -11i64 {
+            fail .Shader { stage: .Vertex, message: shader_message(msg) }
+        }
+        if rc == -12i64 {
+            fail .Shader { stage: .Fragment, message: shader_message(msg) }
+        }
+        if rc == -13i64 || rc == -14i64 {
+            fail .Shader { stage: .Input, message: shader_message(msg) }
+        }
+        fail map_error(rc)
+    }
+    CustomShader { id: rc.to_u64(), uniform_floats: uniform_floats }
+}
+
+/// Releases a custom shader (its compiled library and cached pipelines). Fails
+/// `.BadHandle` on a second release or a foreign handle.
+pub fn CustomShader.release(shader: CustomShader, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_custom_free(ctx.handle, shader.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Draws `shader` as one fullscreen triangle into the frame opened by
+/// `rt.begin_frame(...)` (colour attachment = target format; works for
+/// `Srgba8`, `Rgba16f` and 4x MSAA `Rgba16f` targets). No depth test, no depth
+/// write, culling off, blending off; fragments overwrite the colour and alpha
+/// returned by the shader.
+///
+/// `uniforms.len()` must equal `shader.uniform_floats` (validated before any
+/// GPU call → `.BadInput`). Fails `.FrameState` without an open frame,
+/// `.BadHandle` for a stale shader or target, `.Shader { stage: .Pipeline,
+/// message }` when the pipeline state cannot be built (for example a
+/// `[[stage_in]]` layout mismatch between `vertex_main` and `fragment_main`).
+pub fn RenderTarget.draw_custom_fullscreen(
+    rt: RenderTarget,
+    shader: CustomShader,
+    uniforms: [f32],
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if uniforms.len() != shader.uniform_floats {
+        fail .BadInput
+    }
+    let msg = Vec.with_capacity<u8>(CUSTOM_SHADER_MESSAGE_BYTES)
+    for _ in 0..CUSTOM_SHADER_MESSAGE_BYTES {
+        msg.push(0u8)
+    }
+    let rc = GpuMetal.gpu3d_draw_custom(rt.ctx.handle, rt.id, shader.id, uniforms, mut msg)
+    if rc < 0i64 {
+        if rc == -16i64 {
+            fail .Shader { stage: .Pipeline, message: shader_message(msg) }
+        }
+        if rc == -15i64 {
+            fail .BadInput
+        }
+        fail map_error(rc)
+    }
+}

@@ -1,15 +1,69 @@
 # gpu3d
 
 Use when a Blood program on macOS wants **Metal-backed 3D rendering without a
-window framework**: offscreen render targets, additive/lit point clouds, lit
-textured meshes, affine textured quads (normal or screen blend), pixel
-readback to PNG, and an optional bridge that presents a target's texture
-inside a `pkg/ui` window.
+window framework**: offscreen render targets (RGBA8 sRGB or HDR RGBA16F, 1× or
+4× MSAA with resolve and optional readable depth), additive/lit point clouds,
+lit textured meshes, affine textured quads (normal or screen blend), HDR
+post-processing (UnrealBloom pyramid + exposure + three-r160 ACES into an
+Srgba8 output), runtime-compiled custom fullscreen MSL shaders, pixel readback
+to PNG, and an optional bridge that presents a target's texture inside a
+`pkg/ui` window.
 
-Status: **v0.6.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.7.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.7.0 adds the **HDR image-quality pass** (whole-scene HDR is the planned
+consumer flow; the library stays generic):
+
+- **Targets and 4× MSAA:** `TargetOpts { w, h, format, samples, depth_readable }`
+  and `ctx.target_opts(opts) -> RenderTarget fails { GpuError }`. `samples` is
+  1 or 4 (4× only on `Rgba16f`): the frame renders into multisample colour +
+  `Depth32Float` textures and resolves (`MTLStoreActionMultisampleResolve`)
+  into single-sample textures exposed as the target's colour texture (post
+  input / `texture_ptr`). `depth_readable = true` keeps depth (`Store` at 1×;
+  resolves depth at 4×) and enables `rt.readback_depth_f32() -> Vec<f32>`.
+  Pipeline cache keys include the sample count; `target`/`target_with_format`
+  keep their single-sample, non-readable-depth behaviour byte-identically.
+- **`PostChain`** (`ctx.post_chain()`, `chain.process(hdr, out, settings)`,
+  `PostSettings { exposure = 1.0, bloom_enabled = true, bloom_strength = 0.55,
+  bloom_radius = 0.8, bloom_threshold = 0.85, alpha_mode = .SceneAlpha }`,
+  `AlphaMode { SceneAlpha, HaloDilate }`): reads an `Rgba16f` target (1× or 4×
+  MSAA resolved colour) and writes an `Srgba8` target of the same size in one
+  command buffer — UnrealBloom (three r160) structure: half-res bright pass
+  with Rec.601 luma and `smoothstep(threshold, threshold + 0.01, luma)` knee,
+  5 mip levels (sizes `ceil(prev/2)`) with separable Gaussian blur `K = [3, 5,
+  7, 9, 11]` and coefficients `0.39894·exp(-0.5 i²/K²)/K`, composite
+  `scene + strength · Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` with `f = {1.0,
+  0.8, 0.6, 0.4, 0.2}`, then `exposure / 0.6`, the exact three-r160
+  `ACESInputMat` / `RRTAndODTFit` / `ACESOutputMat` and `saturate` — written as
+  **linear ACES into `Srgba8`** (hardware sRGB encode). `bloom_enabled = false`
+  skips the bright/blur passes (ACES-only). `HaloDilate` writes
+  `max(scene.a, saturate(luma(bloom) · bloom_strength))` with
+  `bloom = Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` (Rec.601 luma, gain `k = 1.0`;
+  equals `SceneAlpha` when bloom is disabled). The `Srgba8` output reads back
+  and presents through `pkg/ui` like any other target (closes the old
+  "Rgba16f has no readback/presentation" limit; present the post output, not
+  the HDR scene target).
+- **`CustomShader`:** `ctx.custom_shader(msl_source, uniform_floats)` compiles
+  a runtime MSL string (fixed `vertex_main` / `fragment_main` for a fullscreen
+  triangle; `MTLMathModeSafe`, fast math off) once per context;
+  `rt.draw_custom_fullscreen(shader, uniforms)` draws it inside the open frame
+  into the active colour attachment (Srgba8, Rgba16f or 4× MSAA Rgba16f) with
+  the float4 uniform block bound via `setFragmentBytes` at fragment buffer 0 —
+  no depth test/write, culling off, blending off, alpha written. Compile and
+  pipeline failures are typed: `GpuError.Shader { stage: ShaderStage, message }`
+  with `.Input` / `.Vertex` / `.Fragment` / `.Pipeline` and Metal's diagnostic
+  text; `uniform_floats` must be a multiple of 4 and ≤ 128 floats, and
+  `uniforms.len()` must equal it (validated before any GPU call).
+- **Shadow `Pcf` option:** `ShadowConfig.pcf: Pcf = .Normal` with
+  `Pcf { Normal, Wide }`. `.Normal` is the v0.6 3×3 axis-aligned kernel
+  (bit-identical default, flag 0 in `params.w`); `.Wide` is a 5×5 rotated-tap
+  kernel (25 taps on a 45°-rotated grid with 1/√2 per-axis spacing, up to
+  2√2 texels from centre; 26 shadow levels) with the same bias / normal-bias /
+  slope-bias logic — a wider, softer penumbra (measured 520 vs 274 penumbra
+  pixels at 128×128).
 
 v0.6.0 adds **directional shadow mapping**: `ShadowConfig { light_view_proj,
 map_size, bias, normal_bias, slope_bias }`, a context-owned square `Depth32Float`
@@ -65,7 +119,9 @@ centres keep their exact v0.1 colour.
 - Bench numbers: [BENCH.md](BENCH.md) — 200k points 2.2–2.9 ms/frame (342–453
   fps wall), 280k points 2.95–3.15 ms/frame (317–339 fps wall), 51,200-triangle
   textured sphere 0.30–0.38 ms/frame (2.6–3.4k fps wall) at 1280×880 on Apple
-  M4. Gate: ≥ 30 fps.
+  M4. v0.7.0 HDR bench: 4× MSAA RGBA16F post-only 0.92–1.23 ms frame
+  (0.49–0.70 ms GPU, ~810–1080 fps wall) and scene (sphere + bright points) +
+  post 1.28–2.70 ms frame (0.56–1.32 ms GPU, ~371–778 fps wall). Gate: ≥ 30 fps.
 - Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
 
 ## Consumer requirements (FFI + providers)
@@ -113,7 +169,10 @@ objects.
 | `GpuContext.new() -> GpuContext fails { GpuError }` | Create a Metal context (`MTLCreateSystemDefaultDevice()` + command queue). No shader compile until first draw. |
 | `GpuContext.drop(mut ctx: GpuContext)` | Release the context and all objects still in it. |
 | `GpuContext.target(ctx, w: u64, h: u64) -> RenderTarget fails { GpuError }` | `RGBA8Unorm_sRGB` colour target + `Depth32Float` depth. `.BadInput` for zero size, `.TooLarge { w, h }` past limits. |
-| `GpuContext.target_with_format(ctx, w, h, format: TargetFormat) -> RenderTarget fails { GpuError }` | Same with `TargetFormat.Srgba8` or `TargetFormat.Rgba16f` (linear half-float, reserved for future bloom/tonemap). |
+| `GpuContext.target_with_format(ctx, w, h, format: TargetFormat) -> RenderTarget fails { GpuError }` | Same with `TargetFormat.Srgba8` or `TargetFormat.Rgba16f` (linear half-float HDR scene target for `PostChain`). |
+| `TargetOpts { w, h, format, samples, depth_readable }` (`@derive(Copy)`), `TargetOpts.new(w, h)` (v0.7.0) | Target creation options: `TargetOpts.new(w, h)` = `Srgba8`, `samples` 1 (`TARGET_SAMPLES_1X`), `depth_readable` false. `samples` accepts `1` or `4` (`TARGET_SAMPLES_4X`); `depth_readable` enables depth sampling/readback. |
+| `GpuContext.target_opts(ctx, opts: TargetOpts) -> RenderTarget fails { GpuError }` (v0.7.0) | Creates a target from `TargetOpts`: 4× MSAA (Rgba16f only) renders into multisample colour + `Depth32Float` and resolves into single-sample textures (colour always; depth when `depth_readable`); `depth_readable` sets `Depth32Float` ShaderRead and `Store` at 1×. Fails `.BadInput` (zero size, sample count not 1/4), `.UnsupportedFormat` (4× on `Srgba8` or no 4× support), `.TooLarge { w, h }`. `RenderTarget` exposes `samples: u64` and `depth_readable: bool`. |
+| `RenderTarget.readback_depth_f32(rt) -> Vec<f32> fails { GpuError }` (v0.7.0) | Reads `w * h` f32 NDC depths (0 near .. 1 far, row-major top-to-bottom) from a target created with `depth_readable = true` (4× reads the resolved depth). `.UnsupportedFormat` when depth is not readable, `.FrameState` while open / before the first frame. |
 | `RenderTarget.release(rt) fails { GpuError }` | Free the target textures (fails `.FrameState` while a frame is open, `.BadHandle` on double release). |
 | `RenderTarget.begin_frame(rt, clear: [f32; 4], clear_depth: f32) fails { GpuError }` | Clear colour (linear RGBA) and depth (1.0 = far) and open the frame. |
 | `RenderTarget.end_frame(rt) fails { GpuError }` | Close the encoder, commit one command buffer, **wait until the GPU completes**, record GPU time. |
@@ -121,8 +180,8 @@ objects.
 | `GpuContext.gpu_ms_last(ctx) -> f64` | Same value at context level. |
 | `RenderTarget.texture_ptr(rt) -> u64` | Raw `MTLTexture` pointer for the presentation bridge; 0 for a bad handle. |
 | `TargetFormat { Srgba8, Rgba16f }` | Target colour formats. |
-| `GpuError` | Typed failures: `NoDevice`, `BadInput`, `TooLarge { w, h }`, `OutOfMemory`, `BadHandle`, `UnsupportedFormat`, `ShaderCompile`, `Pipeline`, `ReadbackFailed`, `FrameState`, `GpuFailure`. |
-| `MAX_TARGET_DIM: u64 = 16384`, `MAX_TARGET_PIXELS: u64 = 67_108_864`, `MAX_POINTS: u64 = 20_000_000` | Limits (see Limits). |
+| `GpuError` | Typed failures: `NoDevice`, `BadInput`, `TooLarge { w, h }`, `OutOfMemory`, `BadHandle`, `UnsupportedFormat`, `ShaderCompile` (built-in library), `Shader { stage: ShaderStage, message }` (custom shader compile/pipeline, v0.7.0), `Pipeline`, `ReadbackFailed`, `FrameState`, `GpuFailure`. `GpuError` is `Eq`/`Show` (not `Copy` since v0.7.0 because of the `str` message). `ShaderStage { Input, Vertex, Fragment, Pipeline }`. |
+| `MAX_TARGET_DIM: u64 = 16384`, `MAX_TARGET_PIXELS: u64 = 67_108_864`, `MAX_POINTS: u64 = 20_000_000`, `TARGET_SAMPLES_1X = 1`, `TARGET_SAMPLES_4X = 4` | Limits (see Limits). |
 
 ### Buffers and textures (`src/buffers.blood`)
 
@@ -203,7 +262,7 @@ rt.end_frame()?
 
 | Signature | Meaning |
 | --- | --- |
-| `ShadowConfig { light_view_proj: geom.Mat4, map_size: u64, bias: f32, normal_bias: f32, slope_bias: f32 }` (`@derive(Copy)`), `ShadowConfig.new(light_view_proj)` | Orthographic directional-light settings. `light_view_proj` maps world → light clip (Metal: NDC x/y `[-1,1]`, depth 0 near → 1 far). `map_size` texels per side (`SHADOW_MAP_MIN` 16 .. `SHADOW_MAP_MAX` 4096; default `SHADOW_MAP_DEFAULT` 2048). `bias` is a signed depth-compare bias in light-space depth units added to the receiver (`negative` pulls toward the light; same sign as Three.js `shadow.bias`). `normal_bias` is a world-space offset along the receiver's shading normal before projection. `slope_bias` (default 0) adds `-slope_bias * slope`, `slope = sqrt(1 - ndl²) / max(ndl, 0.05)`, to the comparison bias: grazing receivers (small ndl) pull much further toward the light so the 3×3 nearest-texel taps cannot self-shadow a flat surface (acne), while flat sun-facing receivers add almost nothing (no peter-panning). Typical `0.0003..0.0005` for a 2048² map spanning ±450 m. `new` defaults: 2048, bias 0, normal_bias 0, slope_bias 0. |
+| `ShadowConfig { light_view_proj: geom.Mat4, map_size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf: Pcf }` (`@derive(Copy)`), `ShadowConfig.new(light_view_proj)`, `Pcf { Normal, Wide }` (v0.7.0) | Orthographic directional-light settings. `light_view_proj` maps world → light clip (Metal: NDC x/y `[-1,1]`, depth 0 near → 1 far). `map_size` texels per side (`SHADOW_MAP_MIN` 16 .. `SHADOW_MAP_MAX` 4096; default `SHADOW_MAP_DEFAULT` 2048). `bias` is a signed depth-compare bias in light-space depth units added to the receiver (`negative` pulls toward the light; same sign as Three.js `shadow.bias`). `normal_bias` is a world-space offset along the receiver's shading normal before projection. `slope_bias` (default 0) adds `-slope_bias * slope`, `slope = sqrt(1 - ndl²) / max(ndl, 0.05)`, to the comparison bias: grazing receivers (small ndl) pull much further toward the light so the 3×3 nearest-texel taps cannot self-shadow a flat surface (acne), while flat sun-facing receivers add almost nothing (no peter-panning). Typical `0.0003..0.0005` for a 2048² map spanning ±450 m. `pcf` selects the filter kernel: `.Normal` (default, v0.6 3×3 axis-aligned, 9 taps / 10 levels, bit-identical output) or `.Wide` (v0.7 5×5 rotated-tap grid at 45° with 1/√2 per-axis spacing, 25 taps / 26 levels, up to 2√2 texels from centre — wider softer penumbra, same comparison/bias logic; written to mesh uniform `params.w`). `new` defaults: 2048, bias 0, normal_bias 0, slope_bias 0, `pcf = .Normal`. |
 | `ortho_projection(half_w: f32, half_h: f32, near: f32, far: f32) -> geom.Mat4` | Pure Metal-convention orthographic projection: view-space x/y in `±half` → NDC `[-1,1]`, view depth `near → 0`, `far → 1`, `w = 1`. Use `Mat4.mul(ortho_projection(...), Mat4.look_at(light_eye, target, up))` for `ShadowConfig.light_view_proj`. |
 | `GpuContext.shadow_map(ctx, cfg: ShadowConfig) -> ShadowMap fails { GpuError }` | Allocates a square `Depth32Float` shadow texture (`RenderTarget | ShaderRead`, private). `.BadInput` for a size outside 16..=4096. |
 | `ShadowMap { map_size: u64, cfg: ShadowConfig }` (`@derive(Copy)`) | Context-owned shadow-map handle. |
@@ -226,6 +285,67 @@ whose light-space UV or depth fall outside `[0,1]` stay fully lit. Only
 `ambient + hemi + sun_color * max(dot(N, sun_dir), 0) * visibility` feeds the
 light; emissive is untouched.
 
+### HDR post chain (v0.7.0; `src/post.blood`)
+
+An HDR scene target (`Rgba16f`, single-sample or 4× MSAA) is tonemapped into an
+`Srgba8` output target in one command buffer (commit + wait; updates
+`out.gpu_ms_last()` and `ctx.gpu_ms_last()`). The output is a normal `Srgba8`
+target: `readback_rgba8`, `readback_png` and `present_to_window` work on it.
+
+```blood
+let hdr = ctx.target_opts(TargetOpts { w: 1280, h: 880, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?;
+let out = ctx.target(1280, 880)?;                  // Srgba8 display target
+let chain = ctx.post_chain()?;
+hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?;
+// rt.draw_mesh(...) / rt.draw_points(...) / rt.draw_custom_fullscreen(...)
+hdr.end_frame()?;
+chain.process(hdr, out, PostSettings.web_defaults())?;   // bloom + exposure + ACES -> Srgba8
+// out.readback_rgba8()? / readback_png(out)? / present_to_window(ctx, mut win, out, slot, false)?
+chain.release(ctx)?; out.release()?; hdr.release()?;
+```
+
+| Signature | Meaning |
+| --- | --- |
+| `AlphaMode { SceneAlpha, HaloDilate }` (`@derive(Copy, Eq, Show)`) | Output alpha policy: `SceneAlpha` copies the scene alpha; `HaloDilate` writes `max(scene.a, saturate(luma(bloom) * bloom_strength))` where `bloom = Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` and `luma` is Rec.601 (gain `k = 1.0`). With `bloom_enabled = false`, `HaloDilate` equals `SceneAlpha`. |
+| `PostSettings { exposure: f32, bloom_enabled: bool, bloom_strength: f32, bloom_radius: f32, bloom_threshold: f32, alpha_mode: AlphaMode }` (`@derive(Copy)`), `PostSettings.new()` / `.default()` / `.web_defaults()` | Web-parity defaults: exposure 1.0, bloom enabled, strength 0.55, radius 0.8, threshold 0.85, `alpha_mode = .SceneAlpha`. Constants: `BLOOM_SMOOTH_WIDTH = 0.01`, `POST_DEFAULT_*`, `POST_HALO_ALPHA_K = 1.0`. |
+| `PostChain` (`@derive(Copy)`) | Context-owned post-processor (lazily sized bloom pyramid: bright at `ceil(w/2) × ceil(h/2)` + 5 H/V mip pairs; re-allocated when the source size changes). |
+| `GpuContext.post_chain(ctx) -> PostChain fails { GpuError }` | Create a post chain. `.BadHandle` on a stale context. |
+| `PostChain.process(chain, hdr: RenderTarget, out: RenderTarget, settings: PostSettings) fails { GpuError }` | `hdr` must be `Rgba16f` with a completed frame; `out` must be `Srgba8` of the same `w`/`h`; neither may have an open frame. Bright pass `smoothstep(threshold, threshold + 0.01, dot(rgb, (0.299, 0.587, 0.114))) * texel`; 5 mips at `ceil(prev/2)` with `K = [3, 5, 7, 9, 11]` Gaussian coefficients `0.39894 * exp(-0.5 i² / K²) / K` normalized by `c0 + 2·Σc_i`; composite `scene + strength · Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` (`f = {1.0, 0.8, 0.6, 0.4, 0.2}`); `exposure / 0.6`; exact three-r160 `ACESInputMat` + `RRTAndODTFit` + `ACESOutputMat` + `saturate`; written as linear ACES into `Srgba8` (hardware sRGB encode). `bloom_enabled = false` encodes only the composite pass. Fails `.UnsupportedFormat` (formats), `.BadInput` (size mismatch), `.FrameState` (open frame / source without a completed frame), `.BadHandle` (stale target/chain). |
+| `PostChain.release(chain, ctx: GpuContext) fails { GpuError }` | Free the pyramid textures (`.BadHandle` on double release / foreign handle). |
+
+### Custom fullscreen shaders (v0.7.0; `src/custom_shader.blood`)
+
+Compile one MSL string once per context and draw it as a fullscreen triangle
+inside a frame. The source must define `vertex_main` and `fragment_main`;
+`vertex_main(uint vid [[vertex_id]])` builds the triangle from `vertex_id`
+(`(-1,-1) (3,-1) (-1,3)`) and `fragment_main` returns `float4`. Fragments see
+`in.pos.xy` = framebuffer pixel centre (origin top-left, y down). The uniform
+block is `constant float4 *U [[buffer(0)]]` of `uniform_floats / 4` entries
+bound with `setFragmentBytes` (`uniform_floats` must be a multiple of 4 and
+≤ 128; it must cover the highest `U[i]` the shader reads). Compiled with
+`MTLMathModeSafe` and fast math off; pipelines are built lazily per target
+format and sample count. No depth test/write, culling off, blending off; alpha
+is written as returned. Fullscreen only — geometry uses the mesh/point/quad
+pipelines.
+
+```blood
+let src = "#include <metal_stdlib>\nusing namespace metal;\n"
+    ... // vertex_main + fragment_main as documented in src/custom_shader.blood
+let sh = ctx.custom_shader(src, 4)?;               // 4 floats = one float4 U[0]
+rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?;
+rt.draw_custom_fullscreen(sh, [0.25, 0.5, 0.75, 1.0])?;   // validated len == uniform_floats
+rt.end_frame()?;
+sh.release(ctx)?;
+```
+
+| Signature | Meaning |
+| --- | --- |
+| `CustomShader { id: u64, uniform_floats: u64 }` (`@derive(Copy, Eq, Show)`) | Compiled shader handle owned by the context. |
+| `GpuContext.custom_shader(ctx, msl_source: str, uniform_floats: u64) -> CustomShader fails { GpuError }` | Validates `uniform_floats` (multiple of 4, ≤ `CUSTOM_SHADER_MAX_UNIFORM_FLOATS` = 128) and non-empty source (`.BadInput`), then compiles once with `newLibraryWithSource` and resolves `vertex_main` / `fragment_main`. Failures are `GpuError.Shader { stage, message }`: `.Input` (missing entry point / bad input), `.Vertex` or `.Fragment` (Metal compile diagnostic with the `vertex:` / `fragment:` prefix). `.BadHandle` on a stale context. |
+| `RenderTarget.draw_custom_fullscreen(rt, shader: CustomShader, uniforms: [f32]) fails { GpuError }` | Requires `uniforms.len() == shader.uniform_floats` (checked before any GPU call → `.BadInput`); draws the fullscreen triangle into the open frame's colour attachment (`Srgba8`, `Rgba16f`, or 4× MSAA `Rgba16f`); `.FrameState` without an open frame, `.BadHandle` for a stale shader/target, `GpuError.Shader { stage: .Pipeline, message }` when the pipeline state cannot be built (e.g. `[[stage_in]]` layout mismatch). |
+| `CustomShader.release(shader, ctx) fails { GpuError }` | Release the library and cached pipelines (`.BadHandle` on double release). |
+| `CUSTOM_SHADER_MAX_UNIFORM_FLOATS = 128`, `CUSTOM_SHADER_MESSAGE_BYTES = 2048` | Constants. |
+
 ### Packing, quad transforms, colour helpers (pure; `src/pack.blood`)
 
 | Signature | Meaning |
@@ -233,7 +353,7 @@ light; emissive is untouched.
 | `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; the packed alpha is **`colors[3]`**; `alphas` is length-validated only (values ignored, never multiplied). `.None` on length mismatch or `n == 0`. |
 | `pack_points_uniform(positions, colors, size, alpha) -> Option<Vec<f32>>` | Same with `colors` = `3n` and shared size/alpha. |
 | `pack_mesh(positions, normals, uvs) -> Option<Vec<f32>>` | `8n` floats `[px,py,pz, nx,ny,nz, u,v]`. |
-| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_map_strength, alpha, shadow) -> Vec<f32>` | The 124-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog; v0.5 adds `fog_params.z` pre-light flag and `hemi` sky/ground/enabled; v0.6 adds `light_view_proj` at 104..120 and `shadow_params` enabled/bias/normal_bias/slope_bias at 120..124). |
+| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_map_strength, alpha, shadow) -> Vec<f32>` | The 124-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog; v0.5 adds `fog_params.z` pre-light flag and `hemi` sky/ground/enabled; v0.6 adds `light_view_proj` at 104..120 and `shadow_params` enabled/bias/normal_bias/slope_bias at 120..124; v0.7.0 puts `pcf` wide flag at `params.w`, index 83). |
 | `QuadTransform { a, b, c, d, tx, ty }` (`@derive(Copy)`) | 2×3 affine map from unit-quad `(u,v)` to viewport pixels. |
 | `QuadTransform.new(a,b,c,d,tx,ty)`, `.identity()`, `.translate(tx,ty)`, `.from_rect(x,y,w,h)`, `.rotate(rad)`, `.compose(outer, inner)` | Constructors and composition (`outer(inner(u,v))`). |
 | `QuadTransform.apply(t, u, v) -> (f32, f32)`, `.inverse(t, x, y) -> Option<(f32, f32)>` | Forward map, and pixel → unit-quad inverse (`.None` when singular). |
@@ -263,7 +383,7 @@ light; emissive is untouched.
 
 | Signature | Meaning |
 | --- | --- |
-| `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere at 1280×880 for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
+| `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere + HDR post (4× MSAA `Rgba16f` 1280×880, UnrealBloom 0.55/0.8/0.85 + ACES: post-only, and scene [32768 tris + 1024 additive points] + post) for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
 
 ## Colour-space and format contract (verified end to end)
 
@@ -279,9 +399,34 @@ light; emissive is untouched.
   additive sums accumulate in linear light before encoding (tests pin
   `0.25+0.5*0.5 → 0.5` etc. with `srgb8_from_linear`).
 - **`Rgba16f` targets:** `MTLPixelFormatRGBA16Float`, linear half-float values,
-  no sRGB encode; usable for all draws (pipelines build for both formats), but
-  **no RGBA8 readback** and **no external presentation** in v0.2
-  (`.UnsupportedFormat`).
+  no sRGB encode; usable for all draws (pipelines build for both formats and
+  both sample counts) and as the `PostChain.process` source. **Direct RGBA8
+  readback and direct external presentation remain `.UnsupportedFormat`**
+  (the type has no sRGB encoding for pkg/ui) — route through `PostChain` into
+  an `Srgba8` target, which reads back and presents normally (v0.7.0 closes the
+  old v0.2 "Rgba16f reserved / no readback / no presentation" limit that way;
+  `tests/bridge_tests.blood` proves post output readback + capture).
+  **RGBA16F store precision:** this Apple GPU truncates half-float stores
+  toward zero rather than round-to-nearest (≈50–58 % of halves equal RNE, the
+  rest −1 ULP; ×0.18 → 0.179931640625). After exposure + ACES + sRGB the
+  effect is ≤ 1 byte, so HDR fixtures are computed on half-truncated inputs
+  and compared with ±1–2/255 tolerance (flat ACES table measured 0/255;
+  bloom spectra ≤ 2/255).
+- **`Srgba8` post output:** `PostChain.process` writes linear ACES into an
+  `Srgba8` target (hardware sRGB encode) with alpha = `scene.a` or the
+  `HaloDilate` formula (`max(scene.a, saturate(Rec.601 luma(bloom) * strength))`
+  with `bloom` the radius-weighted blurred bright field, gain `k = 1.0`);
+  `bloom_enabled = false` skips bright/blur and gives the ACES-only image.
+- **MSAA (v0.7.0):** `samples = 4` on an `Rgba16f` target (`TargetOpts`):
+  `MTLTextureType2DMultisample` colour + `Depth32Float` render targets with
+  `sampleCount = 4`, resolved at end of pass into single-sample
+  `RGBA16Float` (and `Depth32Float` when `depth_readable`) textures; scene
+  pipelines and `CustomShader` pipelines include the sample count in their
+  cache keys. 4× only changes geometric coverage (diagonal edges gain
+  intermediate pixels; interior pixels match 1× bit-for-bit); fragment shaders
+  still evaluate once per pixel. `depth_readable` sets `Depth32Float`
+  `ShaderRead` and `Store` at 1× (resolve at 4×); `readback_depth_f32` returns
+  NDC depths (verified exact 0.97876 front quad / 0.98098 ground / 1.0 clear).
 - **Textures:** `srgb = true` uploads `RGBA8Unorm_sRGB` → sampling returns
   linear light. Albedo, emissive maps and UI art are sRGB textures;
   `srgb = false` uploads `RGBA8Unorm` raw (masks/linear data). A lit mesh with
@@ -471,25 +616,33 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 - Targets: each side ≤ `MAX_TARGET_DIM` (16,384) and `w*h` ≤
   `MAX_TARGET_PIXELS` (67,108,864 ≈ 256 MiB RGBA8). Textures share the same
   limits. Point clouds ≤ `MAX_POINTS` (20,000,000). Mesh indices are `u32`.
-- One render pass per frame (clear colour + depth, then draws, store) plus an
-  optional separate depth-only shadow pass (`ShadowMap.begin/end`, its own
-  command buffer). No MSAA, no mipmaps, no compute, no instanced mesh draws
-  (the point cloud is the only instanced path), no custom shaders.
+- One render pass per frame (clear colour + depth, then draws, store; 4× MSAA
+  resolves colour and readable depth at end of pass) plus an optional separate
+  depth-only shadow pass (`ShadowMap.begin/end`, its own command buffer) and a
+  post-process command buffer (`PostChain.process`). No mipmaps, no compute,
+  no instanced mesh draws (the point cloud is the only instanced path), no
+  arbitrary vertex/fragment shader pair (CustomShader is fullscreen-only,
+  vertex-id triangle, no buffers/textures), no render-to-texture sampling of
+  one target inside another, no MSAA sample-count control beyond 1×/4× (and
+  4× is `Rgba16f` only).
 - Sampler is fixed: linear min/mag, no mip levels; textures are clamp-to-edge
   by default and repeat-addressed when uploaded with `texture_wrapped` (mesh
   draws pick the repeat sampler when the bound albedo or emissive map is
   wrapped; quads always clamp). Textures are 2D `RGBA8Unorm`/`RGBA8Unorm_sRGB`,
   uploaded once; no render-to-texture other than the target itself (a target
   cannot be sampled by a mesh/quad).
-- `Rgba16f` targets cannot be read back or presented in v0.2 (they exist for a
-  future bloom/tonemap pass; pipelines already build for them).
+- `Rgba16f` targets cannot be read back or presented directly (v0.7.0:
+  `PostChain.process` converts one into an `Srgba8` target that can; direct
+  `readback_rgba8`/`present_to_window` on the HDR target is still
+  `.UnsupportedFormat`).
 - `draw_mesh` has one directional sun (Lambert) + ambient + optional hemisphere
   ambient (`MeshOpts.hemi`, v0.5) + additive emissive + per-mesh linear tint +
   optional smoothstep aerial fog (post-light v0.4 default, or pre-light
   `Fog.new_pre_light` v0.5); no specular/normal maps/point lights/exp2 fog.
-  Shadow mapping (v0.6.0) is one orthographic directional depth map, fixed 3×3
-  texel PCF (9 manual comparisons, nearest depth filtering — 10 shadow levels,
-  no rotated disc/PCSS/soft-area lights), `Depth32Float` ≤ 4096² per map, any
+  Shadow mapping (v0.6.0, extended v0.7.0) is one orthographic directional
+  depth map, fixed 3×3 nearest-texel PCF (`Pcf.Normal`, 9 manual comparisons,
+  10 shadow levels) or a 5×5 rotated-tap PCF (`Pcf.Wide`, 25 taps, 26 levels);
+  no rotated disc/PCSS/soft-area lights, `Depth32Float` ≤ 4096² per map, any
   number of shadow maps per context (one bound per target), constant bias +
   normal offset + a linear slope-scaled bias term (no derivative-based
   per-pixel slope bias, no cascade/atlas), and it scales only the sun term of
@@ -499,6 +652,18 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   `emissive_map` is a plain RGB map scaled by `emissive_strength`, not a mask.
   Fog exists only on the lit-mesh pipeline: screen-space textured quads have no
   view-space position (no fog parameter).
+- Post (v0.7.0) is one fixed UnrealBloom + exposure + three-r160 ACES chain
+  (`PostChain`): 5 mip levels, fixed smoothWidth 0.01, no custom bloom kernels,
+  no SSAO (planned v0.8.0), no DOF/SSR/lens flare/volumetric/temporal AA, no
+  HDR display output (output is 8-bit sRGB). `HaloDilate` alpha is a fixed
+  formula (`k = 1.0`).
+- `CustomShader` (v0.7.0) compiles MSL at runtime from a string with fixed
+  entry point names `vertex_main`/`fragment_main`, a fullscreen triangle only
+  (no vertex buffers/attributes, no textures/samplers, no MRT/depth access),
+  one `float4` uniform block ≤ 128 floats at fragment buffer 0, no depth
+  test/write and no blending; geometry shading stays on the mesh/point/quad
+  pipelines. Compile is ~39 ms cold / ~0.2–1.1 ms warm per shader (compile
+  once per context, never per frame).
 - `draw_points` has no per-point texture, no rotation and no per-point softness:
   v0.2 round soft sprites use the fixed radial falloff
   `1 - smoothstep(0.55, 1.0, r)` (corners discarded at `r > 1`), and there is
@@ -528,8 +693,9 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 Window creation, event loops, UI layout, image decoding (use `png` or
 `imaging` and `texture_from_png`), text, compute shaders, video, offscreen
 audio, WebGL/WebGPU portability (Metal on macOS only; the `ffi.macos` link
-section is the only compiled bridge), bloom/ACES tonemapping, skeletal
-animation, scene graphs, and asset loading.
+section is the only compiled bridge), SSAO (v0.8.0), DOF, SSR, volumetric fog,
+temporal AA, HDR-display output, skeletal animation, scene graphs, and asset
+loading.
 
 ## Named second consumer
 
@@ -562,23 +728,27 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 32 tests: 32 passed (dev)
+blood test .                                                # 54 tests: 54 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-32 tests, all headless (no window except the bridge test's headless pkg/ui
+54 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
-- `tests/pure_tests.blood` (14, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
+- `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
   curve and every-byte round trip, point/mesh/uniform packing layouts and
   rejections, the `colors[3]`-is-alpha / `alphas`-ignored pack contract,
   `QuadTransform` apply/inverse/rotate/compose/singular, pixel→NDC
   and quad UV tables, orbit eye placement/clamping/NaN, camera view/projection
   (near→0, far→1), `Camera.project` and `Camera.screen_ray`, option defaults
   (incl. `cast_shadow` false / `receive_shadow` true, `ShadowConfig.new`), the
-  124-float uniform layout with shadow slots and `ortho_projection`.
+  124-float uniform layout with shadow slots and `ortho_projection`; v0.7.0:
+  option defaults/constants (`TargetOpts`, `PostSettings`, `Pcf`, `AlphaMode`,
+  `ShaderStage`, `CUSTOM_SHADER_MAX_UNIFORM_FLOATS`, `CUSTOM_SHADER_MESSAGE_BYTES`,
+  sample/limit constants) and `Pcf.Wide` writing only mesh uniform `params.w`
+  (index 83) with the shadow block (104..123) intact.
 - `tests/metal_tests.blood` (16, Metal headless): exact clear sRGB bytes;
   frame/argument typed errors (zero-size, too large, begin twice, draw/end
   without begin, readback before/while frame, release while open, double
@@ -616,10 +786,41 @@ window):
   are typed`: bad map sizes BadInput, draw/end without begin, begin twice,
   release while open, `set_shadow` while frame open, stale shadow handle,
   bound-map retention after `ShadowMap.release`, double release BadHandle).
-- `tests/bridge_tests.blood` (1, headless pkg/ui window): bind, paint,
+- `tests/post_tests.blood` (19, Metal headless, v0.7.0): ACES reference table
+  (HDR greys {0, 0.18, 0.5, 1, 4} × exposures {0.5, 1, 2}, RGBA16F-truncation
+  reference, all 15 bytes exact); end-to-end known colours
+  `(0.18,0.5,0.75)→(149,197,215)` / `(1,0,0)→(250,16,20)` / `(0,1,0.2)→(147,228,160)`
+  / grey `0.25→152` / `(2,1.5,0.5)→(243,237,210)`; bright-pass threshold + 0.01
+  knee table (0.80→219, 0.85→221, 0.855→238, 0.86→244, 0.95→245, 1.0→246) and
+  sub-threshold bloom-on == bloom-off; monotone halo falloff from one bright
+  texel; two bloom blobs add linearly (inverse-ACES recovered bloom, |A+B−AB| ≤
+  0.01); radius/strength probe ordering; `HaloDilate` alpha formula (uniform
+  `(1,0.5,0.25)` strength 0.2 → alpha byte 95; scene alpha 0.5 dominates; blob
+  centre/ring/corner; `bloom_enabled=false` equals `SceneAlpha`); 4× MSAA
+  slanted-edge coverage (1× intermediate pixels 0, 4× 318 [75/167/76] at
+  320×220; interior pixels equal; alpha 255); 4× MSAA resolved depth
+  readback (`0.97876/0.98098/1.0`, region counts 462/2610/1024, 0 other, 22
+  edge pixels differ from 1×, interior equal; `.UnsupportedFormat` when
+  `depth_readable` false); `CustomShader` solid/uniform forwarding/alpha/
+  overwrite/zero-uniform/`Rgba16f` path, 4× MSAA custom draw vs 1× identical;
+  compile errors typed (`Shader { stage: .Vertex/.Fragment/.Input, message }`
+  with Metal diagnostic text), `uniform_floats` validation (3, 132, empty
+  source), pipeline `[[stage_in]]` mismatch typed `.Pipeline`; draw validation
+  (wrong uniform length before GPU, no frame, stale shader/target, dropped
+  context); `Pcf.Wide` wider penumbra and `Pcf.Normal` == default (two runs
+  byte-equal); determinism across fresh targets/contexts; default
+  `target`/`target_opts` + `target_with_format`/`target_opts` byte-identical;
+  `target_opts`/post typed errors (samples 2, 4× Srgba8, zero size, too large,
+  wrong formats, no frame, size mismatch, open frames, stale handles, double
+  release, dropped chain); bloom pyramid re-sizing across source sizes; 4× MSAA
+  quad and point pipelines.
+- `tests/bridge_tests.blood` (2, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
-  rejection, slot rebind, straight vs premultiplied alpha flag, unbind.
+  rejection, slot rebind, straight vs premultiplied alpha flag, unbind;
+  v0.7.0: post-chain `Srgba8` output reads back and presents through the
+  bridge identically to its readback (captures to `tests/out/bridge_post.png`),
+  while the `Rgba16f` source remains rejected.
 - `tests/bench_tests.blood` (1, runs the bench in release): gate ≥ 30 fps.
 
 Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
@@ -630,28 +831,34 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.6.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.7.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
-                           MSL (points, mesh, shadow depth pass, quad), pipelines,
-                           depth states, samplers, targets, buffers, textures, draws, readback
+                           MSL (points, mesh with shadows/Pcf.Wide, shadow depth pass,
+                           quad, post bright/blur/composite, custom MSL library),
+                           MSAA targets + resolve, pipelines (sample-count cache keys),
+                           depth states, samplers, buffers, textures, draws, depth
+                           readback, custom shader compile, post chain, readback
     metal_ffi.blood        extern service GpuMetal (gpu3d_* C entry points)
-    context.blood          GpuContext, RenderTarget, TargetFormat, GpuError, frame lifecycle
+    context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, ShaderStage, GpuError, frame lifecycle
     buffers.blood          PointCloud, Mesh, Texture upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
     pack.blood             pack_points/mesh, mesh_uniform_floats, ortho_projection, QuadTransform, sRGB helpers (pure)
     draw.blood             PointOpts, MeshOpts, QuadOpts, QuadBlend, draw_points/mesh/textured_quad
-    shadow.blood           ShadowConfig, ShadowMap, set_shadow (directional shadows, v0.6)
-    readback.blood         readback_rgba8, readback_png, readback_image
+    shadow.blood           ShadowConfig, Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7)
+    post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7)
+    custom_shader.blood    CustomShader, custom_shader, draw_custom_fullscreen (v0.7)
+    readback.blood         readback_rgba8, readback_depth_f32, readback_png, readback_image
     ui_bridge.blood        image_id, present_to_window, unbind_window
-    bench.blood            bench() + 1280x880 scenes and 30 fps gate
+    bench.blood            bench() + 1280x880 scenes (incl. HDR post+MSAA) and 30 fps gate
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
-    pure_tests.blood       14 pure tests
+    pure_tests.blood       16 pure tests
     metal_tests.blood      16 headless Metal tests
-    bridge_tests.blood     1 headless pkg/ui bridge test
+    post_tests.blood       19 headless Metal tests (v0.7 HDR/post/MSAA/custom shader/PCF.Wide)
+    bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md
   README.md, BENCH.md, docs/known-issues.md, .gitignore

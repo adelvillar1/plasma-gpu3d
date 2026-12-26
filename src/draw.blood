@@ -312,8 +312,8 @@ pub fn RenderTarget.draw_mesh(
     // uniform block and the fragment shader multiplies the sun term by a 3×3
     // PCF visibility factor.
     let shadow_opt: Option<ShadowConfig> = if opts.receive_shadow {
-        let info = Vec.with_capacity<f32>(20u64)
-        for _ in 0..20u64 {
+        let info = Vec.with_capacity<f32>(21u64)
+        for _ in 0..21u64 {
             info.push(0.0)
         }
         let src = GpuMetal.gpu3d_target_shadow_info(rt.ctx.handle, rt.id, mut info)
@@ -328,7 +328,8 @@ pub fn RenderTarget.draw_mesh(
                 map_size: 0u64,
                 bias: info[16],
                 normal_bias: info[17],
-                slope_bias: info[19]
+                slope_bias: info[19],
+                pcf: if info[20] > 0.5 { .Wide } else { .Normal }
             })
         } else {
             .None

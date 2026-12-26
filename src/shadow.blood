@@ -15,7 +15,19 @@ pub const SHADOW_MAP_DEFAULT: u64 = 2048
 /// Maximum accepted shadow-map side length in texels.
 pub const SHADOW_MAP_MAX: u64 = 4096
 
-/// Shadow-map configuration for one directional light (v0.6.0).
+/// Shadow-map filtering mode (v0.7.0).
+@derive(Copy, Eq, Show)
+pub enum Pcf {
+    /// 3x3 axis-aligned taps (9 taps, 10 shadow levels; v0.6.0 default, output
+    /// bit-identical to v0.6).
+    Normal
+    /// Wider 5x5 rotated-tap kernel (25 taps on a 45-degree-rotated grid with
+    /// 1/sqrt(2) per-axis spacing, up to 2*sqrt(2) texels from centre; 26
+    /// shadow levels): softer, wider penumbra with the same bias/slope logic.
+    Wide
+}
+
+/// Shadow-map configuration for one directional light (v0.6.0, extended v0.7.0).
 ///
 /// The shadow map is a square `Depth32Float` texture rendered with a
 /// depth-only pipeline: each caster vertex is transformed by
@@ -59,17 +71,22 @@ pub struct ShadowConfig {
     /// value for a 2048² map spanning ±450 m: `0.0003..0.0005` (≈ 1–1.5
     /// shadow texels per unit slope). `0` disables the term (default).
     pub slope_bias: f32
+    /// PCF kernel: `.Normal` (3×3, v0.6.0 default) or `.Wide` (5×5 rotated-tap,
+    /// v0.7.0: wider softer penumbra). Default `.Normal`.
+    pub pcf: Pcf
 }
 
 /// Builds a default shadow configuration for `light_view_proj`: `map_size`
-/// `SHADOW_MAP_DEFAULT` (2048), `bias` 0, `normal_bias` 0, `slope_bias` 0.
+/// `SHADOW_MAP_DEFAULT` (2048), `bias` 0, `normal_bias` 0, `slope_bias` 0,
+/// `pcf` `.Normal`.
 pub fn ShadowConfig.new(light_view_proj: geom.Mat4) -> ShadowConfig {
     ShadowConfig {
         light_view_proj: light_view_proj,
         map_size: SHADOW_MAP_DEFAULT,
         bias: 0.0,
         normal_bias: 0.0,
-        slope_bias: 0.0
+        slope_bias: 0.0,
+        pcf: .Normal
     }
 }
 
@@ -106,6 +123,7 @@ pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap ne
         cfg.bias,
         cfg.normal_bias,
         cfg.slope_bias,
+        if cfg.pcf is .Wide { 1u64 } else { 0u64 },
     )
     if rc < 0i64 {
         fail map_error(rc)

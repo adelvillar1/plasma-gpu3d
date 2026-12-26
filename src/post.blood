@@ -1,0 +1,174 @@
+/// HDR post-processing chain for gpu3d v0.7.0: an `Rgba16f` scene target is
+/// tonemapped into an `Srgba8` output target by `PostChain.process` in one
+/// command buffer — UnrealBloom (three r160 structure: half-res bright pass,
+/// 5-mip separable Gaussian pyramid, radius/strength composite), exposure,
+/// exact three-r160 `ACESFilmicToneMapping`, and hardware sRGB encode.
+///
+/// The chain is generic: no ACES/bloom constants leak into consumers. The
+/// output is a normal `Srgba8` `RenderTarget`, so `readback_rgba8`,
+/// `readback_png` and `present_to_window` work on it directly (this closes the
+/// old "Rgba16f has no readback/presentation" limit: present the post output,
+/// not the HDR scene target).
+namespace gpu3d
+
+/// Output alpha policy for `PostChain.process` (v0.7.0).
+@derive(Copy, Eq, Show)
+pub enum AlphaMode {
+    /// Output alpha = scene alpha (unchanged).
+    SceneAlpha
+    /// Halo-dilate alpha: `max(scene.a, saturate(bloom_luma * bloom_strength))`
+    /// where `bloom_luma` is the Rec.601 luminance of the radius-weighted bloom
+    /// sum (before strength). With `bloom_enabled = false` this equals
+    /// `SceneAlpha`.
+    HaloDilate
+}
+
+/// Bloom bright-pass knee width (UnrealBloomPass r160 fixed `smoothWidth`).
+pub const BLOOM_SMOOTH_WIDTH: f32 = 0.01
+/// Web-parity default exposure (applied as `exposure / 0.6` before ACES).
+pub const POST_DEFAULT_EXPOSURE: f32 = 1.0
+/// Web-parity default bloom strength (`UnrealBloomPass.strength`).
+pub const POST_DEFAULT_BLOOM_STRENGTH: f32 = 0.55
+/// Web-parity default bloom radius (`UnrealBloomPass.radius`).
+pub const POST_DEFAULT_BLOOM_RADIUS: f32 = 0.8
+/// Web-parity default bloom threshold (`UnrealBloomPass.threshold`).
+pub const POST_DEFAULT_BLOOM_THRESHOLD: f32 = 0.85
+/// Halo-dilate alpha gain `k` (v0.7.0 defines `k = 1.0`).
+pub const POST_HALO_ALPHA_K: f32 = 1.0
+
+/// Settings for `PostChain.process` (v0.7.0).
+///
+/// `PostSettings.new()`, `PostSettings.default()` and
+/// `PostSettings.web_defaults()` all return the web-parity defaults: exposure
+/// 1.0, bloom enabled, strength 0.55, radius 0.8, threshold 0.85, alpha
+/// `SceneAlpha`.
+@derive(Copy)
+pub struct PostSettings {
+    /// Exposure multiplier applied before ACES as `exposure / 0.6`.
+    pub exposure: f32
+    /// `false` skips the bright pass and blur pyramid entirely (composite-only
+    /// ACES: byte-identical to `bloom_strength = 0`).
+    pub bloom_enabled: bool
+    /// UnrealBloom `strength`: multiplies the summed radius-weighted blur mips
+    /// added to the scene before exposure/ACES.
+    pub bloom_strength: f32
+    /// UnrealBloom `radius` in `[0, 1]`: `mix(f_i, 1.2 - f_i, radius)` per mip
+    /// with `f = {1.0, 0.8, 0.6, 0.4, 0.2}`; 0 favours the sharp small mips,
+    /// 1 favours the wide large mips.
+    pub bloom_radius: f32
+    /// UnrealBloom `threshold`: bright-pass weight is
+    /// `smoothstep(threshold, threshold + 0.01, Rec.601 luma)` of the HDR scene.
+    pub bloom_threshold: f32
+    /// Output alpha policy (`SceneAlpha` or `HaloDilate`).
+    pub alpha_mode: AlphaMode
+}
+
+/// Web-parity post settings: exposure 1.0, bloom on (strength 0.55, radius 0.8,
+/// threshold 0.85), `AlphaMode.SceneAlpha`.
+pub fn PostSettings.new() -> PostSettings {
+    PostSettings {
+        exposure: POST_DEFAULT_EXPOSURE,
+        bloom_enabled: true,
+        bloom_strength: POST_DEFAULT_BLOOM_STRENGTH,
+        bloom_radius: POST_DEFAULT_BLOOM_RADIUS,
+        bloom_threshold: POST_DEFAULT_BLOOM_THRESHOLD,
+        alpha_mode: .SceneAlpha
+    }
+}
+
+/// Same values as `PostSettings.new()`.
+pub fn PostSettings.default() -> PostSettings {
+    PostSettings.new()
+}
+
+/// Same web-parity defaults as `PostSettings.new()` (explicit alias).
+pub fn PostSettings.web_defaults() -> PostSettings {
+    PostSettings.new()
+}
+
+/// A context-owned post-processor (v0.7.0): owns the bloom pyramid textures and
+/// the post pipelines (shared per context). Lazily sized to the source `hdr`
+/// target on each `process` call (re-allocated when dimensions change).
+@derive(Copy)
+pub struct PostChain {
+    priv id: u64
+}
+
+/// Creates a post chain owned by `ctx`. Fails `.BadHandle` on a stale context,
+/// `.NoDevice`/`.OutOfMemory` on device/allocation failure.
+pub fn GpuContext.post_chain(ctx: GpuContext) -> PostChain needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_post_new(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    PostChain { id: rc.to_u64() }
+}
+
+/// Releases the post chain's bloom pyramid textures (fails `.BadHandle` on a
+/// second release or a handle from another context).
+pub fn PostChain.release(chain: PostChain, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_post_free(ctx.handle, chain.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Runs the post chain on `hdr` and writes the display-referred result into
+/// `out` in one command buffer (commit + wait; updates `out.gpu_ms_last()` and
+/// `ctx.gpu_ms_last()`).
+///
+/// - `hdr` must be an `Rgba16f` target (single-sample, or 4x MSAA — its
+///   resolved colour texture is read) with at least one completed frame;
+/// - `out` must be an `Srgba8` target of the same `w` and `h` (formats differ,
+///   so `hdr` and `out` are always distinct objects);
+/// - neither target may have an open frame;
+///
+/// Passes: bright pass at `(w+1)/2 x (h+1)/2` (Rec.601 luma, smoothstep
+/// threshold with 0.01 knee) → 5 mip levels `[3, 5, 7, 9, 11]` separable
+/// Gaussian blur with coefficients `0.39894*exp(-0.5*i*i/(K*K))/K` normalized
+/// by `c0 + 2*sum(c_i)` → composite `scene + strength * sum_i
+/// mix(f_i, 1.2 - f_i, radius) * V_i` → `exposure / 0.6` → exact three-r160
+/// ACES matrices + `RRTAndODTFit` → saturate; written as linear ACES into
+/// `Srgba8` (hardware sRGB encode). With `bloom_enabled = false` only the
+/// composite pass is encoded.
+///
+/// Fails `.UnsupportedFormat` when `hdr` is not `Rgba16f` or `out` is not
+/// `Srgba8`; `.BadInput` on a size mismatch; `.FrameState` while either target
+/// has an open frame or before `hdr`'s first completed frame; `.BadHandle` for
+/// a stale target or chain.
+pub fn PostChain.process(
+    chain: PostChain,
+    hdr: RenderTarget,
+    out: RenderTarget,
+    settings: PostSettings,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if hdr.format is .Srgba8 {
+        fail .UnsupportedFormat
+    }
+    if out.format is .Rgba16f {
+        fail .UnsupportedFormat
+    }
+    if hdr.w != out.w || hdr.h != out.h {
+        fail .BadInput
+    }
+    let bloom: u64 = if settings.bloom_enabled { 1u64 } else { 0u64 }
+    let halo: u64 = match settings.alpha_mode {
+        .SceneAlpha => 0u64
+        .HaloDilate => 1u64
+    }
+    let rc = GpuMetal.gpu3d_post_process(
+        hdr.ctx.handle,
+        chain.id,
+        hdr.id,
+        out.id,
+        settings.exposure,
+        settings.bloom_strength,
+        settings.bloom_radius,
+        settings.bloom_threshold,
+        bloom,
+        halo,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

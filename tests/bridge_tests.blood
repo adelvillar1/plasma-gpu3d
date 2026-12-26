@@ -164,3 +164,68 @@ test "headless pkg/ui window shows the gpu3d Metal texture and captures it" {
         sh.close()
     }
 }
+
+test "post chain output reads back and presents through the pkg/ui bridge" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal } {
+        let out_dir = "tests/out"
+        let _ = std.sys.Fs.make_dir_all(out_dir) ?? ()
+        let win = ui.Window.open(320.0, 220.0, "gpu3d post bridge", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert win.is_open()
+        let slot = ui.ExternalSlot.new(1u32) ?? ui.ExternalSlot { raw: 1u32 }
+        let scene = ui.Scene.open<u32>(64u64, 320.0, 220.0)
+        scene.prefer(ui.MotionPref.Instant)
+        let paint = BridgePaint { slot: 1u32, w: 320.0, h: 220.0 }
+
+        let ctx = GpuContext.new()?
+        // Old KI-5 (Rgba16f has no readback/presentation) is closed by routing
+        // HDR through PostChain into an Srgba8 target, which reads back and
+        // presents through pkg/ui exactly like any other Srgba8 target.
+        let hdr = ctx.target_opts(TargetOpts { w: 320u64, h: 220u64, format: .Rgba16f, samples: 1u64, depth_readable: false })?
+        let out = ctx.target(320u64, 220u64)?
+        let chain = ctx.post_chain()?
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return U[0];\n}\n"
+        let sh = ctx.custom_shader(src, 4u64)?
+        let u: [f32] = [0.6, 0.3, 0.15, 1.0]
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_custom_fullscreen(sh, u)?
+        hdr.end_frame()?
+        let s = PostSettings.default()
+        s.bloom_enabled = false
+        chain.process(hdr, out, s)?
+        let expected = out.readback_rgba8()?
+        // Python reference: half-truncated linear (0.6, 0.3, 0.15) -> exposure 1
+        // -> three-r160 ACES -> sRGB = (209, 167, 124, 255).
+        assert near_b(px_b(expected, 160u64, 110u64), 209u8, 167u8, 124u8, 255u8, 2u64)
+
+        let bound = present_to_window(ctx, mut win, out, slot, false)?
+        assert bound
+        scene.invalidate()
+        let kind = scene.step_with(paint, mut win, ui.OutlineText {}, bridge_draw)
+        let _ = ui.Window.present(mut win, mut scene, kind, true)
+        let frame = golden.capture_frame(win, 320u64, 220u64)?
+        assert max_diff(frame, expected) <= 1u64
+        assert near_b(px_b(frame, 160u64, 110u64), 209u8, 167u8, 124u8, 255u8, 2u64)
+        let png_path = "tests/out/bridge_post.png"
+        assert golden.capture_png(win, png_path)
+        let saved = png.decode(std.sys.Fs.read(png_path)?)?
+        assert max_diff(saved, frame) == 0u64
+
+        // The HDR source target itself is still rejected for presentation.
+        let hdr_bad = try {
+            let _ = present_to_window(ctx, mut win, hdr, slot, false)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => ?
+        }
+        assert hdr_bad == 1u64
+
+        unbind_window(mut win, slot)
+        chain.release(ctx)?
+        sh.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+        win.close()
+    }
+}

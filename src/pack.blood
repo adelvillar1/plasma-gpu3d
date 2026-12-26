@@ -101,7 +101,8 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 /// - `68..72`: `sun_color.rgb`, `0`
 /// - `72..76`: `ambient.rgb`, `0`
 /// - `76..80`: `emissive.rgb`, `0`
-/// - `80..84`: `emissive_map_strength`, `alpha`, `0`, `0`
+/// - `80..84`: `emissive_map_strength`, `alpha`, `0`, `pcf_wide` (1.0 when
+///   `shadow` is `.Some` with `pcf = .Wide`, v0.7.0; 0.0 otherwise)
 /// - `84..88`: `tint.rgb`, `0` (linear albedo multiplier; `[1,1,1]` = none)
 /// - `88..92`: `fog_colour.rgb`, `fog.near` (0 when no fog)
 /// - `92..96`: `fog.far`, `fog_enabled` (1.0 with a `Fog`, else 0.0),
@@ -163,7 +164,14 @@ pub fn mesh_uniform_floats(
     out.push(emissive_map_strength)
     out.push(alpha)
     out.push(0.0)
-    out.push(0.0)
+    let pcf_wide: f32 = match shadow {
+        .Some(s) => match s.pcf {
+            .Normal => 0.0,
+            .Wide => 1.0
+        }
+        .None => 0.0
+    }
+    out.push(pcf_wide)
     out.push(tint[0])
     out.push(tint[1])
     out.push(tint[2])

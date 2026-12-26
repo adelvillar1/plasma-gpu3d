@@ -122,7 +122,8 @@ test "mesh_uniform_floats packs 124 floats at the shader offsets" {
         map_size: 1024u64,
         bias: -0.0004,
         normal_bias: 0.06,
-        slope_bias: 0.0003
+        slope_bias: 0.0003,
+        pcf: .Normal
     }
     let u = mesh_uniform_floats(
         model,
@@ -386,4 +387,83 @@ test "ortho_projection maps the light box to Metal clip space (v0.6)" {
     let lvp = geom.Mat4.mul(p, view)
     let ground = geom.Mat4.transform_homogeneous(lvp, [0.0, 0.0, 0.0, 1.0])
     assert close(ground[0].to_f64(), 0.0, 1.0e-6) && close(ground[2].to_f64(), 9.0 / 19.0, 1.0e-5) && close(ground[3].to_f64(), 1.0, 1.0e-6)
+}
+
+test "v0.7 option defaults: TargetOpts, PostSettings, Pcf and constants" {
+    let to = TargetOpts.new(64u64, 32u64)
+    assert to.w == 64u64 && to.h == 32u64 && to.format is .Srgba8
+    assert to.samples == TARGET_SAMPLES_1X && TARGET_SAMPLES_1X == 1u64
+    assert TARGET_SAMPLES_4X == 4u64 && !to.depth_readable
+    assert MAX_TARGET_DIM == 16384u64 && MAX_TARGET_PIXELS == 67_108_864u64 && MAX_POINTS == 20_000_000u64
+
+    let ps = PostSettings.new()
+    assert ps.exposure == 1.0 && ps.bloom_enabled && ps.bloom_strength == 0.55
+    assert ps.bloom_radius == 0.8 && ps.bloom_threshold == 0.85 && ps.alpha_mode is .SceneAlpha
+    let pd = PostSettings.default()
+    let pw = PostSettings.web_defaults()
+    assert pd.exposure == 1.0 && pd.bloom_strength == 0.55 && pd.bloom_radius == 0.8
+    assert pd.bloom_threshold == 0.85 && pd.bloom_enabled && pd.alpha_mode is .SceneAlpha
+    assert pw.exposure == 1.0 && pw.bloom_strength == 0.55 && pw.bloom_radius == 0.8
+    assert pw.bloom_threshold == 0.85 && pw.alpha_mode is .SceneAlpha
+    assert POST_DEFAULT_EXPOSURE == 1.0 && POST_DEFAULT_BLOOM_STRENGTH == 0.55
+    assert POST_DEFAULT_BLOOM_RADIUS == 0.8 && POST_DEFAULT_BLOOM_THRESHOLD == 0.85
+    assert BLOOM_SMOOTH_WIDTH == 0.01 && POST_HALO_ALPHA_K == 1.0
+    assert AlphaMode.SceneAlpha is .SceneAlpha && AlphaMode.HaloDilate is .HaloDilate
+
+    let sc = ShadowConfig.new(geom.Mat4.identity())
+    assert sc.pcf is .Normal && sc.map_size == SHADOW_MAP_DEFAULT && sc.bias == 0.0
+    assert Pcf.Normal is .Normal && Pcf.Wide is .Wide
+
+    assert CUSTOM_SHADER_MAX_UNIFORM_FLOATS == 128u64
+    assert CUSTOM_SHADER_MESSAGE_BYTES == 2048u64
+    assert ShaderStage.Input is .Input && ShaderStage.Vertex is .Vertex
+    assert ShaderStage.Fragment is .Fragment && ShaderStage.Pipeline is .Pipeline
+}
+
+test "Pcf.Wide sets mesh uniform params.w and nothing else" {
+    let model = geom.Mat4.identity()
+    let view = geom.Mat4.identity()
+    let vp = geom.Mat4.identity()
+    let nm = geom.Mat4.identity()
+    let sun = geom.Vec3.new(0.0, 1.0, 0.0)
+    let base = ShadowConfig {
+        light_view_proj: geom.Mat4.translation(geom.Vec3.new(1.0, 2.0, 3.0)),
+        map_size: 512u64,
+        bias: -0.0004,
+        normal_bias: 0.06,
+        slope_bias: 0.0003,
+        pcf: .Normal
+    }
+    let wide = ShadowConfig {
+        light_view_proj: base.light_view_proj,
+        map_size: 512u64,
+        bias: -0.0004,
+        normal_bias: 0.06,
+        slope_bias: 0.0003,
+        pcf: .Wide
+    }
+    let un = mesh_uniform_floats(
+        model, view, vp, nm, sun, [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0], .None, .None, 1.0, 1.0, .Some(base),
+    )
+    let uw = mesh_uniform_floats(
+        model, view, vp, nm, sun, [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0], .None, .None, 1.0, 1.0, .Some(wide),
+    )
+    let u0 = mesh_uniform_floats(
+        model, view, vp, nm, sun, [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0], .None, .None, 1.0, 1.0, .None,
+    )
+    assert un.len() == 124u64 && uw.len() == 124u64 && u0.len() == 124u64
+    assert un[83] == 0.0 && uw[83] == 1.0 && u0[83] == 0.0
+    // Shadow block present for both; only the params.w flag differs between Normal/Wide.
+    assert un[120] == 1.0 && uw[120] == 1.0 && un[121] == -0.0004 && uw[121] == -0.0004
+    assert uw[122] == 0.06 && uw[123] == 0.0003
+    for i in 0..124u64 {
+        if i != 83u64 {
+            assert un[i] == uw[i]
+        }
+    }
+    // No shadow: whole shadow block is zero and the flag stays 0.
+    assert u0[104] == 0.0 && u0[120] == 0.0
 }

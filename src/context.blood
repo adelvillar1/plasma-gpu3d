@@ -3,18 +3,35 @@
 /// One `GpuContext` owns a Metal device, command queue, shader library and all
 /// objects created from it (targets, point clouds, meshes, textures). A target
 /// is an offscreen colour texture (`RGBA8Unorm_sRGB` by default, `RGBA16Float`
-/// optional) plus a `Depth32Float` depth texture. Frames are synchronous:
-/// `end_frame` commits one command buffer and waits for the GPU to finish.
+/// optional, optionally 4x MSAA resolved to a single-sample texture) plus a
+/// `Depth32Float` depth texture. Frames are synchronous: `end_frame` commits
+/// one command buffer and waits for the GPU to finish.
 namespace gpu3d
+
+/// Stage of a custom MSL shader failure reported by `GpuError.Shader`.
+@derive(Copy, Eq, Show)
+pub enum ShaderStage {
+    /// Input/entry-point problem before shader stage compilation (empty source,
+    /// bad `uniform_floats`, missing `vertex_main`/`fragment_main`).
+    Input
+    /// MSL compile error in `vertex_main` or the vertex stage.
+    Vertex
+    /// MSL compile error in `fragment_main` or the fragment stage.
+    Fragment
+    /// Render pipeline state build failed (for example a `[[stage_in]]` layout
+    /// mismatch between the vertex output and the fragment input).
+    Pipeline
+}
 
 /// Typed failures from gpu3d GPU operations (no panics on device, pipeline,
 /// texture or frame mistakes).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum GpuError {
     /// No Metal device is available (`MTLCreateSystemDefaultDevice` returned nil).
     NoDevice
     /// An argument or buffer length is invalid (zero-sized target, mismatched
-    /// point/mesh/texture array lengths, out-of-range index, singular model matrix).
+    /// point/mesh/texture array lengths, out-of-range index, singular model matrix,
+    /// unsupported sample count, mismatched post sizes or uniform array length).
     BadInput
     /// Target or texture dimensions exceed the limit (`MAX_TARGET_DIM` per side
     /// or `MAX_TARGET_PIXELS` total pixels).
@@ -24,17 +41,22 @@ pub enum GpuError {
     /// A handle is not an object of the expected kind in this context (for
     /// example a double release or an id from another context).
     BadHandle
-    /// The operation is unsupported for the target format (readback of an
-    /// `Rgba16f` target, external presentation of a non-sRGB target).
+    /// The operation is unsupported for the target format (MSAA on `Srgba8`,
+    /// post input not `Rgba16f` / output not `Srgba8`, depth readback without
+    /// `depth_readable`, external presentation of a non-sRGB target).
     UnsupportedFormat
-    /// The runtime MSL shader library failed to compile.
+    /// The built-in runtime MSL shader library failed to compile.
     ShaderCompile
-    /// A Metal render pipeline state failed to build.
+    /// A custom MSL shader (v0.7.0) failed to compile or build a pipeline;
+    /// `stage` names the failing stage and `message` carries Metal's diagnostic.
+    Shader { stage: ShaderStage, message: str }
+    /// A built-in Metal render pipeline state failed to build.
     Pipeline
     /// The readback blit failed or the GPU frame could not complete.
     ReadbackFailed
     /// Frame sequencing error: begin twice, draw/end without begin, readback
-    /// while a frame is open or before any frame completed, or release while open.
+    /// while a frame is open or before any frame completed, post-process while a
+    /// frame is open or before the source frame completed, or release while open.
     FrameState
     /// The GPU command buffer failed to complete.
     GpuFailure
@@ -47,9 +69,41 @@ pub enum TargetFormat {
     /// stored/read back as sRGB-encoded bytes (default; matches external
     /// presentation into pkg/ui's `BGRA8Unorm_sRGB` surface).
     Srgba8
-    /// `MTLPixelFormatRGBA16Float`: linear half-float colours; no RGBA8 readback
-    /// in v0.2 (reserved for bloom/tonemap passes).
+    /// `MTLPixelFormatRGBA16Float`: linear half-float values (HDR scene target
+    /// for `PostChain.process`; single-sample or 4x MSAA).
     Rgba16f
+}
+
+/// Accepted MSAA sample counts for `TargetOpts.samples` (v0.7.0).
+pub const TARGET_SAMPLES_1X: u64 = 1
+/// 4x MSAA (only with `TargetFormat.Rgba16f`).
+pub const TARGET_SAMPLES_4X: u64 = 4
+
+/// Creation options for `GpuContext.target_opts` (v0.7.0).
+///
+/// `TargetOpts.new(w, h)` gives an `Srgba8`, single-sample, non-readable-depth
+/// target — identical to `GpuContext.target(w, h)`.
+@derive(Copy)
+pub struct TargetOpts {
+    /// Width in pixels.
+    pub w: u64
+    /// Height in pixels.
+    pub h: u64
+    /// Colour format.
+    pub format: TargetFormat
+    /// Sample count: `1` (`TARGET_SAMPLES_1X`) or `4` (`TARGET_SAMPLES_4X`).
+    /// MSAA 4x requires `format = .Rgba16f` and resolves into the target's
+    /// single-sample colour texture (`texture_ptr` / post input).
+    pub samples: u64
+    /// `true`: the depth buffer is readable (`readback_depth_f32`); with 4x MSAA
+    /// the MSAA depth is resolved into a single-sample `Depth32Float` texture.
+    pub depth_readable: bool
+}
+
+/// Default target options for `w` x `h`: `format = .Srgba8`, `samples = 1`,
+/// `depth_readable = false` (identical to `GpuContext.target(w, h)`).
+pub fn TargetOpts.new(w: u64, h: u64) -> TargetOpts {
+    TargetOpts { w: w, h: h, format: .Srgba8, samples: TARGET_SAMPLES_1X, depth_readable: false }
 }
 
 /// Maximum target/texture side length in pixels.
@@ -111,10 +165,10 @@ pub fn GpuContext.new() -> GpuContext needs { gpu3d.GpuMetal } fails { GpuError 
 }
 
 /// Releases the context and every object still registered in it (targets,
-/// point clouds, meshes, textures). A target currently bound to a pkg/ui
-/// external slot stays alive through pkg/ui's own retain until the slot is
-/// cleared or rebound; call `Window.clear_external` before dropping if you want
-/// a deterministic teardown.
+/// point clouds, meshes, textures, custom shaders, post chains). A target
+/// currently bound to a pkg/ui external slot stays alive through pkg/ui's own
+/// retain until the slot is cleared or rebound; call `Window.clear_external`
+/// before dropping if you want a deterministic teardown.
 pub fn GpuContext.drop(mut ctx: GpuContext) needs { gpu3d.GpuMetal } {
     if ctx.handle != 0u64 {
         let _ = GpuMetal.gpu3d_ctx_free(ctx.handle)
@@ -125,8 +179,9 @@ pub fn GpuContext.drop(mut ctx: GpuContext) needs { gpu3d.GpuMetal } {
 /// An offscreen colour + depth render target owned by a `GpuContext`.
 ///
 /// Draw into it between `rt.begin_frame(...)` and `rt.end_frame()`, then
-/// `rt.readback_rgba8()` (or `readback_png`), or present its texture into a
-/// pkg/ui window with `present_to_window`.
+/// `rt.readback_rgba8()` (or `readback_png`), `PostChain.process` for an
+/// `Rgba16f` HDR target, or present its texture into a pkg/ui window with
+/// `present_to_window`.
 @derive(Copy)
 pub struct RenderTarget {
     /// Width in pixels.
@@ -135,6 +190,10 @@ pub struct RenderTarget {
     pub h: u64
     /// Colour format.
     pub format: TargetFormat
+    /// Sample count (1 or 4; v0.7.0).
+    pub samples: u64
+    /// True when depth readback / depth sampling is enabled (v0.7.0).
+    pub depth_readable: bool
     priv ctx: GpuContext
     priv id: u64
 }
@@ -147,7 +206,7 @@ pub fn GpuContext.target(ctx: GpuContext, w: u64, h: u64) -> RenderTarget needs 
 
 /// Creates a target with an explicit colour format. `w == 0` or `h == 0` fails
 /// `.BadInput`; sizes over `MAX_TARGET_DIM` / `MAX_TARGET_PIXELS` fail
-/// `.TooLarge { w, h }`.
+/// `.TooLarge { w, h }`. Single-sample, non-readable depth (v0.6 behaviour).
 pub fn GpuContext.target_with_format(
     ctx: GpuContext,
     w: u64,
@@ -164,11 +223,51 @@ pub fn GpuContext.target_with_format(
         .Srgba8 => 0u64
         .Rgba16f => 1u64
     }
-    let rc = GpuMetal.gpu3d_target_new(ctx.handle, w, h, kind)
+    let rc = GpuMetal.gpu3d_target_new(ctx.handle, w, h, kind, TARGET_SAMPLES_1X, 0u64)
     if rc < 0i64 {
         fail map_error(rc)
     }
-    RenderTarget { w: w, h: h, format: format, ctx: ctx, id: rc.to_u64() }
+    RenderTarget { w: w, h: h, format: format, samples: 1u64, depth_readable: false, ctx: ctx, id: rc.to_u64() }
+}
+
+/// Creates a target from `TargetOpts` (v0.7.0): explicit format, sample count
+/// (`1` or `4`; 4x MSAA is `Rgba16f`-only, resolving colour — and depth when
+/// `depth_readable` — into single-sample textures) and readable-depth flag.
+///
+/// Fails `.BadInput` for zero size or a sample count other than 1/4,
+/// `.UnsupportedFormat` for 4x MSAA on `Srgba8` (or no 4x support),
+/// `.TooLarge { w, h }` past the limits.
+pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
+    if opts.w == 0u64 || opts.h == 0u64 {
+        fail .BadInput
+    }
+    if opts.w > MAX_TARGET_DIM || opts.h > MAX_TARGET_DIM || opts.w > MAX_TARGET_PIXELS / opts.h {
+        fail .TooLarge { w: opts.w, h: opts.h }
+    }
+    if opts.samples != TARGET_SAMPLES_1X && opts.samples != TARGET_SAMPLES_4X {
+        fail .BadInput
+    }
+    if opts.samples == TARGET_SAMPLES_4X && opts.format is .Srgba8 {
+        fail .UnsupportedFormat
+    }
+    let kind: u64 = match opts.format {
+        .Srgba8 => 0u64
+        .Rgba16f => 1u64
+    }
+    let dr: u64 = if opts.depth_readable { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_target_new(ctx.handle, opts.w, opts.h, kind, opts.samples, dr)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    RenderTarget {
+        w: opts.w,
+        h: opts.h,
+        format: opts.format,
+        samples: opts.samples,
+        depth_readable: opts.depth_readable,
+        ctx: ctx,
+        id: rc.to_u64(),
+    }
 }
 
 /// Releases the target's colour and depth textures. Fails `.FrameState` while
@@ -183,7 +282,9 @@ pub fn RenderTarget.release(rt: RenderTarget) needs { gpu3d.GpuMetal } fails { G
 /// Begins a frame: clears colour to `clear` (linear RGBA, converted to sRGB on
 /// a `Srgba8` target) and depth to `clear_depth` (1.0 is far), then opens the
 /// render encoder. All draws between `begin_frame` and `end_frame` encode into
-/// one command buffer. Fails `.FrameState` when a frame is already open.
+/// one command buffer. With 4x MSAA the render pass targets the multisample
+/// textures and resolves colour (and readable depth) at end of pass. Fails
+/// `.FrameState` when a frame is already open.
 pub fn RenderTarget.begin_frame(
     rt: RenderTarget,
     clear: [f32; 4],
@@ -209,13 +310,15 @@ pub fn RenderTarget.end_frame(rt: RenderTarget) -> () needs { gpu3d.GpuMetal } f
 /// GPU execution time of the most recently completed frame on this target, in
 /// milliseconds, from `MTLCommandBuffer.GPUStartTime` / `GPUEndTime`. Returns
 /// 0.0 before the first completed frame or when the driver reports no span.
+/// Also updated by `PostChain.process` when this target is its output.
 pub fn RenderTarget.gpu_ms_last(rt: RenderTarget) -> f64 needs { gpu3d.GpuMetal } {
     GpuMetal.gpu3d_target_gpu_ms(rt.ctx.handle, rt.id)
 }
 
-/// Raw `MTLTexture` pointer (`uintptr_t`) of the target's colour texture, or 0
-/// for a bad handle. Exists for `present_to_window`; the context keeps the
-/// texture alive until `rt.release()` / `ctx.drop()`.
+/// Raw `MTLTexture` pointer (`uintptr_t`) of the target's colour texture (the
+/// single-sample resolved texture for 4x MSAA), or 0 for a bad handle. Exists
+/// for `present_to_window`; the context keeps the texture alive until
+/// `rt.release()` / `ctx.drop()`.
 pub fn RenderTarget.texture_ptr(rt: RenderTarget) -> u64 needs { gpu3d.GpuMetal } {
     GpuMetal.gpu3d_target_texture_ptr(rt.ctx.handle, rt.id)
 }

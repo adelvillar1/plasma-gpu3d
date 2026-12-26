@@ -271,6 +271,92 @@ priv fn bench_clear(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMet
     true
 }
 
+/// v0.7.0: HDR scene (lit sphere + bright additive points) into a 1280x880
+/// RGBA16F 4x MSAA target with readable depth, then `PostChain.process`
+/// (UnrealBloom defaults + exposure + ACES -> Srgba8). Reports post-only and
+/// scene+post frame times; gate is average wall fps >= MIN_FPS for both.
+priv fn bench_hdr_post(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let opts = TargetOpts {
+        w: BENCH_W,
+        h: BENCH_H,
+        format: .Rgba16f,
+        samples: TARGET_SAMPLES_4X,
+        depth_readable: true
+    }
+    let hdr = ctx.target_opts(opts)?
+    let out = ctx.target(BENCH_W, BENCH_H)?
+    let chain = ctx.post_chain()?
+    let settings = PostSettings.default()
+    let lat = 128u64
+    let lon = 128u64
+    let (pos, nrm, uv, idx) = sphere_mesh(lat, lon, 1.2)
+    let mesh = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+    let tx = gradient_tex(256u64)
+    let tex = ctx.texture(tx.view_of(), 256u64, 256u64, true)?
+    let cam = orbit_camera(Orbit.new(0.6, 0.35, 4.2, geom.Vec3.new(0.0, 0.0, 0.0)), 0.9, 0.1, 100.0)
+    let mo = MeshOpts.default()
+    mo.albedo = .Some(tex)
+    mo.sun_dir = geom.Vec3.new(0.4, 0.6, 0.7)
+    mo.sun_color = [2.4, 2.2, 1.8]
+    mo.ambient = [0.12, 0.12, 0.15]
+    mo.cull_back = true
+    mo.depth_test = true
+    // Bright additive point sprites (HDR > 1) so the bloom pyramid has energy.
+    let (ppos, pcol) = galaxy_points(1024u64)
+    let cloud = ctx.point_cloud_uniform(ppos.view_of(), pcol.view_of(), 4.0, 1.0)?
+    let po = PointOpts.default()
+    po.fade = 3.0
+
+    hdr.begin_frame(clear_color(), 1.0)?
+    hdr.draw_mesh(mesh, cam, mo)?
+    hdr.draw_points(cloud, cam, po)?
+    hdr.end_frame()?
+
+    for _ in 0..BENCH_WARMUP {
+        chain.process(hdr, out, settings)?
+    }
+    let post_wall_sum: u64 = 0
+    let post_gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        chain.process(hdr, out, settings)?
+        let t1 = std.perf.now_ns()
+        post_wall_sum += t1 - t0
+        post_gpu_sum += out.gpu_ms_last()
+    }
+    let post_wall_ms = post_wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let post_gpu_ms = post_gpu_sum / BENCH_FRAMES.to_f64()
+    let post_fps = 1000.0 / post_wall_ms
+
+    let full_wall_sum: u64 = 0
+    let full_gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        hdr.begin_frame(clear_color(), 1.0)?
+        hdr.draw_mesh(mesh, cam, mo)?
+        hdr.draw_points(cloud, cam, po)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let t1 = std.perf.now_ns()
+        full_wall_sum += t1 - t0
+        full_gpu_sum += hdr.gpu_ms_last() + out.gpu_ms_last()
+    }
+    let full_wall_ms = full_wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let full_gpu_ms = full_gpu_sum / BENCH_FRAMES.to_f64()
+    let full_fps = 1000.0 / full_wall_ms
+
+    let ok = post_fps >= MIN_FPS && full_fps >= MIN_FPS
+    out_b("hdr_post post_only hdr=${BENCH_W}x${BENCH_H} msaa=4 bloom=0.55/0.8/0.85 frames=${BENCH_FRAMES} wall_ms avg=${post_wall_ms} gpu_ms avg=${post_gpu_ms} fps=${post_fps} gate_30fps=${post_fps >= MIN_FPS}\n")
+    out_b("hdr_post scene+post hdr=${BENCH_W}x${BENCH_H} msaa=4 tris=${mesh.index_count / 3u64} points=${cloud.count} frames=${BENCH_FRAMES} wall_ms avg=${full_wall_ms} gpu_ms avg=${full_gpu_ms} fps=${full_fps} gate_30fps=${full_fps >= MIN_FPS}\n")
+    cloud.release(ctx)?
+    mesh.release(ctx)?
+    tex.release(ctx)?
+    chain.release(ctx)?
+    out.release()?
+    hdr.release()?
+    ok
+}
+
 priv fn bench_run() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
     out_b("gpu3d bench (release) — offscreen headless Metal, target 1280x880\n")
     let ctx = GpuContext.new()?
@@ -278,8 +364,9 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuErr
     let ok200 = bench_points(ctx, 200_000u64)?
     let ok280 = bench_points(ctx, 280_000u64)?
     let okmesh = bench_mesh(ctx)?
+    let okhdr = bench_hdr_post(ctx)?
     ctx.drop()
-    if ok200 && ok280 && okmesh {
+    if ok200 && ok280 && okmesh && okhdr {
         out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
         0u8
     } else {
