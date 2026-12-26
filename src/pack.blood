@@ -1,0 +1,269 @@
+/// Pure packing, affine-quad and colour math for gpu3d. No GPU, no services:
+/// every function here is total and testable without Metal.
+namespace gpu3d
+
+/// Floats per packed point in the GPU point buffer.
+pub const POINT_FLOATS: u64 = 8
+/// Floats per packed mesh vertex in the GPU vertex buffer.
+pub const MESH_VERTEX_FLOATS: u64 = 8
+/// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`).
+pub const MESH_UNIFORM_FLOATS: u64 = 68
+
+/// Packs `n` points into `8n` floats: `[x, y, z, r, g, b, a, size]` per point.
+///
+/// `positions` is `3n` floats `(x, y, z)`, `colors` is `4n` floats
+/// `(linear r, g, b, straight alpha)`, `sizes` is `n` floats (quad diameter in
+/// pixels at `size_scale` 1) and `alphas` is `n` floats. Returns `.None` when
+/// any length disagrees with `n` or when `n == 0`.
+pub fn pack_points(positions: [f32], colors: [f32], sizes: [f32], alphas: [f32]) -> Option<Vec<f32>> {
+    let n = sizes.len()
+    if n == 0u64 || positions.len() != n * 3u64 || colors.len() != n * 4u64 || alphas.len() != n {
+        return .None
+    }
+    let out = Vec.with_capacity<f32>(n * POINT_FLOATS)
+    for i in 0..n {
+        out.push(positions[i * 3u64])
+        out.push(positions[i * 3u64 + 1u64])
+        out.push(positions[i * 3u64 + 2u64])
+        out.push(colors[i * 4u64])
+        out.push(colors[i * 4u64 + 1u64])
+        out.push(colors[i * 4u64 + 2u64])
+        out.push(colors[i * 4u64 + 3u64])
+        out.push(sizes[i])
+    }
+    .Some(out)
+}
+
+/// Packs `n` points with one shared size and alpha.
+///
+/// `positions` is `3n` floats `(x, y, z)`, `colors` is `3n` floats
+/// `(linear r, g, b)`; every point gets `alpha` and `size`. Returns `.None`
+/// when the lengths disagree or `n == 0`.
+pub fn pack_points_uniform(positions: [f32], colors: [f32], size: f32, alpha: f32) -> Option<Vec<f32>> {
+    let n = positions.len() / 3u64
+    if n == 0u64 || positions.len() != n * 3u64 || colors.len() != n * 3u64 {
+        return .None
+    }
+    let out = Vec.with_capacity<f32>(n * POINT_FLOATS)
+    for i in 0..n {
+        out.push(positions[i * 3u64])
+        out.push(positions[i * 3u64 + 1u64])
+        out.push(positions[i * 3u64 + 2u64])
+        out.push(colors[i * 3u64])
+        out.push(colors[i * 3u64 + 1u64])
+        out.push(colors[i * 3u64 + 2u64])
+        out.push(alpha)
+        out.push(size)
+    }
+    .Some(out)
+}
+
+/// Interleaves `n` mesh vertices into `8n` floats:
+/// `[px, py, pz, nx, ny, nz, u, v]` per vertex.
+///
+/// `positions` and `normals` are `3n` floats each and `uvs` is `2n` floats.
+/// Returns `.None` when a length disagrees or `n == 0`.
+pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32>> {
+    let n = positions.len() / 3u64
+    if n == 0u64 || positions.len() != n * 3u64 || normals.len() != n * 3u64 || uvs.len() != n * 2u64 {
+        return .None
+    }
+    let out = Vec.with_capacity<f32>(n * MESH_VERTEX_FLOATS)
+    for i in 0..n {
+        out.push(positions[i * 3u64])
+        out.push(positions[i * 3u64 + 1u64])
+        out.push(positions[i * 3u64 + 2u64])
+        out.push(normals[i * 3u64])
+        out.push(normals[i * 3u64 + 1u64])
+        out.push(normals[i * 3u64 + 2u64])
+        out.push(uvs[i * 2u64])
+        out.push(uvs[i * 2u64 + 1u64])
+    }
+    .Some(out)
+}
+
+/// Packs the 68-float lit-mesh uniform block (column-major matrices, 16-byte
+/// float4 slots) consumed by the Metal shader:
+///
+/// - floats `0..16`: `model`
+/// - `16..32`: `view_proj`
+/// - `32..48`: `normal_mat` (transpose-inverse of the model's upper-left 3x3)
+/// - `48..52`: `sun_dir.xyz`, `0` (`sun_dir` is the world-space direction
+///   **toward** the sun; the shader normalizes it)
+/// - `52..56`: `sun_color.rgb`, `0`
+/// - `56..60`: `ambient.rgb`, `0`
+/// - `60..64`: `emissive.rgb`, `0`
+/// - `64..68`: `emissive_map_strength`, `alpha`, `0`, `0`
+pub fn mesh_uniform_floats(
+    model: geom.Mat4,
+    view_proj: geom.Mat4,
+    normal_mat: geom.Mat4,
+    sun_dir: geom.Vec3,
+    sun_color: [f32; 3],
+    ambient: [f32; 3],
+    emissive: [f32; 3],
+    emissive_map_strength: f32,
+    alpha: f32,
+) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
+    for i in 0..16u64 {
+        out.push(model.m[i])
+    }
+    for i in 0..16u64 {
+        out.push(view_proj.m[i])
+    }
+    for i in 0..16u64 {
+        out.push(normal_mat.m[i])
+    }
+    out.push(sun_dir.x.to_f32())
+    out.push(sun_dir.y.to_f32())
+    out.push(sun_dir.z.to_f32())
+    out.push(0.0)
+    out.push(sun_color[0])
+    out.push(sun_color[1])
+    out.push(sun_color[2])
+    out.push(0.0)
+    out.push(ambient[0])
+    out.push(ambient[1])
+    out.push(ambient[2])
+    out.push(0.0)
+    out.push(emissive[0])
+    out.push(emissive[1])
+    out.push(emissive[2])
+    out.push(0.0)
+    out.push(emissive_map_strength)
+    out.push(alpha)
+    out.push(0.0)
+    out.push(0.0)
+    out
+}
+
+/// 2x3 affine transform mapping unit-quad coordinates `(u, v)` (top-left `(0, 0)`,
+/// bottom-right `(1, 1)`) to viewport pixel coordinates:
+/// `x = a*u + b*v + tx`, `y = c*u + d*v + ty`.
+@derive(Copy)
+pub struct QuadTransform {
+    /// Horizontal scale / shear of `u`.
+    pub a: f32
+    /// Horizontal shear of `v`.
+    pub b: f32
+    /// Vertical shear of `u`.
+    pub c: f32
+    /// Vertical scale of `v`.
+    pub d: f32
+    /// Pixel x of the `(0, 0)` corner.
+    pub tx: f32
+    /// Pixel y of the `(0, 0)` corner.
+    pub ty: f32
+}
+
+/// Builds a transform from its six coefficients `(a, b, c, d, tx, ty)`.
+pub fn QuadTransform.new(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32) -> QuadTransform {
+    QuadTransform { a: a, b: b, c: c, d: d, tx: tx, ty: ty }
+}
+
+/// The identity transform (unit square at pixel origin).
+pub fn QuadTransform.identity() -> QuadTransform {
+    QuadTransform.new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+}
+
+/// Translation by `(tx, ty)` pixels.
+pub fn QuadTransform.translate(tx: f32, ty: f32) -> QuadTransform {
+    QuadTransform.new(1.0, 0.0, 0.0, 1.0, tx, ty)
+}
+
+/// Axis-aligned transform mapping the unit quad onto the pixel rectangle
+/// `(x, y, w, h)`.
+pub fn QuadTransform.from_rect(x: f32, y: f32, w: f32, h: f32) -> QuadTransform {
+    QuadTransform.new(w, 0.0, 0.0, h, x, y)
+}
+
+/// Counter-clockwise rotation (in a y-down pixel frame the matrix is
+/// `[cos -sin; sin cos]`) about the pixel origin. Compose with `compose` to
+/// rotate about another anchor.
+pub fn QuadTransform.rotate(rad: f32) -> QuadTransform {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    QuadTransform.new(c, -s, s, c, 0.0, 0.0)
+}
+
+/// Composition `outer(inner(u, v))`: applies `inner` first, then `outer`.
+pub fn QuadTransform.compose(outer: QuadTransform, inner: QuadTransform) -> QuadTransform {
+    let a = outer.a * inner.a + outer.b * inner.c
+    let b = outer.a * inner.b + outer.b * inner.d
+    let c = outer.c * inner.a + outer.d * inner.c
+    let d = outer.c * inner.b + outer.d * inner.d
+    let tx = outer.a * inner.tx + outer.b * inner.ty + outer.tx
+    let ty = outer.c * inner.tx + outer.d * inner.ty + outer.ty
+    QuadTransform.new(a, b, c, d, tx, ty)
+}
+
+/// Maps unit-quad coordinates `(u, v)` to viewport pixels `(x, y)`.
+pub fn QuadTransform.apply(t: QuadTransform, u: f32, v: f32) -> (f32, f32) {
+    (t.a * u + t.b * v + t.tx, t.c * u + t.d * v + t.ty)
+}
+
+/// Inverse map from viewport pixels `(x, y)` back to unit-quad `(u, v)`.
+/// Returns `.None` when the 2x2 linear part is singular.
+pub fn QuadTransform.inverse(t: QuadTransform, x: f32, y: f32) -> Option<(f32, f32)> {
+    let det = t.a * t.d - t.b * t.c
+    if det == 0.0 || det != det {
+        return .None
+    }
+    let dx = x - t.tx
+    let dy = y - t.ty
+    .Some(((t.d * dx - t.b * dy) / det, (t.a * dy - t.c * dx) / det))
+}
+
+/// Converts a pixel position `(x, y)` (top-left origin, y down) in a `w` by `h`
+/// viewport to Metal/NDC `(x, y)` (x right in `[-1, 1]`, y up in `[-1, 1]`).
+pub fn pixels_to_ndc(x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+    (x / w * 2.0 - 1.0, 1.0 - y / h * 2.0)
+}
+
+/// Corner `(u, v)` of vertex `index` in the affine-quad vertex shader (`0..6`):
+/// two triangles covering the unit quad, top-left `(0, 0)` to bottom-right `(1, 1)`.
+/// Indices `0, 1, 2` give `(0,0), (1,0), (0,1)` and `3, 4, 5` give `(0,1), (1,0), (1,1)`.
+pub fn quad_uv(index: u64) -> (f32, f32) {
+    match index {
+        0u64 => (0.0, 0.0)
+        1u64 => (1.0, 0.0)
+        2u64 => (0.0, 1.0)
+        3u64 => (0.0, 1.0)
+        4u64 => (1.0, 0.0)
+        5u64 => (1.0, 1.0)
+        _ => (0.0, 0.0)
+    }
+}
+
+/// Encodes a linear-light value as an sRGB byte: clamps to `[0, 1]`, maps NaN
+/// to 0, applies the piecewise sRGB transfer curve and rounds to nearest.
+/// Matches what a `*_sRGB` Metal render target stores for a shader output of `v`.
+pub fn srgb8_from_linear(v: f32) -> u8 {
+    if v != v {
+        return 0u8
+    }
+    let c = if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+    let enc = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+    let scaled = enc * 255.0 + 0.5
+    if scaled <= 0.0 {
+        0u8
+    } else if scaled >= 255.0 {
+        255u8
+    } else {
+        scaled.to_u8()
+    }
+}
+
+/// Decodes one sRGB byte (0..255) to linear light (0..1): the inverse of the
+/// sRGB transfer curve, so sampling an `RGBA8Unorm_sRGB` texture holding byte
+/// `b` yields this linear value. `srgb8_from_linear(linear_from_srgb8(b)) == b`
+/// for every byte `b`.
+pub fn linear_from_srgb8(b: u8) -> f32 {
+    let c = b.to_f32() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}

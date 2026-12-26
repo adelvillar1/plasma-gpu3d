@@ -1,0 +1,17 @@
+/// Release bench gate: 200k and 280k additive points and a ~51k-triangle lit
+/// textured sphere must each hold >= 30 fps wall at 1280x880.
+///
+///   blood test . --release -k "release bench" --show-output
+///
+/// The bench report lines come from `gpu3d.bench()` (src/bench.blood); this
+/// test asserts its exit status (0 = gate passed). It also runs in the default
+/// dev suite, where its timings are not meaningful — only the release run is
+/// the recorded bench (see BENCH.md).
+namespace gpu3d
+
+test "release bench: 200k/280k points and a 51k-triangle textured mesh hold 30 fps" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let status = bench()?
+        assert status == 0u8
+    }
+}

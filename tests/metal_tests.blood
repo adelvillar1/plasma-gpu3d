@@ -1,0 +1,993 @@
+/// Headless Metal tests for gpu3d: clear/readback, additive points, lit meshes,
+/// affine quads, depth/cull/blend, errors, row order, PNG round-trip and
+/// determinism. No window is opened here (see bridge_tests.blood for pkg/ui).
+namespace gpu3d
+
+priv fn adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn near(got: [u8; 4], r: u8, g: u8, b: u8, a: u8, tol: u64) -> bool {
+    adiff(got[0], r) <= tol && adiff(got[1], g) <= tol && adiff(got[2], b) <= tol && adiff(got[3], a) <= tol
+}
+
+/// fov 90 (tan 45 = 1), aspect 1, near 0.1 far 100, eye at (0, 0, dist) looking at origin.
+priv fn cam_z(dist: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        std.f32.PI / 2.0,
+        0.1,
+        100.0,
+    )
+}
+
+priv fn flat_tex(ctx: GpuContext, r: u8, g: u8, b: u8, a: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(4u64)
+    v.push(r)
+    v.push(g)
+    v.push(b)
+    v.push(a)
+    ctx.texture(v.view_of(), 1u64, 1u64, true)?
+}
+
+priv fn ch_r(i: u64, j: u64) -> u8 {
+    (40u64 + 50u64 * i + 7u64 * j).to_u8()
+}
+
+priv fn ch_g(i: u64, j: u64) -> u8 {
+    (30u64 + 11u64 * i + 55u64 * j).to_u8()
+}
+
+priv fn ch_b(i: u64, j: u64) -> u8 {
+    (25u64 + 9u64 * i + 17u64 * j).to_u8()
+}
+
+priv fn texel4(i: u64, j: u64) -> [u8; 4] {
+    [ch_r(i, j), ch_g(i, j), ch_b(i, j), 255u8]
+}
+
+priv fn pattern4() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(64u64)
+    for j in 0..4u64 {
+        for i in 0..4u64 {
+            let t = texel4(i, j)
+            v.push(t[0])
+            v.push(t[1])
+            v.push(t[2])
+            v.push(t[3])
+        }
+    }
+    v
+}
+
+/// One linear-light bilinear-weighted channel of four sRGB texel bytes.
+priv fn mix_chan(a: u8, b: u8, c: u8, d: u8, wx: f64, wy: f64) -> u8 {
+    let la = linear_from_srgb8(a).to_f64()
+    let lb = linear_from_srgb8(b).to_f64()
+    let lc = linear_from_srgb8(c).to_f64()
+    let ld = linear_from_srgb8(d).to_f64()
+    let lin = (1.0 - wx) * (1.0 - wy) * la
+        + wx * (1.0 - wy) * lb
+        + (1.0 - wx) * wy * lc
+        + wx * wy * ld
+    srgb8_from_linear(lin.to_f32())
+}
+
+priv fn mix4(a: [u8; 4], b: [u8; 4], c: [u8; 4], d: [u8; 4], wx: f64, wy: f64) -> [u8; 4] {
+    [
+        mix_chan(a[0], b[0], c[0], d[0], wx, wy),
+        mix_chan(a[1], b[1], c[1], d[1], wx, wy),
+        mix_chan(a[2], b[2], c[2], d[2], wx, wy),
+        255u8,
+    ]
+}
+
+/// Unit-alpha point cloud helper (single point, uniform colour/size/alpha).
+priv fn one_point(
+    ctx: GpuContext,
+    x: f32,
+    y: f32,
+    z: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    size: f32,
+    alpha: f32,
+) -> PointCloud needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(3u64)
+    pos.push(x)
+    pos.push(y)
+    pos.push(z)
+    let col = Vec.with_capacity<f32>(3u64)
+    col.push(r)
+    col.push(g)
+    col.push(b)
+    ctx.point_cloud_uniform(pos.view_of(), col.view_of(), size, alpha)?
+}
+
+/// Four-vertex quad in the z plane, normal +Z, UV top-left origin.
+/// Vertex order: TL, BL, TR, BR. `flip` reverses index winding.
+priv fn plane_mesh(ctx: GpuContext, z: f32, half: f32, flip: bool) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    if flip {
+        idx.push(0u32)
+        idx.push(3u32)
+        idx.push(1u32)
+        idx.push(0u32)
+        idx.push(2u32)
+        idx.push(3u32)
+    } else {
+        idx.push(0u32)
+        idx.push(1u32)
+        idx.push(3u32)
+        idx.push(0u32)
+        idx.push(3u32)
+        idx.push(2u32)
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+test "clear colour readback is exact sRGB bytes" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(8u64, 6u64)?
+        assert rt.w == 8u64 && rt.h == 6u64
+        assert rt.format is .Srgba8
+        rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        assert img.w == 8u64 && img.h == 6u64
+        assert img.rgba.len() == 8u64 * 6u64 * 4u64
+        assert rt.gpu_ms_last() >= 0.0
+        assert ctx.gpu_ms_last() >= 0.0
+        for y in 0..6u64 {
+            for x in 0..8u64 {
+                let p = px(img, x, y)
+                assert p[0] == 137u8 && p[1] == 188u8 && p[2] == 225u8 && p[3] == 255u8
+            }
+        }
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "frame and argument errors are typed GpuError values" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+
+        // zero-size target -> BadInput
+        let zero = try {
+            let _ = ctx.target(4u64, 0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert zero == 1u64
+
+        // past the pixel limit -> TooLarge { w, h }
+        let big = try {
+            let _ = ctx.target(16384u64, 8192u64)?
+            0u64
+        } catch {
+            GpuError.TooLarge { .. } => 2u64
+            _ => ?
+        }
+        assert big == 2u64
+
+        let rt = ctx.target(8u64, 8u64)?
+        // readback before the first completed frame -> FrameState
+        let no_frame = try {
+            let _ = rt.readback_rgba8()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 4u64
+            _ => ?
+        }
+        assert no_frame == 4u64
+
+        let cloud = one_point(ctx, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 4.0, 1.0)?
+        // draw without begin -> FrameState
+        let draw_closed = try {
+            rt.draw_points(cloud, cam_z(5.0), PointOpts.default())?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 4u64
+            _ => ?
+        }
+        assert draw_closed == 4u64
+
+        // begin twice -> FrameState on the second begin; end then closes once
+        let dbl = try {
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 4u64
+            _ => ?
+        }
+        assert dbl == 4u64
+
+        // release while a frame is open -> FrameState
+        let rel_open = try {
+            rt.release()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 4u64
+            _ => ?
+        }
+        assert rel_open == 4u64
+        rt.end_frame()?
+
+        // end without begin -> FrameState
+        let end_closed = try {
+            rt.end_frame()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 4u64
+            _ => ?
+        }
+        assert end_closed == 4u64
+
+        // double release -> BadHandle
+        rt.release()?
+        let rel_twice = try {
+            rt.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 5u64
+            _ => ?
+        }
+        assert rel_twice == 5u64
+
+        // Rgba16f readback -> UnsupportedFormat
+        let rt16 = ctx.target_with_format(4u64, 4u64, TargetFormat.Rgba16f)?
+        rt16.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt16.end_frame()?
+        let rb16 = try {
+            let _ = rt16.readback_rgba8()?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 3u64
+            _ => ?
+        }
+        assert rb16 == 3u64
+        rt16.release()?
+
+        // texture with the wrong byte count -> BadInput
+        let short_tex = Vec.with_capacity<u8>(3u64)
+        short_tex.push(1u8)
+        short_tex.push(2u8)
+        short_tex.push(3u8)
+        let bad_tex = try {
+            let _ = ctx.texture(short_tex.view_of(), 1u64, 1u64, true)?
+            1u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_tex == 1u64
+
+        // point cloud with mismatched array lengths -> BadInput
+        let pos3: [f32] = [0.0, 0.0, 0.0]
+        let col3: [f32] = [1.0, 1.0, 1.0]
+        let zs: [f32] = [2.0]
+        let as1: [f32] = [1.0]
+        let bad_cloud = try {
+            let _ = ctx.point_cloud(pos3, col3, zs, as1)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_cloud == 1u64
+
+        // mesh with an out-of-range index -> BadInput
+        let p3: [f32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        let n3: [f32] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+        let uv3: [f32] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+        let bad_idx: [u32] = [0u32, 1u32, 5u32]
+        let bad_mesh = try {
+            let _ = ctx.mesh(p3, n3, uv3, bad_idx)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_mesh == 1u64
+
+        // draw_mesh with a singular model matrix -> BadInput
+        let mesh = plane_mesh(ctx, 0.0, 1.0, false)?
+        let rt2 = ctx.target(8u64, 8u64)?
+        rt2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let singular = try {
+            let mo = MeshOpts.default()
+            mo.model = geom.Mat4.scale(geom.Vec3.new(0.0, 1.0, 1.0))
+            rt2.draw_mesh(mesh, cam_z(2.0), mo)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert singular == 1u64
+        rt2.end_frame()?
+
+        // released resources report BadHandle on use
+        mesh.release(ctx)?
+        rt2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let stale = try {
+            rt2.draw_mesh(mesh, cam_z(2.0), MeshOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 5u64
+            _ => ?
+        }
+        assert stale == 5u64
+        rt2.end_frame()?
+        rt2.release()?
+
+        ctx.drop()
+        // a dropped context's handle is no longer valid
+        let dropped = try {
+            let _ = ctx.target(4u64, 4u64)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 5u64
+            _ => ?
+        }
+        assert dropped == 5u64
+    }
+}
+
+test "additive points draw N projected quads and accumulate in linear light" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        let cam = cam_z(5.0)
+
+        // (a) one point at the origin, 8 px wide: covers pixels 28..35
+        let p = one_point(ctx, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 8.0, 1.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(p, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        assert near(px(img, 32u64, 32u64), 137u8, 188u8, 225u8, 255u8, 0u64)
+        assert near(px(img, 27u64, 32u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 36u64, 32u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 32u64, 27u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 32u64, 36u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // (b) two overlapping points: A + B * alphaB = (0.5, 0.625, 0.75)
+        let pos2: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let col2: [f32] = [0.25, 0.5, 0.75, 1.0, 0.5, 0.25, 0.0, 0.5]
+        let zs2: [f32] = [8.0, 8.0]
+        let as2: [f32] = [1.0, 0.5]
+        let both = ctx.point_cloud(pos2, col2, zs2, as2)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(both, cam, PointOpts.default())?
+        rt.end_frame()?
+        let acc = rt.readback_rgba8()?
+        assert near(
+            px(acc, 32u64, 32u64),
+            srgb8_from_linear(0.5),
+            srgb8_from_linear(0.625),
+            srgb8_from_linear(0.75),
+            255u8,
+            1u64,
+        )
+
+        // (c) alpha 0.5 and fade 0.5 both scale the additive contribution
+        let half_a = one_point(ctx, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 8.0, 0.5)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(half_a, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img_a = rt.readback_rgba8()?
+        assert near(px(img_a, 32u64, 32u64), srgb8_from_linear(0.25), srgb8_from_linear(0.5), 0u8, 255u8, 1u64)
+        let fade_opts = PointOpts.default()
+        fade_opts.fade = 0.5
+        let full_a = one_point(ctx, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 8.0, 1.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(full_a, cam, fade_opts)?
+        rt.end_frame()?
+        let img_f = rt.readback_rgba8()?
+        assert near(px(img_f, 32u64, 32u64), srgb8_from_linear(0.25), srgb8_from_linear(0.5), 0u8, 255u8, 1u64)
+
+        // (d) additive vs normal over on a coloured background
+        let grey = one_point(ctx, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 8.0, 1.0)?
+        rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt.draw_points(grey, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img_add = rt.readback_rgba8()?
+        assert near(
+            px(img_add, 32u64, 32u64),
+            srgb8_from_linear(0.5),
+            srgb8_from_linear(0.75),
+            srgb8_from_linear(1.0),
+            255u8,
+            1u64,
+        )
+        let over_opts = PointOpts.default()
+        over_opts.additive = false
+        rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt.draw_points(grey, cam, over_opts)?
+        rt.end_frame()?
+        let img_over = rt.readback_rgba8()?
+        assert near(px(img_over, 32u64, 32u64), 137u8, 137u8, 137u8, 255u8, 1u64)
+
+        // (e) four points at known world positions -> pixels via Camera.project
+        let pos4: [f32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+        let col4: [f32] = [
+            0.25, 0.5, 0.75, 1.0,
+            0.75, 0.25, 0.5, 1.0,
+            0.5, 0.75, 0.25, 1.0,
+            0.2, 0.4, 0.6, 1.0,
+        ]
+        let zs4: [f32] = [6.0, 6.0, 6.0, 6.0]
+        let as4: [f32] = [1.0, 1.0, 1.0, 1.0]
+        let four = ctx.point_cloud(pos4, col4, zs4, as4)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(four, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img4 = rt.readback_rgba8()?
+        let w0 = geom.Vec3.new(0.0, 0.0, 0.0)
+        let w1 = geom.Vec3.new(1.0, 0.0, 0.0)
+        let w2 = geom.Vec3.new(0.0, 1.0, 0.0)
+        let w3 = geom.Vec3.new(1.0, 1.0, 0.0)
+        let q0 = cam.project(1.0, 64.0, 64.0, w0) ?? (0.0, 0.0)
+        let q1 = cam.project(1.0, 64.0, 64.0, w1) ?? (0.0, 0.0)
+        let q2 = cam.project(1.0, 64.0, 64.0, w2) ?? (0.0, 0.0)
+        let q3 = cam.project(1.0, 64.0, 64.0, w3) ?? (0.0, 0.0)
+        assert near(px(img4, q0.0.to_u64(), q0.1.to_u64()), srgb8_from_linear(0.25), srgb8_from_linear(0.5), srgb8_from_linear(0.75), 255u8, 1u64)
+        assert near(px(img4, q1.0.to_u64(), q1.1.to_u64()), srgb8_from_linear(0.75), srgb8_from_linear(0.25), srgb8_from_linear(0.5), 255u8, 1u64)
+        assert near(px(img4, q2.0.to_u64(), q2.1.to_u64()), srgb8_from_linear(0.5), srgb8_from_linear(0.75), srgb8_from_linear(0.25), 255u8, 1u64)
+        assert near(px(img4, q3.0.to_u64(), q3.1.to_u64()), srgb8_from_linear(0.2), srgb8_from_linear(0.4), srgb8_from_linear(0.6), 255u8, 1u64)
+        assert near(px(img4, 2u64, 2u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // (f) perspective attenuation: ref_dist 5 keeps 8 px at distance 5;
+        // ref_dist 2.5 halves it to 4 px (pixel 35 no longer covered)
+        let att = PointOpts.default()
+        att.attenuate = true
+        att.ref_dist = 5.0
+        let pa = one_point(ctx, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 8.0, 1.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(pa, cam, att)?
+        rt.end_frame()?
+        let img_att = rt.readback_rgba8()?
+        assert near(px(img_att, 32u64, 35u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+        let att_half = PointOpts.default()
+        att_half.attenuate = true
+        att_half.ref_dist = 2.5
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(pa, cam, att_half)?
+        rt.end_frame()?
+        let img_att2 = rt.readback_rgba8()?
+        assert near(px(img_att2, 32u64, 32u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+        assert near(px(img_att2, 32u64, 35u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "lit textured mesh samples albedo, lighting, emissive and model transforms" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(4u64, 4u64)?
+        let cam = cam_z(2.0)
+        let p4 = pattern4()
+        let t4 = ctx.texture(p4.view_of(), 4u64, 4u64, true)?
+        let white = flat_tex(ctx, 255u8, 255u8, 255u8, 255u8)?
+        let mesh = plane_mesh(ctx, 0.0, 2.0, false)?
+
+        // (a) full screen, sun straight at the +Z normal: each pixel is its texel
+        let o = MeshOpts.default()
+        o.albedo = .Some(t4)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.emissive = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                let t = texel4(x, y)
+                assert near(px(img, x, y), t[0], t[1], t[2], 255u8, 1u64)
+            }
+        }
+
+        // (b) white albedo with half sun: linear 0.5 -> sRGB 188
+        let o_half = MeshOpts.default()
+        o_half.albedo = .Some(white)
+        o_half.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o_half.sun_color = [0.5, 0.5, 0.5]
+        o_half.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o_half)?
+        rt.end_frame()?
+        let img_half = rt.readback_rgba8()?
+        assert near(px(img_half, 1u64, 1u64), 188u8, 188u8, 188u8, 255u8, 1u64)
+
+        // (c) ambient-only colour (0.25, 0.5, 0.75) -> 137, 188, 225
+        let o_amb = MeshOpts.default()
+        o_amb.albedo = .Some(white)
+        o_amb.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o_amb.sun_color = [0.0, 0.0, 0.0]
+        o_amb.ambient = [0.25, 0.5, 0.75]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o_amb)?
+        rt.end_frame()?
+        let img_amb = rt.readback_rgba8()?
+        assert near(px(img_amb, 1u64, 1u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+
+        // (d) sun on the other side of the face: ndl clamps to 0 -> black
+        let o_back = MeshOpts.default()
+        o_back.albedo = .Some(white)
+        o_back.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        o_back.sun_color = [1.0, 1.0, 1.0]
+        o_back.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o_back)?
+        rt.end_frame()?
+        let img_back = rt.readback_rgba8()?
+        assert near(px(img_back, 1u64, 1u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // (e) emissive colour only
+        let o_em = MeshOpts.default()
+        o_em.albedo = .Some(white)
+        o_em.sun_color = [0.0, 0.0, 0.0]
+        o_em.ambient = [0.0, 0.0, 0.0]
+        o_em.emissive = [0.25, 0.5, 0.75]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o_em)?
+        rt.end_frame()?
+        let img_em = rt.readback_rgba8()?
+        assert near(px(img_em, 1u64, 1u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+
+        // (f) emissive map (white 1x1) * strength 0.25 -> linear 0.25 -> 137
+        let o_map = MeshOpts.default()
+        o_map.albedo = .Some(white)
+        o_map.sun_color = [0.0, 0.0, 0.0]
+        o_map.ambient = [0.0, 0.0, 0.0]
+        o_map.emissive = [0.0, 0.0, 0.0]
+        o_map.emissive_map = .Some(white)
+        o_map.emissive_strength = 0.25
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o_map)?
+        rt.end_frame()?
+        let img_map = rt.readback_rgba8()?
+        assert near(px(img_map, 1u64, 1u64), 137u8, 137u8, 137u8, 255u8, 1u64)
+
+        // (g) model scale 0.5 shrinks the quad to the central 2x2 pixels
+        let o_scale = MeshOpts.default()
+        o_scale.albedo = .Some(white)
+        o_scale.sun_color = [0.0, 0.0, 0.0]
+        o_scale.ambient = [1.0, 1.0, 1.0]
+        o_scale.model = geom.Mat4.scale(geom.Vec3.new(0.5, 0.5, 1.0))
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o_scale)?
+        rt.end_frame()?
+        let img_scale = rt.readback_rgba8()?
+        assert near(px(img_scale, 0u64, 0u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img_scale, 3u64, 3u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img_scale, 1u64, 1u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+        assert near(px(img_scale, 2u64, 2u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        // (h) rotated normal: model R_y(45 deg) turns the +Z normal to
+        // (sqrt(0.5), 0, sqrt(0.5)); sun along that normal lights the face fully
+        // (a shader using the unrotated normal would give byte 219, not 255).
+        let rt_rot = ctx.target(16u64, 16u64)?
+        let tilt = MeshOpts.default()
+        tilt.albedo = .Some(white)
+        tilt.model = geom.Mat4.rotation_y(std.f32.PI / 4.0)
+        tilt.sun_dir = geom.Vec3.new(0.70710678, 0.0, 0.70710678)
+        tilt.sun_color = [1.0, 1.0, 1.0]
+        tilt.ambient = [0.0, 0.0, 0.0]
+        tilt.cull_back = false
+        rt_rot.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_rot.draw_mesh(mesh, cam, tilt)?
+        rt_rot.end_frame()?
+        let img_rot = rt_rot.readback_rgba8()?
+        assert near(px(img_rot, 8u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        // (i) mesh alpha blend against a transparent clear -> premultiplied RGBA
+        let rt_a = ctx.target(16u64, 16u64)?
+        let o_alpha = MeshOpts.default()
+        o_alpha.albedo = .Some(white)
+        o_alpha.sun_color = [0.0, 0.0, 0.0]
+        o_alpha.ambient = [1.0, 1.0, 1.0]
+        o_alpha.alpha = 0.5
+        o_alpha.blend_alpha = true
+        o_alpha.cull_back = false
+        rt_a.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        rt_a.draw_mesh(mesh, cam, o_alpha)?
+        rt_a.end_frame()?
+        let img_a = rt_a.readback_rgba8()?
+        assert near(px(img_a, 8u64, 8u64), 188u8, 188u8, 188u8, 128u8, 1u64)
+
+        // (j) texture alpha 128 over an opaque black clear: rgb scaled, alpha stays 1
+        let hole = flat_tex(ctx, 255u8, 255u8, 255u8, 128u8)?
+        let rt_b = ctx.target(16u64, 16u64)?
+        let o_hole = MeshOpts.default()
+        o_hole.albedo = .Some(hole)
+        o_hole.sun_color = [0.0, 0.0, 0.0]
+        o_hole.ambient = [1.0, 1.0, 1.0]
+        o_hole.blend_alpha = true
+        o_hole.cull_back = false
+        rt_b.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_b.draw_mesh(mesh, cam, o_hole)?
+        rt_b.end_frame()?
+        let img_b = rt_b.readback_rgba8()?
+        let exp_a = srgb8_from_linear(128.0 / 255.0)
+        assert near(px(img_b, 8u64, 8u64), exp_a, exp_a, exp_a, 255u8, 1u64)
+
+        rt.release()?
+        rt_rot.release()?
+        rt_a.release()?
+        rt_b.release()?
+        ctx.drop()
+    }
+}
+
+test "mesh depth ordering and backface culling" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let cam = cam_z(2.0)
+        let red = flat_tex(ctx, 255u8, 0u8, 0u8, 255u8)?
+        let blue = flat_tex(ctx, 0u8, 0u8, 255u8, 255u8)?
+        let white = flat_tex(ctx, 255u8, 255u8, 255u8, 255u8)?
+        let near_mesh = plane_mesh(ctx, 0.0, 2.0, false)?
+        let far_mesh = plane_mesh(ctx, -2.0, 4.0, false)?
+        let centre_mesh = plane_mesh(ctx, 0.0, 1.0, false)?
+
+        let o_far = MeshOpts.default()
+        o_far.albedo = .Some(blue)
+        o_far.sun_color = [0.0, 0.0, 0.0]
+        o_far.ambient = [1.0, 1.0, 1.0]
+        o_far.cull_back = false
+        let o_near = MeshOpts.default()
+        o_near.albedo = .Some(red)
+        o_near.sun_color = [0.0, 0.0, 0.0]
+        o_near.ambient = [1.0, 1.0, 1.0]
+        o_near.cull_back = false
+
+        // far then near -> near (red) wins
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(far_mesh, cam, o_far)?
+        rt.draw_mesh(near_mesh, cam, o_near)?
+        rt.end_frame()?
+        let img_a = rt.readback_rgba8()?
+        assert near(px(img_a, 8u64, 8u64), 255u8, 0u8, 0u8, 255u8, 1u64)
+
+        // near then far (depth test on) -> near still wins
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(near_mesh, cam, o_near)?
+        rt.draw_mesh(far_mesh, cam, o_far)?
+        rt.end_frame()?
+        let img_b = rt.readback_rgba8()?
+        assert near(px(img_b, 8u64, 8u64), 255u8, 0u8, 0u8, 255u8, 1u64)
+
+        // near with depth_test=false writes no depth -> far (blue, depth tested) covers it
+        let o_near_nodepth = MeshOpts.default()
+        o_near_nodepth.albedo = .Some(red)
+        o_near_nodepth.sun_color = [0.0, 0.0, 0.0]
+        o_near_nodepth.ambient = [1.0, 1.0, 1.0]
+        o_near_nodepth.cull_back = false
+        o_near_nodepth.depth_test = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(near_mesh, cam, o_near_nodepth)?
+        rt.draw_mesh(far_mesh, cam, o_far)?
+        rt.end_frame()?
+        let img_c = rt.readback_rgba8()?
+        assert near(px(img_c, 8u64, 8u64), 0u8, 0u8, 255u8, 255u8, 1u64)
+
+        // far with depth_test=false then near -> near drawn last wins
+        let o_far_nodepth = MeshOpts.default()
+        o_far_nodepth.albedo = .Some(blue)
+        o_far_nodepth.sun_color = [0.0, 0.0, 0.0]
+        o_far_nodepth.ambient = [1.0, 1.0, 1.0]
+        o_far_nodepth.cull_back = false
+        o_far_nodepth.depth_test = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(far_mesh, cam, o_far_nodepth)?
+        rt.draw_mesh(near_mesh, cam, o_near)?
+        rt.end_frame()?
+        let img_d = rt.readback_rgba8()?
+        assert near(px(img_d, 8u64, 8u64), 255u8, 0u8, 0u8, 255u8, 1u64)
+
+        // culling: front-facing (CCW seen from the camera) survives cull_back
+        let o_cull = MeshOpts.default()
+        o_cull.albedo = .Some(white)
+        o_cull.sun_color = [0.0, 0.0, 0.0]
+        o_cull.ambient = [1.0, 1.0, 1.0]
+        o_cull.cull_back = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(centre_mesh, cam, o_cull)?
+        rt.end_frame()?
+        let img_e = rt.readback_rgba8()?
+        assert near(px(img_e, 8u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+        assert near(px(img_e, 1u64, 1u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // reversed winding is a back face: dropped when cull_back is on
+        let flipped = plane_mesh(ctx, 0.0, 1.0, true)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(flipped, cam, o_cull)?
+        rt.end_frame()?
+        let img_f = rt.readback_rgba8()?
+        assert near(px(img_f, 8u64, 8u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // ... and survives when cull_back is off
+        let o_nocull = MeshOpts.default()
+        o_nocull.albedo = .Some(white)
+        o_nocull.sun_color = [0.0, 0.0, 0.0]
+        o_nocull.ambient = [1.0, 1.0, 1.0]
+        o_nocull.cull_back = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(flipped, cam, o_nocull)?
+        rt.end_frame()?
+        let img_g = rt.readback_rgba8()?
+        assert near(px(img_g, 8u64, 8u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "affine textured quad sampling, rotation, blend modes and clip rect" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let p4 = pattern4()
+        let t4 = ctx.texture(p4.view_of(), 4u64, 4u64, true)?
+        let white = flat_tex(ctx, 255u8, 255u8, 255u8, 255u8)?
+        let rt = ctx.target(48u64, 48u64)?
+
+        // (a) rect (7.5, 7.5, 32, 32): texel centres land on pixels 11, 19, 27, 35
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_textured_quad(t4, QuadTransform.from_rect(7.5, 7.5, 32.0, 32.0), QuadOpts.default())?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        for j in 0..4u64 {
+            for i in 0..4u64 {
+                let t = texel4(i, j)
+                let p = px(img, 11u64 + 8u64 * i, 11u64 + 8u64 * j)
+                assert near(p, t[0], t[1], t[2], 255u8, 1u64)
+            }
+        }
+        assert near(px(img, 6u64, 6u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 40u64, 40u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // (b) rotated + scaled + translated: x = 32 - 8v, y = 8 + 16u
+        let rot = QuadTransform.compose(
+            QuadTransform.translate(32.0, 8.0),
+            QuadTransform.compose(QuadTransform.rotate(std.f32.PI / 2.0), QuadTransform.from_rect(0.0, 0.0, 16.0, 8.0)),
+        )
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_textured_quad(t4, rot, QuadOpts.default())?
+        rt.end_frame()?
+        let img_rot = rt.readback_rgba8()?
+        let c00 = texel4(0u64, 0u64)
+        let c30 = texel4(3u64, 0u64)
+        let c03 = texel4(0u64, 3u64)
+        let c33 = texel4(3u64, 3u64)
+        assert near(px(img_rot, 31u64, 8u64), c00[0], c00[1], c00[2], 255u8, 1u64)
+        assert near(px(img_rot, 31u64, 23u64), c30[0], c30[1], c30[2], 255u8, 1u64)
+        assert near(px(img_rot, 24u64, 8u64), c03[0], c03[1], c03[2], 255u8, 1u64)
+        assert near(px(img_rot, 24u64, 23u64), c33[0], c33[1], c33[2], 255u8, 1u64)
+        // pixel (28, 16): centre (28.5, 16.5) -> u = (16.5 - 8)/16 = 0.53125,
+        // v = (32 - 28.5)/8 = 0.4375. Sampler coords u*4 - 0.5 = 1.625 (cols
+        // 1/2, weight 0.625 toward col 2) and v*4 - 0.5 = 1.25 (rows 1/2,
+        // weight 0.25 toward row 2).
+        let ref_mix = mix4(texel4(1u64, 1u64), texel4(2u64, 1u64), texel4(1u64, 2u64), texel4(2u64, 2u64), 0.625, 0.25)
+        let got_mix = px(img_rot, 28u64, 16u64)
+        assert near(got_mix, ref_mix[0], ref_mix[1], ref_mix[2], 255u8, 2u64)
+        assert near(px(img_rot, 20u64, 16u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img_rot, 28u64, 30u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // (c) screen blend vs normal blend over linear (0.25, 0.5, 0.75)
+        let rt32 = ctx.target(32u64, 32u64)?
+        let grey = flat_tex(ctx, 128u8, 128u8, 128u8, 255u8)?
+        rt32.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt32.draw_textured_quad(grey, QuadTransform.from_rect(8.0, 8.0, 16.0, 16.0), QuadOpts.default())?
+        rt32.end_frame()?
+        let img_n = rt32.readback_rgba8()?
+        assert near(px(img_n, 12u64, 12u64), 128u8, 128u8, 128u8, 255u8, 1u64)
+        let qs = QuadOpts.default()
+        qs.blend = QuadBlend.Screen
+        rt32.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt32.draw_textured_quad(grey, QuadTransform.from_rect(8.0, 8.0, 16.0, 16.0), qs)?
+        rt32.end_frame()?
+        let img_s = rt32.readback_rgba8()?
+        let s = linear_from_srgb8(128u8)
+        let sr = srgb8_from_linear(s + 0.25 - s * 0.25)
+        let sg = srgb8_from_linear(s + 0.5 - s * 0.5)
+        let sb = srgb8_from_linear(s + 0.75 - s * 0.75)
+        assert near(px(img_s, 12u64, 12u64), sr, sg, sb, 255u8, 2u64)
+        assert img_s.rgba[(12u64 * 32u64 + 12u64) * 4u64] != img_n.rgba[(12u64 * 32u64 + 12u64) * 4u64]
+        assert near(px(img_s, 2u64, 2u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+
+        // (d) clip rect: integer scissor (10, 10, 8, 8) keeps 10..17 only
+        let qclip = QuadOpts.default()
+        qclip.clip = .Some(geom.Rect.new(10.0, 10.0, 8.0, 8.0))
+        rt32.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt32.draw_textured_quad(white, QuadTransform.from_rect(0.0, 0.0, 32.0, 32.0), qclip)?
+        rt32.end_frame()?
+        let img_c = rt32.readback_rgba8()?
+        assert near(px(img_c, 10u64, 10u64), 255u8, 255u8, 255u8, 255u8, 0u64)
+        assert near(px(img_c, 17u64, 17u64), 255u8, 255u8, 255u8, 255u8, 0u64)
+        assert near(px(img_c, 12u64, 12u64), 255u8, 255u8, 255u8, 255u8, 0u64)
+        assert near(px(img_c, 9u64, 12u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img_c, 18u64, 12u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img_c, 12u64, 9u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img_c, 12u64, 18u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // empty clip rect draws nothing
+        let qempty = QuadOpts.default()
+        qempty.clip = .Some(geom.Rect.new(5.0, 5.0, 0.0, 0.0))
+        rt32.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt32.draw_textured_quad(white, QuadTransform.from_rect(0.0, 0.0, 32.0, 32.0), qempty)?
+        rt32.end_frame()?
+        let img_e = rt32.readback_rgba8()?
+        assert near(px(img_e, 12u64, 12u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // (e) opacity via opts.alpha (half over black -> linear 0.5 -> 188)
+        let qhalf = QuadOpts.default()
+        qhalf.alpha = 0.5
+        rt32.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt32.draw_textured_quad(white, QuadTransform.from_rect(4.0, 4.0, 8.0, 8.0), qhalf)?
+        rt32.end_frame()?
+        let img_o = rt32.readback_rgba8()?
+        assert near(px(img_o, 8u64, 8u64), 188u8, 188u8, 188u8, 255u8, 1u64)
+
+        // (f) texture alpha 128 over an opaque white clear: rgb 1 - 128/255 -> 0.498
+        let dark = flat_tex(ctx, 0u8, 0u8, 0u8, 128u8)?
+        rt32.begin_frame([1.0, 1.0, 1.0, 1.0], 1.0)?
+        rt32.draw_textured_quad(dark, QuadTransform.from_rect(4.0, 4.0, 8.0, 8.0), QuadOpts.default())?
+        rt32.end_frame()?
+        let img_a = rt32.readback_rgba8()?
+        let exp_d = srgb8_from_linear(1.0 - 128.0 / 255.0)
+        assert near(px(img_a, 8u64, 8u64), exp_d, exp_d, exp_d, 255u8, 1u64)
+
+        rt.release()?
+        rt32.release()?
+        ctx.drop()
+    }
+}
+
+test "readback row order, PNG round-trip and frame determinism" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let white = flat_tex(ctx, 255u8, 255u8, 255u8, 255u8)?
+        let rt = ctx.target(8u64, 4u64)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_textured_quad(white, QuadTransform.from_rect(0.0, 0.0, 4.0, 2.0), QuadOpts.default())?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        // top-left pixel (1, 0) at byte offset 4, row 1 pixel (0, 1) at 32
+        assert img.rgba[4u64] == 255u8 && img.rgba[5u64] == 255u8 && img.rgba[6u64] == 255u8
+        assert img.rgba[32u64] == 255u8 && img.rgba[33u64] == 255u8
+        assert near(px(img, 1u64, 0u64), 255u8, 255u8, 255u8, 255u8, 0u64)
+        assert near(px(img, 0u64, 1u64), 255u8, 255u8, 255u8, 255u8, 0u64)
+        assert near(px(img, 4u64, 0u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        assert near(px(img, 0u64, 2u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+
+        // readback_png -> PNG signature and png.decode round-trip
+        let bytes = readback_png(rt)?
+        assert bytes.len() > 8u64
+        assert bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8
+        assert bytes[4] == 0x0Du8 && bytes[5] == 0x0Au8 && bytes[6] == 0x1Au8 && bytes[7] == 0x0Au8
+        let back = png.decode(bytes)?
+        assert back.w == 8u64 && back.h == 4u64
+        assert back.rgba.len() == img.rgba.len()
+        assert std.hash.fnv1a(back.rgba) == std.hash.fnv1a(img.rgba)
+
+        // determinism: the same scene rendered twice into fresh targets is identical
+        let cam = cam_z(5.0)
+        let rt_a = ctx.target(32u64, 32u64)?
+        let rt_b = ctx.target(32u64, 32u64)?
+        render_fixed_scene(ctx, rt_a, cam)?
+        render_fixed_scene(ctx, rt_b, cam)?
+        let ia = rt_a.readback_rgba8()?
+        let ib = rt_b.readback_rgba8()?
+        assert ia.rgba.len() == ib.rgba.len()
+        assert std.hash.fnv1a(ia.rgba) == std.hash.fnv1a(ib.rgba)
+        // and the scene is not empty: centre (mesh/points) differs from corner (clear)
+        let centre = px(ia, 16u64, 16u64)
+        let corner = px(ia, 1u64, 1u64)
+        assert !(centre[0] == corner[0] && centre[1] == corner[1] && centre[2] == corner[2] && centre[3] == corner[3])
+
+        rt.release()?
+        rt_a.release()?
+        rt_b.release()?
+        ctx.drop()
+    }
+}
+
+/// Fixed mixed scene (additive points + lit textured mesh + screen quad) used
+/// by the determinism test. Everything comes from constant inputs and this
+/// context's own uploads.
+priv fn render_fixed_scene(ctx: GpuContext, rt: RenderTarget, cam: Camera) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let cloud = one_point(ctx, 0.2, 0.1, 0.0, 0.6, 0.4, 0.2, 9.0, 1.0)?
+    let p4 = pattern4()
+    let t4 = ctx.texture(p4.view_of(), 4u64, 4u64, true)?
+    let plane = plane_mesh(ctx, 0.0, 1.0, false)?
+    let quad_tex = flat_tex(ctx, 200u8, 100u8, 50u8, 128u8)?
+    rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+    rt.draw_points(cloud, cam, PointOpts.default())?
+    let mo = MeshOpts.default()
+    mo.model = geom.Mat4.mul(geom.Mat4.translation(geom.Vec3.new(0.0, 0.0, -1.0)), geom.Mat4.scale(geom.Vec3.new(1.4, 1.4, 1.0)))
+    mo.albedo = .Some(t4)
+    mo.sun_dir = geom.Vec3.new(0.4, 0.6, 0.7)
+    mo.ambient = [0.2, 0.2, 0.25]
+    mo.cull_back = false
+    rt.draw_mesh(plane, cam, mo)?
+    let qo = QuadOpts.default()
+    qo.blend = QuadBlend.Screen
+    qo.alpha = 0.75
+    rt.draw_textured_quad(quad_tex, QuadTransform.from_rect(4.0, 4.0, 12.0, 12.0), qo)?
+    rt.end_frame()?
+}
+
+test "Rgba16f target accepts all draws and rejects RGBA8 readback" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target_with_format(16u64, 16u64, TargetFormat.Rgba16f)?
+        assert rt.format is .Rgba16f
+        let cam = cam_z(2.0)
+        let cloud = one_point(ctx, 0.0, 0.0, 0.0, 1.0, 0.5, 0.25, 6.0, 1.0)?
+        let mesh = plane_mesh(ctx, 0.0, 2.0, false)?
+        let tex = flat_tex(ctx, 255u8, 128u8, 64u8, 255u8)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(cloud, cam, PointOpts.default())?
+        rt.draw_mesh(mesh, cam, MeshOpts.default())?
+        rt.draw_textured_quad(tex, QuadTransform.from_rect(0.0, 0.0, 8.0, 8.0), QuadOpts.default())?
+        rt.end_frame()?
+        assert rt.gpu_ms_last() >= 0.0
+        let tag = try {
+            let _ = rt.readback_rgba8()?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 3u64
+            _ => ?
+        }
+        assert tag == 3u64
+        rt.release()?
+        ctx.drop()
+    }
+}

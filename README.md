@@ -1,0 +1,468 @@
+# gpu3d
+
+Use when a Blood program on macOS wants **Metal-backed 3D rendering without a
+window framework**: offscreen render targets, additive/lit point clouds, lit
+textured meshes, affine textured quads (normal or screen blend), pixel
+readback to PNG, and an optional bridge that presents a target's texture
+inside a `pkg/ui` window.
+
+Status: **v0.1.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
+Blood handles; pure camera/packing/transform math lives in separate,
+service-free modules.
+
+- Bench numbers: [BENCH.md](BENCH.md) — 200k points 2.2–2.8 ms/frame (356–451
+  fps wall), 280k points 2.9–3.2 ms/frame (313–339 fps wall), 51,200-triangle
+  textured sphere 0.31–0.37 ms/frame (2.7–3.2k fps wall) at 1280×880 on Apple
+  M4. Gate: ≥ 30 fps.
+- Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
+
+## Consumer requirements (FFI + providers)
+
+`gpu3d` ships C/ObjC code, so its consumers opt in:
+
+```blood
+// consumer package.blood
+Package {
+    ...
+    deps: [
+        Dep { name: "gpu3d", allow_ffi: true }            // plus "geom", "png", ... as used
+        // for ui_bridge / golden captures also: ui (.Blood, allow_ffi, allow_callbacks), golden
+    ]
+    ffi: Ffi { symbols: ["gpu3d_*"] }
+}
+```
+
+App/test roots that touch the GPU list the extern services in `provide`:
+
+```blood
+provide { std.sys.Host, gpu3d.GpuMetal } { ... }                     // offscreen only
+provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal } { ... }   // + ui_bridge
+```
+
+- Every GPU function in the API declares `needs { gpu3d.GpuMetal }`.
+- `ui_bridge.blood` additionally declares `needs { ui.WindowHost, ui.MacUnsafeHost }`
+  (the verified grant recipe; no workspace `Grant` is needed — the app root
+  provides `ui.MacUnsafeHost` alongside `ui.WindowHost`). The `ui` dep needs
+  `allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"]`.
+- Pure modules (`camera.blood`, `pack.blood`) have **no** `needs` — they compile
+  and test without Metal, and `grep -rn "needs" src/camera.blood src/pack.blood`
+  is empty.
+
+## API
+
+All items live in `namespace gpu3d`. Handles (`GpuContext`, `RenderTarget`,
+`PointCloud`, `Mesh`, `Texture`) are small values; the context owns the Metal
+objects.
+
+### Context, targets, frames (`src/context.blood`, `src/metal_ffi.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `GpuContext.new() -> GpuContext fails { GpuError }` | Create a Metal context (`MTLCreateSystemDefaultDevice()` + command queue). No shader compile until first draw. |
+| `GpuContext.drop(mut ctx: GpuContext)` | Release the context and all objects still in it. |
+| `GpuContext.target(ctx, w: u64, h: u64) -> RenderTarget fails { GpuError }` | `RGBA8Unorm_sRGB` colour target + `Depth32Float` depth. `.BadInput` for zero size, `.TooLarge { w, h }` past limits. |
+| `GpuContext.target_with_format(ctx, w, h, format: TargetFormat) -> RenderTarget fails { GpuError }` | Same with `TargetFormat.Srgba8` or `TargetFormat.Rgba16f` (linear half-float, reserved for future bloom/tonemap). |
+| `RenderTarget.release(rt) fails { GpuError }` | Free the target textures (fails `.FrameState` while a frame is open, `.BadHandle` on double release). |
+| `RenderTarget.begin_frame(rt, clear: [f32; 4], clear_depth: f32) fails { GpuError }` | Clear colour (linear RGBA) and depth (1.0 = far) and open the frame. |
+| `RenderTarget.end_frame(rt) fails { GpuError }` | Close the encoder, commit one command buffer, **wait until the GPU completes**, record GPU time. |
+| `RenderTarget.gpu_ms_last(rt) -> f64` | GPU time of the last completed frame (ms) from `MTLCommandBuffer.GPUStartTime`/`GPUEndTime` (0.0 when unavailable). |
+| `GpuContext.gpu_ms_last(ctx) -> f64` | Same value at context level. |
+| `RenderTarget.texture_ptr(rt) -> u64` | Raw `MTLTexture` pointer for the presentation bridge; 0 for a bad handle. |
+| `TargetFormat { Srgba8, Rgba16f }` | Target colour formats. |
+| `GpuError` | Typed failures: `NoDevice`, `BadInput`, `TooLarge { w, h }`, `OutOfMemory`, `BadHandle`, `UnsupportedFormat`, `ShaderCompile`, `Pipeline`, `ReadbackFailed`, `FrameState`, `GpuFailure`. |
+| `MAX_TARGET_DIM: u64 = 16384`, `MAX_TARGET_PIXELS: u64 = 67_108_864`, `MAX_POINTS: u64 = 20_000_000` | Limits (see Limits). |
+
+### Buffers and textures (`src/buffers.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `GpuContext.point_cloud(ctx, positions: [f32], colors: [f32], sizes: [f32], alphas: [f32]) -> PointCloud fails { GpuError }` | Upload `n` points: `positions` = `3n` `(x,y,z)`, `colors` = `4n` linear `(r,g,b,a)` straight alpha, `sizes` = `n` pixel diameters, `alphas` = `n`. |
+| `GpuContext.point_cloud_uniform(ctx, positions: [f32], colors: [f32], size: f32, alpha: f32) -> PointCloud fails { GpuError }` | Same with shared size/alpha; `colors` = `3n` linear RGB. |
+| `PointCloud.release(cloud, ctx) fails { GpuError }` | Free the point buffer. |
+| `GpuContext.mesh(ctx, positions: [f32], normals: [f32], uvs: [f32], indices: [u32]) -> Mesh fails { GpuError }` | Upload an indexed triangle mesh: `positions`/`normals` `3n`, `uvs` `2n`, `indices` non-empty multiple of 3, all `< n`. |
+| `Mesh.release(mesh, ctx) fails { GpuError }` | Free vertex + index buffers. |
+| `GpuContext.texture(ctx, rgba: [u8], w: u64, h: u64, srgb: bool) -> Texture fails { GpuError }` | Upload row-major RGBA8 (`w*h*4` bytes) as 2D texture. `srgb = true` → `RGBA8Unorm_sRGB` (samples decode to linear); `false` → `RGBA8Unorm` (raw). |
+| `GpuContext.texture_from_png(ctx, img: png.Image, srgb: bool) -> Texture fails { GpuError }` | Upload a decoded RGBA8 image. |
+| `Texture.release(tex, ctx) fails { GpuError }` | Free the texture. |
+| `PointCloud { id, count }`, `Mesh { id, vertex_count, index_count }`, `Texture { id, w, h, srgb }` | Handle structs (`@derive(Copy, Eq, Show)`). |
+
+### Camera and orbit (pure; `src/camera.blood`)
+
+Right-handed, Y up, Metal clip space (NDC x/y in `[-1, 1]`, z in `[0, 1]`,
+near → 0, far → 1) via `geom.Mat4.look_at` + `geom.Mat4.perspective`. No
+services, no allocation.
+
+| Signature | Meaning |
+| --- | --- |
+| `Orbit { yaw, pitch, dist, target }` (`@derive(Copy)`) | Orbit state: radians, distance, `geom.Vec3` target. `yaw = 0, pitch = 0` puts the eye at `target + (0,0,dist)`; positive `yaw` swings toward +X, positive `pitch` raises toward +Y. |
+| `Orbit.new(yaw, pitch, dist, target) -> Orbit`, `Orbit.default() -> Orbit` | Constructors (default: yaw 0, pitch 0.35, dist 4, origin). |
+| `Orbit.eye(o) -> geom.Vec3` | Eye position `target + dist*(cos(pitch)sin(yaw), sin(pitch), cos(pitch)cos(yaw))`; pitch clamped to ±`MAX_PITCH_RAD` (1.5 rad), dist at least 0.001, NaN angles → 0. |
+| `Camera { eye, target, up, fov_y_rad, near, far }` | Perspective camera. |
+| `Camera.new(eye, target, up, fov_y_rad, near, far) -> Camera` | Struct constructor. |
+| `orbit_camera(o: Orbit, fov_y_rad, near, far) -> Camera` | Camera from an orbit (up `(0,1,0)`). |
+| `Camera.view(cam) -> geom.Mat4` | `look_at(eye, target, up)`. |
+| `Camera.projection(cam, aspect: f32) -> geom.Mat4` | Metal-convention `perspective`. |
+| `Camera.view_projection(cam, aspect: f32) -> geom.Mat4` | `projection * view`. |
+| `Camera.project(cam, aspect, w, h, p: geom.Vec3) -> Option<(f32, f32)>` | World point → viewport pixels `(x, y)` (top-left origin, y down). `.None` when behind the eye or non-finite. |
+| `Camera.screen_ray(cam, px, py, w, h) -> (geom.Vec3, geom.Vec3)` | Picking ray `(origin = eye, unit direction)` through a pixel. |
+| `MAX_PITCH_RAD: f32 = 1.5` | Orbit pitch clamp. |
+
+### Drawing (`src/draw.blood`)
+
+Draw calls encode into the frame opened by `rt.begin_frame` and require
+`rt.end_frame`. Draw order is submission order.
+
+| Signature | Meaning |
+| --- | --- |
+| `PointOpts { additive, size_scale, fade, attenuate, ref_dist }`, `PointOpts.default()` | Defaults: additive true, size_scale 1, fade 1, attenuate false, ref_dist 1. |
+| `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. Colour `rgb`, alpha `a * fade`. Additive: `rgb*(a*fade) + dst`; non-additive: straight-alpha over. No depth test/write. |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, emissive_strength, alpha, blend_alpha, cull_back, depth_test }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true. |
+| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `albedo.rgb * (ambient + sun_color * max(dot(N, sun_dir), 0)) + emissive + emissive_map.rgb * emissive_strength`, alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
+| `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
+| `QuadOpts { alpha, blend, clip: Option<geom.Rect> }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip. |
+| `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. |
+
+### Packing, quad transforms, colour helpers (pure; `src/pack.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; `.None` on length mismatch or `n == 0`. |
+| `pack_points_uniform(positions, colors, size, alpha) -> Option<Vec<f32>>` | Same with `colors` = `3n` and shared size/alpha. |
+| `pack_mesh(positions, normals, uvs) -> Option<Vec<f32>>` | `8n` floats `[px,py,pz, nx,ny,nz, u,v]`. |
+| `mesh_uniform_floats(model, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, emissive_map_strength, alpha) -> Vec<f32>` | The 68-float lit-mesh uniform block (layout documented on the function). |
+| `QuadTransform { a, b, c, d, tx, ty }` (`@derive(Copy)`) | 2×3 affine map from unit-quad `(u,v)` to viewport pixels. |
+| `QuadTransform.new(a,b,c,d,tx,ty)`, `.identity()`, `.translate(tx,ty)`, `.from_rect(x,y,w,h)`, `.rotate(rad)`, `.compose(outer, inner)` | Constructors and composition (`outer(inner(u,v))`). |
+| `QuadTransform.apply(t, u, v) -> (f32, f32)`, `.inverse(t, x, y) -> Option<(f32, f32)>` | Forward map, and pixel → unit-quad inverse (`.None` when singular). |
+| `pixels_to_ndc(x, y, w, h) -> (f32, f32)` | Pixel → Metal NDC (y flips). |
+| `quad_uv(index: u64) -> (f32, f32)` | Corner UVs of the quad's six vertices (`(0,0),(1,0),(0,1)` and `(0,1),(1,0),(1,1)`). |
+| `srgb8_from_linear(v: f32) -> u8` | Linear light → sRGB byte (clamped, NaN → 0, rounded). |
+| `linear_from_srgb8(b: u8) -> f32` | sRGB byte → linear light (exact inverse at byte granularity). |
+| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 68` | Packing constants. |
+
+### Readback (`src/readback.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `RenderTarget.readback_rgba8(rt) -> png.Image fails { GpuError }` | Read back an `Srgba8` target: `png.Image { w, h, rgba }` tightly packed row-major top-to-bottom (`w*h*4` bytes), sRGB-encoded as stored. `.UnsupportedFormat` for `Rgba16f`, `.FrameState` while open / before the first completed frame. |
+| `readback_png(rt) -> Vec<u8> fails { GpuError }` | `readback_rgba8` + `png.encode` (deterministic PNG bytes: filter 0, one IDAT). |
+| `readback_image(rt) -> png.Image fails { GpuError }` | Convenience alias for `rt.readback_rgba8()`. |
+
+### Presentation bridge (`src/ui_bridge.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `image_id(slot: ui.ExternalSlot) -> ui.ImageId` | `ui.ImageId.external(slot)` — pass to `View.image(key, size, id)`. |
+| `present_to_window(ctx, mut window, rt, slot, premultiplied: bool) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost } fails { GpuError }` | Bind `rt`'s colour texture to `window`'s external image `slot` via `ui.Window.bind_external(..., .MetalTexture, ptr, premultiplied)`. Fails `.UnsupportedFormat` for `Rgba16f` targets, `.BadHandle` for a stale target. |
+| `unbind_window(mut window, slot) needs { ui.WindowHost }` | `ui.Window.clear_external` — pkg/ui drops its retain; the context still owns the texture. |
+
+### Bench (`src/bench.blood`, `tests/bench_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere at 1280×880 for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
+
+## Colour-space and format contract (verified end to end)
+
+- **Pipeline is linear.** Shader math, clear values, point colours, `sun_color`,
+  `ambient`, `emissive`, `QuadTransform` opacity and `alpha` are **linear**
+  light. Vertex/instance colours in the packed buffers are linear RGB with
+  straight alpha.
+- **`Srgba8` targets:** `MTLPixelFormatRGBA8Unorm_sRGB` (`MTLTextureUsageShaderRead | RenderTarget`,
+  shared storage, 2D) + a private `Depth32Float`. Shader output and `clear`
+  values are linear; Metal encodes to sRGB on store (blending happens in
+  linear light). `readback_rgba8` returns the stored sRGB bytes: a clear of
+  `(0.25, 0.5, 0.75, 1.0)` reads back **exactly** `(137, 188, 225, 255)`;
+  additive sums accumulate in linear light before encoding (tests pin
+  `0.25+0.5*0.5 → 0.5` etc. with `srgb8_from_linear`).
+- **`Rgba16f` targets:** `MTLPixelFormatRGBA16Float`, linear half-float values,
+  no sRGB encode; usable for all draws (pipelines build for both formats), but
+  **no RGBA8 readback** and **no external presentation** in v0.1
+  (`.UnsupportedFormat`).
+- **Textures:** `srgb = true` uploads `RGBA8Unorm_sRGB` → sampling returns
+  linear light. Albedo, emissive maps and UI art are sRGB textures;
+  `srgb = false` uploads `RGBA8Unorm` raw (masks/linear data). A lit mesh with
+  `sun_color = ambient = white` and a full-facing normal therefore reproduces
+  the source sRGB texel bytes through sample→light→store (tests pin all 16
+  texels of a 4×4 texture to ±1).
+- **Alpha:** texture alpha and point alpha are straight (0..1 = a/255 for
+  bytes). Additive points add `rgb * (alpha * fade)` and accumulate alpha with
+  factor one (with an opaque clear the target alpha stays 1). Normal-over
+  blends (`draw_mesh` with `blend_alpha`, `draw_quad` with `QuadBlend.Normal`)
+  use RGB `srcAlpha, oneMinusSrcAlpha` and alpha `one, oneMinusSrcAlpha` →
+  **the target stores premultiplied alpha**. `Screen` quads multiply the
+  fragment RGB by `alpha` and blend RGB with `oneMinusDestinationColor, one`.
+- **External presentation (`premultiplied` flag):** pkg/ui's image shader
+  samples the bound `MTLTexture` as linear and either multiplies by alpha
+  (`premultiplied = false`, straight texels) or not (`premultiplied = true`,
+  premultiplied texels). Bind with `true` when the frame holds premultiplied
+  alpha (e.g. `blend_alpha`/normal-over draws over a transparent clear), with
+  `false` when the frame is opaque (clear alpha 1.0) or holds straight-alpha
+  content. **Opaque frames give identical results for both flags.** Verified
+  with a half-alpha target: clear `(0.75, 0.25, 0.5, 0.5)` → `capture_png`
+  `(225, 137, 189, 128)` with `false`, `(255, 187, 255, 128)` with `true`
+  (`tests/fixtures/bridge_alpha_straight.png`, `bridge_alpha_premul.png`).
+- **sRGB blending caveat:** Metal performs blending in linear light for
+  `*_sRGB` targets (matches WebGL's sRGB framebuffer behaviour and Three.js
+  additive/screen math up to 8-bit rounding). Tests assert blended/textured
+  pixels with tolerance 1–2; unblended clear bytes are exact.
+
+## Coordinates, winding and sizes
+
+- View space looks down **-Z**, +X right, +Y up (`geom.Mat4.look_at`);
+  projection is Metal clip space (z 0..1).
+- Viewport pixels: top-left origin, +Y down (`Camera.project`,
+  `Camera.screen_ray`, `QuadTransform`, `Rect` clips). Texture UV `(0,0)` is
+  the top-left texel. Target row 0 in `readback_rgba8` is the top row.
+- **Mesh winding:** front faces are **counter-clockwise in world space as seen
+  from the camera** (right-handed; equivalently CCW in Metal NDC with +Y up).
+  The bridge sets `MTLWindingCounterClockwise`; `cull_back = true` drops
+  clockwise (back) faces. A mirrored model matrix (negative determinant) flips
+  the facing; disable `cull_back` or fix the model.
+- **Point size:** `size` is the full quad edge length in pixels at
+  `size_scale = 1`; the quad is `size * size_scale` pixels wide and tall,
+  centred on the projected point. `attenuate` multiplies it by
+  `ref_dist / clip_w` (clip `w` = distance along the view axis, clamped at
+  `1e-4`), so a point at distance `ref_dist` keeps its size and farther points
+  shrink. Points behind the eye are clipped by hardware.
+- **Quad transform:** `QuadTransform.from_rect(x, y, w, h)` maps the whole
+  unit quad to the pixel rect; `compose(outer, inner)` applies `inner` first;
+  `rotate(rad)` rotates in the y-down pixel frame (`[cos -sin; sin cos]`).
+
+## Lifetime and synchronization rules
+
+1. **One thread per context.** A `GpuContext` and its objects must be used
+   from one thread at a time (no internal locking in v0.1).
+2. **Frames are synchronous.** `rt.begin_frame(...)` clears colour + depth and
+   opens one render encoder; draws encode into it; `rt.end_frame()` commits
+   **one** command buffer and waits (`waitUntilCompleted`). After `end_frame`
+   returns, the texture holds finished pixels: `readback_rgba8`, `readback_png`
+   and external presentation are safe. There is no in-flight frame in v0.1.
+3. **Strict sequencing.** `draw_*`/`end_frame` without `begin_frame`,
+   `begin_frame` twice, `readback_*` while open or before the first completed
+   frame, `release`/`drop` while a frame is open → typed `.FrameState`
+   (`drop` itself does not fail; it releases objects). A failed draw leaves the
+   frame open — call `end_frame` or drop the context to recover.
+4. **Handles are context-local.** A handle from another context, or a released
+   handle, fails `.BadHandle` (release twice → `.BadHandle`). `GpuContext.drop`
+   releases every remaining object; using the dropped handle afterwards fails
+   `.BadHandle` (the local `GpuContext` value's handle is zeroed by the `mut`
+   receiver).
+5. **Uploads copy.** `point_cloud`, `mesh` and `texture` copy their input
+   slices into Metal buffers (`MTLStorageModeShared`); the Blood Vec can be
+   dropped/reused immediately. Textures are never mutated after upload; to
+   change a texture, upload a new one (no mipmaps in v0.1).
+6. **External presentation retains.** `present_to_window` hands the target's
+   `MTLTexture` pointer to pkg/ui, which retains it only while bound (rebind or
+   `Window.clear_external` releases pkg/ui's reference). gpu3d keeps its own
+   strong reference in the context registry until `rt.release()` /
+   `ctx.drop()`. Do not release the target while it is the only reference —
+   it is not the only reference until pkg/ui unbinds, but keep the order
+   `unbind_window` → `rt.release()` as in the tests for clarity.
+7. **`scene.invalidate()` before every GPU-driven frame.** pkg/ui's
+   `Scene.step_with` only calls `draw` when the scene is dirty. Without
+   `scene.invalidate()` it skips `draw` and replays the previous frame's
+   `ImageId`s, so new slots/textures never appear (the Phase-0 spike's #1
+   presentation bug; verified again here — two frames + slot rebind in
+   `bridge_tests.blood`).
+8. **Present before capturing.** In a headless window `Window.present` waits
+   for the GPU and marks the offscreen frame fresh; `golden.capture_frame` /
+   `golden.capture_png` read the last presented frame. Never capture between
+   `invalidate` and `present` (the skill recipe: render → present → capture).
+9. **Live (windowed, non-headless) windows are async.** Headless tests wait,
+   so mutating the bound texture in place is race-free there. A live window's
+   pkg/ui render may still be sampling the texture while gpu3d rewrites it;
+   v0.1 has not been tested against a live window's present cadence. If you
+   animate in a live window, double-buffer: keep 2–3 targets bound to separate
+   slots and draw into the one not currently presented (or present a fresh
+   target per frame); headless capture and modal cards (render → present →
+   capture) need none of this.
+
+### Exact app usage pattern (verified in `tests/bridge_tests.blood`)
+
+```blood
+// package.blood of the app: Dep { name: "gpu3d", allow_ffi: true }, ffi symbols ["gpu3d_*"], ui + ui.app + golden deps
+@derive(Copy)
+struct Paint { slot: u32, w: f32, h: f32 }
+
+fn draw_view(p: Paint, mut v: ui.View<u32>) {
+    v.image("gpu", ui.Size { w: p.w, h: p.h }, gpu3d.image_id(ui.ExternalSlot { raw: p.slot }))
+}
+
+fn frame(ctx: gpu3d.GpuContext, mut sh: ui.Window, mut scene: ui.Scene<u32>, rt: gpu3d.RenderTarget, slot: ui.ExternalSlot) -> () {
+    let paint = Paint { slot: 1u32, w: 320.0, h: 220.0 }
+    rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+    // rt.draw_points(...) / rt.draw_mesh(...) / rt.draw_textured_quad(...)
+    rt.end_frame()?
+    let _ = gpu3d.present_to_window(ctx, mut sh, rt, slot, false)?   // bind once per target/slot, or rebind when switching targets
+    scene.invalidate()                                              // REQUIRED every GPU-driven frame
+    let kind = scene.step_with(paint, mut sh, ui.OutlineText {}, draw_view)
+    let _ = ui.Window.present(mut sh, mut scene, kind, true)        // present before capture
+}
+
+// app root:
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, /* … app services */ } { ... }
+}
+```
+
+The runnable proof is `tests/bridge_tests.blood`: a headless 320×220 pkg/ui
+window (`SurfaceMode.Headless { scale: ui.BackingScale.Scale1x }`),
+`present_to_window` → `scene.invalidate()` → `step_with` → `present` →
+`golden.capture_frame` (pixels compared to `rt.readback_rgba8()`, max diff ≤ 1)
+and `golden.capture_png` (PNG decoded and compared byte-for-byte against the
+frame). It also mutates the texture in place (frame 2), proves the old quad
+disappeared, rebinds the slot to another target, and checks both `premultiplied`
+interpretations of a half-alpha target.
+
+Note on `golden.capture_frame` vs `golden.capture_png`: for a frame with
+alpha < 1, `capture_frame` returns the raw window pixels (premultiplied frame),
+while `capture_png` un-premultiplies for the PNG file (the spike's measured
+values). Opaque frames are identical; the bridge test compares opaque frames
+with `capture_frame` and half-alpha frames via `capture_png`.
+
+## Limits
+
+- Targets: each side ≤ `MAX_TARGET_DIM` (16,384) and `w*h` ≤
+  `MAX_TARGET_PIXELS` (67,108,864 ≈ 256 MiB RGBA8). Textures share the same
+  limits. Point clouds ≤ `MAX_POINTS` (20,000,000). Mesh indices are `u32`.
+- One render pass per frame (clear colour + depth, then draws, store). No
+  MSAA, no mipmaps, no shadow maps, no depth prepass, no compute, no instanced
+  mesh draws (the point cloud is the only instanced path), no custom shaders.
+- Sampler is fixed: linear min/mag, clamp-to-edge, no mip levels. Textures are
+  2D `RGBA8Unorm`/`RGBA8Unorm_sRGB`, uploaded once; no render-to-texture other
+  than the target itself (a target cannot be sampled by a mesh/quad in v0.1).
+- `Rgba16f` targets cannot be read back or presented in v0.1 (they exist for
+  the planned bloom/tonemap pass in v0.2; pipelines already build for them).
+- `draw_mesh` has one directional sun (Lambert) + ambient + additive emissive;
+  no specular/normal maps/point lights/fog. `emissive_map` is a plain RGB map
+  scaled by `emissive_strength`, not a mask.
+- `draw_points` has no per-point texture, no rotation, no soft particles, no
+  fade-by-distance; `attenuate` is a single `ref_dist` factor. Additive points
+  accumulate alpha with factor one (opaque clears keep alpha 1).
+- `draw_textured_quad` is a single quad per call; `Screen` is src*(1-dst)+dst
+  on RGB with alpha over; no destination-alpha blending mode.
+- No BGRA upload (use `draw_textured_quad` presentation through the bridge for
+  UI composition; `readback_rgba8` is RGBA).
+- No cross-machine golden bit-exactness guarantee: same device + same input is
+  deterministic (tested: two fresh targets, identical FNV-1a of the readback),
+  but drivers may round blends differently — tests use ±1/±2 tolerances except
+  for clears, which are asserted exact.
+- MSL compiles at runtime (`newLibraryWithSource:`) lazily on the first draw:
+  the Phase-0 spike measured 28–35 ms cold (incl. device/queue) and ~0.8–1.0 ms
+  warm, with pipeline builds 0.16–0.67 ms warm (first PSO up to ~15 ms). The
+  bench warms 3 frames before timing; a modal card pays this once. A precompiled
+  metallib is a v0.2 option.
+- Single-threaded per context; no async frame pipeline in v0.1 (`end_frame`
+  waits). GPU timestamps need macOS 10.15+ (returns 0.0 if the driver reports no
+  span).
+
+## Non-goals
+
+Window creation, event loops, UI layout, image decoding (use `png` or
+`imaging` and `texture_from_png`), text, compute shaders, video, offscreen
+audio, WebGL/WebGPU portability (Metal on macOS only; the `ffi.macos` link
+section is the only compiled bridge), bloom/ACES tonemapping (v0.2), skeletal
+animation, scene graphs, and asset loading.
+
+## Named second consumer
+
+The Skies Above Blood app (Wave 5, packages `sky.gpu` / `sky.views`) is the
+named consumer: galaxy-atlas and Milky Way cards built from 184k–280k additive
+points, the Solar System card from lit textured sphere/ring meshes with
+emissive sun, and on-sky constellation plates as affine textured quads with
+screen blend — all presented through the pkg/ui external-slot bridge in modal
+cards. Any other Blood app with offscreen Metal needs (a chart/terrain
+thumbnail renderer, a headless snapshot tool) uses the same offscreen +
+`readback_png` path without pkg/ui.
+
+## Runnable example
+
+`examples/render_points.blood` is the package entry (`gpu3d.main`): it renders
+600 additive points into a 320×200 target and writes
+`examples/out/points_320x200.png` (2096 bytes, FNV-1a of the RGBA readback
+`1321135253967311236`; committed copy
+`tests/fixtures/example_points_320x200.png`).
+
+```sh
+blood run --release gpu3d.main              # example → examples/out/points_320x200.png
+blood run --release gpu3d.main -- --bench   # release bench report + 30 fps gate
+```
+
+The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
+(`std.os.args()` holds only the arguments after `--`, starting at index 0).
+
+## Testing
+
+```sh
+blood check .                                               # ok: check
+blood test .                                                # 22 tests: 22 passed (dev)
+blood test . --release -k "release bench" --show-output     # bench gate in release
+blood run --release gpu3d.main                              # example PNG
+blood run --release gpu3d.main -- --bench                   # bench report + gate
+```
+
+22 tests, all headless (no window except the bridge test's headless pkg/ui
+window):
+
+- `tests/pure_tests.blood` (12, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
+  curve and every-byte round trip, point/mesh/uniform packing layouts and
+  rejections, `QuadTransform` apply/inverse/rotate/compose/singular, pixel→NDC
+  and quad UV tables, orbit eye placement/clamping/NaN, camera view/projection
+  (near→0, far→1), `Camera.project` and `Camera.screen_ray`, option defaults.
+- `tests/metal_tests.blood` (8, Metal headless): exact clear sRGB bytes;
+  frame/argument typed errors (zero-size, too large, begin twice, draw/end
+  without begin, readback before/while frame, release while open, double
+  release, dropped context, `Rgba16f` readback, bad texture length, bad cloud
+  lengths, bad mesh index, singular model, stale mesh); additive points at
+  projected positions, additive accumulation math, alpha and fade scaling,
+  additive vs normal over, attenuation; lit mesh texel fidelity (all 16 texels
+  through sRGB sample→encode), half sun, ambient, ndl clamp, emissive colour,
+  emissive map + strength, model scale, rotated normal matrix, alpha blend to
+  premultiplied target, texture-alpha over opaque clear; depth ordering both
+  ways + `depth_test` off, back-face culling (front survives, reversed winding
+  dropped, cull off survives); affine quad texel-exact sampling, rotated +
+  scaled transform against a hand-derived bilinear reference, screen vs normal
+  blend, clip rect scissor and empty clip, opacity, texture alpha over; row
+  order, PNG signature/round-trip byte equality, determinism of a mixed
+  points+mesh+quad scene across two fresh targets; `Rgba16f` draws all three
+  pipelines and rejects readback.
+- `tests/bridge_tests.blood` (1, headless pkg/ui window): bind, paint,
+  invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
+  file + decode, in-place mutation on the next frame, `Rgba16f` presentation
+  rejection, slot rebind, straight vs premultiplied alpha flag, unbind.
+- `tests/bench_tests.blood` (1, runs the bench in release): gate ≥ 30 fps.
+
+Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
+`tests/fixtures/NOTES.md`; `tests/out/` is written by the bridge test
+(gitignored).
+
+## File tree
+
+```
+gpu3d/
+  package.blood            name "gpu3d", version 0.1.0, entry "gpu3d.main",
+                           deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
+  src/
+    gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
+                           MSL (points, mesh, quad), pipelines, depth states,
+                           sampler, targets, buffers, textures, draws, readback
+    metal_ffi.blood        extern service GpuMetal (gpu3d_* C entry points)
+    context.blood          GpuContext, RenderTarget, TargetFormat, GpuError, frame lifecycle
+    buffers.blood          PointCloud, Mesh, Texture upload/release
+    camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
+    pack.blood             pack_points/mesh, mesh_uniform_floats, QuadTransform, sRGB helpers (pure)
+    draw.blood             PointOpts, MeshOpts, QuadOpts, QuadBlend, draw_points/mesh/textured_quad
+    readback.blood         readback_rgba8, readback_png, readback_image
+    ui_bridge.blood        image_id, present_to_window, unbind_window
+    bench.blood            bench() + 1280x880 scenes and 30 fps gate
+  examples/
+    render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
+  tests/
+    pure_tests.blood       12 pure tests
+    metal_tests.blood      8 headless Metal tests
+    bridge_tests.blood     1 headless pkg/ui bridge test
+    bench_tests.blood      release bench gate test
+    fixtures/              evidence PNGs + NOTES.md
+  README.md, BENCH.md, docs/known-issues.md, .gitignore
+```

@@ -1,0 +1,299 @@
+/// Release bench for gpu3d: additive point clouds (200k and 280k points) and a
+/// lit textured ~51k-triangle sphere, all at 1280x880. Run with:
+///
+///   blood run --release gpu3d.bench
+///
+/// Prints per-frame wall ms (min/avg/max), MTLCommandBuffer GPU ms and fps for
+/// each scene; exits 0 only when every scene holds >= 30 fps (33.33 ms/frame).
+namespace gpu3d
+
+const BENCH_W: u64 = 1280
+const BENCH_H: u64 = 880
+const BENCH_FRAMES: u64 = 30
+const BENCH_WARMUP: u64 = 3
+
+/// Gate: interactive target is at least 30 frames per second on average wall time.
+const MIN_FPS: f64 = 30.0
+
+priv fn out_b(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Park-Miller LCG step on exact integers (< 2^53) held in f64.
+priv fn lcg_next(state: f64) -> f64 {
+    (state * 16807.0) % 2147483647.0
+}
+
+/// Spiral-disk point cloud: returns `(positions [3n], colors [3n])` in linear RGB.
+priv fn galaxy_points(n: u64) -> (Vec<f32>, Vec<f32>) {
+    let pos = Vec.with_capacity<f32>(n * 3u64)
+    let col = Vec.with_capacity<f32>(n * 3u64)
+    let s: f64 = 987654321.0
+    for _ in 0..n {
+        s = lcg_next(s)
+        let u1 = s / 2147483647.0
+        s = lcg_next(s)
+        let u2 = s / 2147483647.0
+        s = lcg_next(s)
+        let u3 = s / 2147483647.0
+        s = lcg_next(s)
+        let u4 = s / 2147483647.0
+        s = lcg_next(s)
+        let u5 = s / 2147483647.0
+        s = lcg_next(s)
+        let u6 = s / 2147483647.0
+        let r = std.f64.sqrt(u1) * 3.0
+        let ang = u2 * 2.0 * std.f64.PI
+        let arm = 3.0 * ang + r * 1.8
+        let jitter = (u3 - 0.5) * 0.55 * (1.0 - r / 3.4)
+        let x = std.f64.cos(ang) * r + std.f64.cos(arm) * jitter
+        let z = std.f64.sin(ang) * r + std.f64.sin(arm) * jitter
+        let y = (u3 - 0.5) * 0.22 * (1.0 - r / 3.0)
+        pos.push(x.to_f32())
+        pos.push(y.to_f32())
+        pos.push(z.to_f32())
+        let core = 1.0 - r / 3.0
+        col.push((0.30 + 0.55 * core + 0.15 * u4).to_f32())
+        col.push((0.26 + 0.42 * core + 0.20 * u5).to_f32())
+        col.push((0.24 + 0.60 + 0.12 * u6 - 0.36 * core).to_f32())
+    }
+    (pos, col)
+}
+
+/// UV sphere with `lon` by `lat` quads (2*lon*lat triangles). Returns
+/// `(positions, normals, uvs, indices)`; outward faces are counter-clockwise
+/// seen from outside (matching the gpu3d winding convention).
+priv fn sphere_mesh(lat: u64, lon: u64, radius: f64) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u32>) {
+    let vcount = (lat + 1u64) * (lon + 1u64)
+    let pos = Vec.with_capacity<f32>(vcount * 3u64)
+    let nrm = Vec.with_capacity<f32>(vcount * 3u64)
+    let uv = Vec.with_capacity<f32>(vcount * 2u64)
+    for iy in 0..(lat + 1u64) {
+        let theta = std.f64.PI * iy.to_f64() / lat.to_f64()
+        let st = std.f64.sin(theta)
+        let ct = std.f64.cos(theta)
+        for ix in 0..(lon + 1u64) {
+            let phi = 2.0 * std.f64.PI * ix.to_f64() / lon.to_f64()
+            let nx = st * std.f64.cos(phi)
+            let ny = ct
+            let nz = st * std.f64.sin(phi)
+            pos.push((nx * radius).to_f32())
+            pos.push((ny * radius).to_f32())
+            pos.push((nz * radius).to_f32())
+            nrm.push(nx.to_f32())
+            nrm.push(ny.to_f32())
+            nrm.push(nz.to_f32())
+            uv.push((ix.to_f64() / lon.to_f64()).to_f32())
+            uv.push((iy.to_f64() / lat.to_f64()).to_f32())
+        }
+    }
+    let idx = Vec.with_capacity<u32>(lon * lat * 6u64)
+    for iy in 0..lat {
+        for ix in 0..lon {
+            let a = iy * (lon + 1u64) + ix
+            let b = a + 1u64
+            let c = a + (lon + 1u64)
+            let d = c + 1u64
+            idx.push(b.to_u32())
+            idx.push(d.to_u32())
+            idx.push(c.to_u32())
+            idx.push(b.to_u32())
+            idx.push(c.to_u32())
+            idx.push(a.to_u32())
+        }
+    }
+    (pos, nrm, uv, idx)
+}
+
+/// Procedural 256x256 sRGB texture (gradient + checker), straight alpha 255.
+priv fn gradient_tex(side: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for y in 0..side {
+        for x in 0..side {
+            let chk: u64 = (x / 16u64 + y / 16u64) % 2u64
+            v.push((x * 255u64 / (side - 1u64)).to_u8())
+            v.push((y * 255u64 / (side - 1u64)).to_u8())
+            v.push((48u64 + chk * 128u64 + (x + y) * 7u64 / side).to_u8())
+            v.push(255u8)
+        }
+    }
+    v
+}
+
+priv fn clear_color() -> [f32; 4] {
+    [0.01, 0.012, 0.02, 1.0]
+}
+
+/// Runs `BENCH_FRAMES` frames of the point-cloud scene; prints the report
+/// line and returns true when average wall fps >= MIN_FPS.
+priv fn bench_points(ctx: GpuContext, n: u64) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(BENCH_W, BENCH_H)?
+    let (pos, col) = galaxy_points(n)
+    let cloud = ctx.point_cloud_uniform(pos.view_of(), col.view_of(), 2.0, 1.0)?
+    let cam = orbit_camera(Orbit.new(0.5, 0.4, 8.0, geom.Vec3.new(0.0, 0.0, 0.0)), 1.0, 0.1, 100.0)
+    let opts = PointOpts.default()
+    for _ in 0..BENCH_WARMUP {
+        rt.begin_frame(clear_color(), 1.0)?
+        rt.draw_points(cloud, cam, opts)?
+        rt.end_frame()?
+    }
+    let wall_sum: u64 = 0
+    let wall_min: u64 = 1_000_000_000_000u64
+    let wall_max: u64 = 0
+    let gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame(clear_color(), 1.0)?
+        rt.draw_points(cloud, cam, opts)?
+        rt.end_frame()?
+        let t1 = std.perf.now_ns()
+        let dt = t1 - t0
+        wall_sum += dt
+        if dt < wall_min {
+            wall_min = dt
+        }
+        if dt > wall_max {
+            wall_max = dt
+        }
+        gpu_sum += rt.gpu_ms_last()
+    }
+    let wall_avg_ms = wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let wall_min_ms = wall_min.to_f64() / 1000000.0
+    let wall_max_ms = wall_max.to_f64() / 1000000.0
+    let gpu_avg_ms = gpu_sum / BENCH_FRAMES.to_f64()
+    let fps = 1000.0 / wall_avg_ms
+    let ok = fps >= MIN_FPS
+    out_b("points n=${n} points=${cloud.count} target=${BENCH_W}x${BENCH_H} frames=${BENCH_FRAMES} wall_ms avg=${wall_avg_ms} min=${wall_min_ms} max=${wall_max_ms} gpu_ms avg=${gpu_avg_ms} fps=${fps} gate_30fps=${ok}\n")
+    cloud.release(ctx)?
+    rt.release()?
+    ok
+}
+
+/// Runs `BENCH_FRAMES` frames of the lit textured sphere scene; prints the
+/// report line and returns true when average wall fps >= MIN_FPS. Also reports
+/// how many pixels are non-background in one readback (proves the sphere drew).
+priv fn bench_mesh(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(BENCH_W, BENCH_H)?
+    let lat = 160u64
+    let lon = 160u64
+    let (pos, nrm, uv, idx) = sphere_mesh(lat, lon, 1.2)
+    let mesh = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+    let tx = gradient_tex(256u64)
+    let tex = ctx.texture(tx.view_of(), 256u64, 256u64, true)?
+    let cam = orbit_camera(Orbit.new(0.6, 0.35, 4.2, geom.Vec3.new(0.0, 0.0, 0.0)), 0.9, 0.1, 100.0)
+    let opts = MeshOpts.default()
+    opts.albedo = .Some(tex)
+    opts.sun_dir = geom.Vec3.new(0.4, 0.6, 0.7)
+    opts.sun_color = [1.0, 0.95, 0.9]
+    opts.ambient = [0.12, 0.12, 0.15]
+    opts.cull_back = true
+    opts.depth_test = true
+    for _ in 0..BENCH_WARMUP {
+        rt.begin_frame(clear_color(), 1.0)?
+        rt.draw_mesh(mesh, cam, opts)?
+        rt.end_frame()?
+    }
+    // Coverage check: one readback after warm-up; count pixels differing from clear.
+    let img = rt.readback_rgba8()?
+    let bg0 = srgb8_from_linear(0.01)
+    let bg1 = srgb8_from_linear(0.012)
+    let bg2 = srgb8_from_linear(0.02)
+    let lit: u64 = 0
+    let i: u64 = 0
+    while i < img.w * img.h {
+        let at = i * 4u64
+        let r0 = img.rgba[at]
+        let g0 = img.rgba[at + 1u64]
+        let b0 = img.rgba[at + 2u64]
+        let d0 = if r0 > bg0 { (r0 - bg0).to_u64() } else { (bg0 - r0).to_u64() }
+        let d1 = if g0 > bg1 { (g0 - bg1).to_u64() } else { (bg1 - g0).to_u64() }
+        let d2 = if b0 > bg2 { (b0 - bg2).to_u64() } else { (bg2 - b0).to_u64() }
+        if d0 > 2u64 || d1 > 2u64 || d2 > 2u64 {
+            lit += 1u64
+        }
+        i += 1u64
+    }
+    let wall_sum: u64 = 0
+    let wall_min: u64 = 1_000_000_000_000u64
+    let wall_max: u64 = 0
+    let gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame(clear_color(), 1.0)?
+        rt.draw_mesh(mesh, cam, opts)?
+        rt.end_frame()?
+        let t1 = std.perf.now_ns()
+        let dt = t1 - t0
+        wall_sum += dt
+        if dt < wall_min {
+            wall_min = dt
+        }
+        if dt > wall_max {
+            wall_max = dt
+        }
+        gpu_sum += rt.gpu_ms_last()
+    }
+    let wall_avg_ms = wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let wall_min_ms = wall_min.to_f64() / 1000000.0
+    let wall_max_ms = wall_max.to_f64() / 1000000.0
+    let gpu_avg_ms = gpu_sum / BENCH_FRAMES.to_f64()
+    let fps = 1000.0 / wall_avg_ms
+    let ok = fps >= MIN_FPS && lit > 0u64
+    out_b("mesh tris=${mesh.index_count / 3u64} verts=${mesh.vertex_count} tex=256x256 target=${BENCH_W}x${BENCH_H} frames=${BENCH_FRAMES} lit_pixels=${lit} wall_ms avg=${wall_avg_ms} min=${wall_min_ms} max=${wall_max_ms} gpu_ms avg=${gpu_avg_ms} fps=${fps} gate_30fps=${ok}\n")
+    mesh.release(ctx)?
+    tex.release(ctx)?
+    rt.release()?
+    ok
+}
+
+/// Clear-only baseline for reference (same target size and frame loop).
+priv fn bench_clear(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(BENCH_W, BENCH_H)?
+    for _ in 0..BENCH_WARMUP {
+        rt.begin_frame(clear_color(), 1.0)?
+        rt.end_frame()?
+    }
+    let wall_sum: u64 = 0
+    let gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame(clear_color(), 1.0)?
+        rt.end_frame()?
+        let t1 = std.perf.now_ns()
+        wall_sum += t1 - t0
+        gpu_sum += rt.gpu_ms_last()
+    }
+    let wall_avg_ms = wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let gpu_avg_ms = gpu_sum / BENCH_FRAMES.to_f64()
+    let fps = 1000.0 / wall_avg_ms
+    out_b("clear target=${BENCH_W}x${BENCH_H} frames=${BENCH_FRAMES} wall_ms avg=${wall_avg_ms} gpu_ms avg=${gpu_avg_ms} fps=${fps}\n")
+    rt.release()?
+    true
+}
+
+priv fn bench_run() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    out_b("gpu3d bench (release) — offscreen headless Metal, target 1280x880\n")
+    let ctx = GpuContext.new()?
+    let _ = bench_clear(ctx)?
+    let ok200 = bench_points(ctx, 200_000u64)?
+    let ok280 = bench_points(ctx, 280_000u64)?
+    let okmesh = bench_mesh(ctx)?
+    ctx.drop()
+    if ok200 && ok280 && okmesh {
+        out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
+        0u8
+    } else {
+        out_b("gate: FAIL (a scene fell below 30 fps wall at 1280x880)\n")
+        1u8
+    }
+}
+
+/// Runs the bench scenes and returns `0` when every scene holds >= 30 fps wall
+/// at 1280x880, `1` otherwise. Needs `std.sys.Stdio` and `gpu3d.GpuMetal`.
+///
+/// Roots that run it:
+/// - `blood run --release gpu3d.main -- --bench` (the example entry dispatches here)
+/// - `blood test . --release -k "release bench" --show-output` (tests/bench_tests.blood)
+pub fn bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    bench_run()?
+}

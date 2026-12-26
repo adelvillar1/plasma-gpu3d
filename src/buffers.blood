@@ -1,0 +1,182 @@
+/// Upload handles for point clouds, meshes and textures, owned by a `GpuContext`.
+///
+/// Each upload copies its data into Metal buffers/textures (`MTLStorageModeShared`)
+/// and returns a small `Copy` handle. Release with the handle's `release` method;
+/// dropping the context releases everything left. Handles are context-local and
+/// invalid after release (a second release fails `.BadHandle`).
+namespace gpu3d
+
+/// A point cloud uploaded to the GPU: `count` packed points (8 floats each:
+/// `x, y, z, r, g, b, a, size`).
+@derive(Copy, Eq, Show)
+pub struct PointCloud {
+    /// Context-local handle.
+    pub id: u64
+    /// Number of points.
+    pub count: u64
+}
+
+/// An indexed triangle mesh uploaded to the GPU: interleaved vertices
+/// `(px, py, pz, nx, ny, nz, u, v)` and `u32` indices.
+@derive(Copy, Eq, Show)
+pub struct Mesh {
+    /// Context-local handle.
+    pub id: u64
+    /// Number of vertices.
+    pub vertex_count: u64
+    /// Number of triangle indices (a multiple of 3).
+    pub index_count: u64
+}
+
+/// An RGBA8 texture uploaded to the GPU (no mipmaps in v0.1: linear filtering,
+/// clamp-to-edge sampling).
+@derive(Copy, Eq, Show)
+pub struct Texture {
+    /// Context-local handle.
+    pub id: u64
+    /// Width in texels.
+    pub w: u64
+    /// Height in texels.
+    pub h: u64
+    /// True when uploaded as `RGBA8Unorm_sRGB` (samples decode sRGB to linear),
+    /// false when uploaded as `RGBA8Unorm` (raw values).
+    pub srgb: bool
+}
+
+/// Uploads a point cloud from parallel arrays: `positions` is `3n` floats
+/// `(x, y, z)`, `colors` is `4n` floats `(linear r, g, b, straight alpha)`,
+/// `sizes` is `n` floats (quad diameter in pixels at `size_scale` 1) and
+/// `alphas` is `n` floats. Fails `.BadInput` when lengths disagree, `n == 0`
+/// or `n > MAX_POINTS`.
+pub fn GpuContext.point_cloud(
+    ctx: GpuContext,
+    positions: [f32],
+    colors: [f32],
+    sizes: [f32],
+    alphas: [f32],
+) -> PointCloud needs { gpu3d.GpuMetal } fails { GpuError } {
+    let count = sizes.len()
+    if count == 0u64 || count > MAX_POINTS {
+        fail .BadInput
+    }
+    let .Some(data) = pack_points(positions, colors, sizes, alphas) else {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_points_new(ctx.handle, data.view_of(), count)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    PointCloud { id: rc.to_u64(), count: count }
+}
+
+/// Uploads a point cloud with a shared `size` (pixels) and `alpha`:
+/// `positions` is `3n` floats `(x, y, z)` and `colors` is `3n` floats
+/// `(linear r, g, b)`. Fails `.BadInput` on length disagreement or `n == 0`.
+pub fn GpuContext.point_cloud_uniform(
+    ctx: GpuContext,
+    positions: [f32],
+    colors: [f32],
+    size: f32,
+    alpha: f32,
+) -> PointCloud needs { gpu3d.GpuMetal } fails { GpuError } {
+    let count = positions.len() / 3u64
+    if count == 0u64 || count > MAX_POINTS {
+        fail .BadInput
+    }
+    let .Some(data) = pack_points_uniform(positions, colors, size, alpha) else {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_points_new(ctx.handle, data.view_of(), count)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    PointCloud { id: rc.to_u64(), count: count }
+}
+
+/// Releases a point cloud's GPU buffer. Fails `.BadHandle` on a stale handle.
+pub fn PointCloud.release(cloud: PointCloud, ctx: GpuContext) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_points_free(ctx.handle, cloud.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Uploads an indexed triangle mesh from separate arrays: `positions` and
+/// `normals` are `3n` floats each, `uvs` is `2n` floats, `indices` is a
+/// non-empty multiple of 3 with every index `< n`. Fails `.BadInput` on any
+/// length mismatch, empty input or out-of-range index.
+pub fn GpuContext.mesh(
+    ctx: GpuContext,
+    positions: [f32],
+    normals: [f32],
+    uvs: [f32],
+    indices: [u32],
+) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let vcount = positions.len() / 3u64
+    if vcount == 0u64 || indices.len() == 0u64 || indices.len() % 3u64 != 0u64 {
+        fail .BadInput
+    }
+    let .Some(data) = pack_mesh(positions, normals, uvs) else {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_mesh_new(ctx.handle, data.view_of(), vcount, indices, indices.len())
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Mesh { id: rc.to_u64(), vertex_count: vcount, index_count: indices.len() }
+}
+
+/// Releases a mesh's vertex and index buffers. Fails `.BadHandle` on a stale handle.
+pub fn Mesh.release(mesh: Mesh, ctx: GpuContext) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_mesh_free(ctx.handle, mesh.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Uploads RGBA8 pixels as a 2D texture, row-major top-to-bottom, `w * h * 4`
+/// bytes. `srgb = true` uploads `RGBA8Unorm_sRGB` (sampling yields linear
+/// light; use for albedo/emissive/UI art); `srgb = false` uploads raw
+/// `RGBA8Unorm` (linear data). Fails `.BadInput` on zero dimensions or a
+/// wrong byte count, `.TooLarge { w, h }` past `MAX_TARGET_DIM`/`MAX_TARGET_PIXELS`.
+pub fn GpuContext.texture(
+    ctx: GpuContext,
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    srgb: bool,
+) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 {
+        fail .BadInput
+    }
+    if w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .TooLarge { w: w, h: h }
+    }
+    if rgba.len() != w * h * 4u64 {
+        fail .BadInput
+    }
+    let flag: u64 = if srgb { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_tex_new(ctx.handle, rgba, w, h, flag)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Texture { id: rc.to_u64(), w: w, h: h, srgb: srgb }
+}
+
+/// Uploads a decoded `png.Image` (or any RGBA8 image) as a texture; see
+/// `GpuContext.texture` for the `srgb` flag.
+pub fn GpuContext.texture_from_png(
+    ctx: GpuContext,
+    img: png.Image,
+    srgb: bool,
+) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    ctx.texture(img.rgba.view_of(), img.w, img.h, srgb)?
+}
+
+/// Releases a texture. Fails `.BadHandle` on a stale handle.
+pub fn Texture.release(tex: Texture, ctx: GpuContext) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_tex_free(ctx.handle, tex.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

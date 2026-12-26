@@ -1,0 +1,67 @@
+/// Presentation bridge: bind a gpu3d `RenderTarget`'s Metal texture into a
+/// pkg/ui external image slot so `View.image(..., image_id(slot))` shows the
+/// rendered frame.
+///
+/// This is the only module that needs pkg/ui. The verified contract (Phase 0
+/// spike) is:
+///
+/// - the window must support `ui.CAP_EXTERNAL_TEX` (macOS shells do; headless
+///   windows included);
+/// - the target must be an `Srgba8` target (`RGBA8Unorm_sRGB`, 2D,
+///   `MTLTextureUsageShaderRead`) created on `MTLCreateSystemDefaultDevice()`
+///   (which `GpuContext.new()` uses);
+/// - the app root provides `ui.WindowHost`, `ui.MacUnsafeHost` and
+///   `gpu3d.GpuMetal`; these functions declare
+///   `needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost }`;
+/// - **call `scene.invalidate()` before every GPU-driven frame** — without it
+///   `Scene.step_with` skips `draw` and pkg/ui replays the previous frame's
+///   image ids (new slots/content never appear);
+/// - in a headless window `Window.present` waits for the GPU, so
+///   render → present → capture is fresh; always present before capturing;
+/// - pkg/ui retains a bound texture only while it is bound (released on rebind
+///   or `Window.clear_external`), so gpu3d keeps its own strong reference (the
+///   context's object registry) and releases it on `rt.release()` / `ctx.drop()`.
+namespace gpu3d
+
+/// Returns the `ui.ImageId` that samples the external texture bound to `slot`:
+/// `View.image(key, size, image_id(slot))`.
+pub fn image_id(slot: ui.ExternalSlot) -> ui.ImageId {
+    ui.ImageId.external(slot)
+}
+
+/// Binds `rt`'s colour texture to external image `slot` of `window` through
+/// `ui.Window.bind_external(..., .MetalTexture, texture_ptr, premultiplied)`.
+///
+/// Returns `true` when the bind succeeded. Fails `.UnsupportedFormat` for an
+/// `Rgba16f` target (only sRGB RGBA8 targets are verified for external
+/// presentation). `premultiplied` tells pkg/ui how to interpret the texture's
+/// alpha: `true` when the target holds premultiplied-alpha pixels (rendered
+/// with `blend_alpha`/normal-over over a transparent clear, or AA edges),
+/// `false` for straight-alpha/opaque frames. With an opaque clear (alpha 1.0)
+/// the two are identical.
+///
+/// Bind once per slot and keep drawing into `rt` (the same texture is sampled
+/// live), or rebind after switching targets. Rebind works after the scene is
+/// invalidated; use `ui.Window.clear_external(window, slot)` to unbind.
+pub fn present_to_window(
+    ctx: GpuContext,
+    mut window: ui.Window,
+    rt: RenderTarget,
+    slot: ui.ExternalSlot,
+    premultiplied: bool,
+) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost } fails { GpuError } {
+    if rt.format is .Rgba16f {
+        fail .UnsupportedFormat
+    }
+    let ptr = GpuMetal.gpu3d_target_texture_ptr(ctx.handle, rt.id)
+    if ptr == 0u64 {
+        fail .BadHandle
+    }
+    ui.Window.bind_external(mut window, slot, ui.ExternalSource.MetalTexture, ptr, premultiplied)
+}
+
+/// Unbinds external image `slot` from `window`; pkg/ui drops its retain on the
+/// bound texture. The target and its context keep the texture alive.
+pub fn unbind_window(mut window: ui.Window, slot: ui.ExternalSlot) needs { ui.WindowHost } {
+    ui.Window.clear_external(mut window, slot)
+}

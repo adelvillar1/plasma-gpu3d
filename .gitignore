@@ -1,0 +1,6 @@
+.blood/
+build/
+target/
+tests/out/
+examples/out/
+.DS_Store

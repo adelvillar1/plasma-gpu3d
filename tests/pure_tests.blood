@@ -1,0 +1,267 @@
+/// Pure gpu3d tests: camera/orbit math on `geom.Mat4`, packing layout, affine
+/// quad transforms, colour-space helpers and option defaults. No GPU needed.
+namespace gpu3d
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+priv fn opt_floats(o: Option<Vec<f32>>) -> Vec<f32> {
+    match o {
+        .Some(v) => v.clone()
+        .None => Vec.with_capacity<f32>(0u64)
+    }
+}
+
+test "srgb8_from_linear matches the sRGB transfer curve and edge cases" {
+    assert srgb8_from_linear(0.0) == 0u8
+    assert srgb8_from_linear(0.25) == 137u8
+    assert srgb8_from_linear(0.5) == 188u8
+    assert srgb8_from_linear(0.75) == 225u8
+    assert srgb8_from_linear(1.0) == 255u8
+    assert srgb8_from_linear(-3.0) == 0u8
+    assert srgb8_from_linear(9.0) == 255u8
+    assert srgb8_from_linear(std.f32.NAN) == 0u8
+    assert close(linear_from_srgb8(0u8).to_f64(), 0.0, 1.0e-12)
+    assert close(linear_from_srgb8(255u8).to_f64(), 1.0, 1.0e-6)
+    assert linear_from_srgb8(128u8) > 0.21 && linear_from_srgb8(128u8) < 0.22
+}
+
+test "srgb8_from_linear inverts linear_from_srgb8 for every byte" {
+    for i in 0..256u64 {
+        let b = i.to_u8()
+        assert srgb8_from_linear(linear_from_srgb8(b)) == b
+    }
+}
+
+test "pack_points lays out 8 floats per point and rejects bad lengths" {
+    let positions: [f32] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let colors: [f32] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+    let sizes: [f32] = [7.0, 8.0]
+    let alphas: [f32] = [0.9, 1.0]
+    let p = opt_floats(pack_points(positions, colors, sizes, alphas))
+    assert p.len() == 16u64
+    assert p[0] == 1.0 && p[1] == 2.0 && p[2] == 3.0
+    assert p[3] == 0.1 && p[4] == 0.2 && p[5] == 0.3 && p[6] == 0.4
+    assert p[7] == 7.0
+    assert p[8] == 4.0 && p[9] == 5.0 && p[10] == 6.0
+    assert p[11] == 0.5 && p[12] == 0.6 && p[13] == 0.7 && p[14] == 0.8
+    assert p[15] == 8.0
+    // mismatched lengths and empty input are rejected
+    let short: [f32] = [0.0, 0.0, 0.0]
+    assert pack_points(positions, colors, short, alphas) is .None
+    assert pack_points(short, colors, sizes, alphas) is .None
+    let empty: [f32] = []
+    assert pack_points(empty, empty, empty, empty) is .None
+}
+
+test "pack_points_uniform applies shared size and alpha" {
+    let positions: [f32] = [1.0, 2.0, 3.0, -4.0, -5.0, -6.0]
+    let colors: [f32] = [0.25, 0.5, 0.75, 1.0, 0.0, 0.5]
+    let p = opt_floats(pack_points_uniform(positions, colors, 3.5, 0.25))
+    assert p.len() == 16u64
+    assert p[0] == 1.0 && p[1] == 2.0 && p[2] == 3.0
+    assert p[3] == 0.25 && p[4] == 0.5 && p[5] == 0.75
+    assert p[6] == 0.25 && p[7] == 3.5
+    assert p[8] == -4.0 && p[9] == -5.0 && p[10] == -6.0
+    assert p[11] == 1.0 && p[12] == 0.0 && p[13] == 0.5
+    assert p[14] == 0.25 && p[15] == 3.5
+    let short: [f32] = [0.0, 0.0, 0.0, 0.0]
+    assert pack_points_uniform(positions, short, 1.0, 1.0) is .None
+}
+
+test "pack_mesh interleaves position, normal and uv" {
+    let positions: [f32] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let normals: [f32] = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0]
+    let uvs: [f32] = [0.1, 0.2, 0.8, 0.9]
+    let v = opt_floats(pack_mesh(positions, normals, uvs))
+    assert v.len() == 16u64
+    assert v[0] == 1.0 && v[1] == 2.0 && v[2] == 3.0
+    assert v[3] == 0.0 && v[4] == 1.0 && v[5] == 0.0
+    assert v[6] == 0.1 && v[7] == 0.2
+    assert v[8] == 4.0 && v[9] == 5.0 && v[10] == 6.0
+    assert v[11] == 0.0 && v[12] == 0.0 && v[13] == -1.0
+    assert v[14] == 0.8 && v[15] == 0.9
+    let bad_uv: [f32] = [0.0, 0.0, 0.0]
+    assert pack_mesh(positions, normals, bad_uv) is .None
+}
+
+test "mesh_uniform_floats packs 68 floats at the shader offsets" {
+    let model = geom.Mat4.translation(geom.Vec3.new(1.0, 2.0, 3.0))
+    let view_proj = geom.Mat4.identity()
+    let normal_mat = geom.Mat4.identity()
+    let u = mesh_uniform_floats(
+        model,
+        view_proj,
+        normal_mat,
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        [0.1, 0.2, 0.3],
+        [0.4, 0.5, 0.6],
+        [0.7, 0.8, 0.9],
+        0.25,
+        0.5,
+    )
+    assert u.len() == 68u64
+    // model: translation column at 12..15
+    assert u[0] == 1.0 && u[5] == 1.0 && u[10] == 1.0 && u[15] == 1.0
+    assert u[12] == 1.0 && u[13] == 2.0 && u[14] == 3.0
+    // view_proj identity at 16..31
+    assert u[16] == 1.0 && u[21] == 1.0 && u[26] == 1.0 && u[31] == 1.0
+    // normal_mat identity at 32..47
+    assert u[32] == 1.0 && u[37] == 1.0 && u[42] == 1.0 && u[47] == 1.0
+    // sun_dir at 48..51
+    assert u[48] == 0.0 && u[49] == 1.0 && u[50] == 0.0 && u[51] == 0.0
+    // sun_color at 52..55
+    assert u[52] == 0.1 && u[53] == 0.2 && u[54] == 0.3 && u[55] == 0.0
+    // ambient at 56..59
+    assert u[56] == 0.4 && u[57] == 0.5 && u[58] == 0.6 && u[59] == 0.0
+    // emissive at 60..63
+    assert u[60] == 0.7 && u[61] == 0.8 && u[62] == 0.9 && u[63] == 0.0
+    // params at 64..67
+    assert u[64] == 0.25 && u[65] == 0.5 && u[66] == 0.0 && u[67] == 0.0
+}
+
+test "QuadTransform apply, inverse, rotate, compose and singular cases" {
+    let t = QuadTransform.from_rect(10.0, 20.0, 100.0, 50.0)
+    let (x0, y0) = t.apply(0.0, 0.0)
+    assert close(x0.to_f64(), 10.0, 1.0e-5) && close(y0.to_f64(), 20.0, 1.0e-5)
+    let (x1, y1) = t.apply(1.0, 1.0)
+    assert close(x1.to_f64(), 110.0, 1.0e-4) && close(y1.to_f64(), 70.0, 1.0e-4)
+    let (xm, ym) = t.apply(0.5, 0.25)
+    assert close(xm.to_f64(), 60.0, 1.0e-4) && close(ym.to_f64(), 32.5, 1.0e-4)
+
+    let tr = QuadTransform.translate(30.0, 40.0)
+    let rot = QuadTransform.rotate(std.f32.PI / 2.0)
+    let inner = QuadTransform.compose(tr, rot)
+    let (xr, yr) = inner.apply(1.0, 0.0)
+    assert close(xr.to_f64(), 30.0, 1.0e-4) && close(yr.to_f64(), 41.0, 1.0e-4)
+
+    let full = QuadTransform.compose(tr, QuadTransform.compose(rot, QuadTransform.from_rect(0.0, 0.0, 12.0, 5.0)))
+    let (px, py) = full.apply(0.3, 0.8)
+    let inv = full.inverse(px, py)
+    assert inv is .Some
+    if inv is .Some(uv) {
+        assert close(uv.0.to_f64(), 0.3, 1.0e-4)
+        assert close(uv.1.to_f64(), 0.8, 1.0e-4)
+    }
+    let singular = QuadTransform.new(1.0, 2.0, 2.0, 4.0, 0.0, 0.0)
+    assert singular.inverse(1.0, 1.0) is .None
+    let (ix, iy) = QuadTransform.identity().apply(0.3, 0.7)
+    assert close(ix.to_f64(), 0.3, 1.0e-7) && close(iy.to_f64(), 0.7, 1.0e-7)
+}
+
+test "pixels_to_ndc and quad_uv match the shader conventions" {
+    let (ax, ay) = pixels_to_ndc(0.0, 0.0, 64.0, 32.0)
+    assert close(ax.to_f64(), -1.0, 1.0e-7) && close(ay.to_f64(), 1.0, 1.0e-7)
+    let (bx, by) = pixels_to_ndc(64.0, 32.0, 64.0, 32.0)
+    assert close(bx.to_f64(), 1.0, 1.0e-7) && close(by.to_f64(), -1.0, 1.0e-7)
+    let (cx, cy) = pixels_to_ndc(32.0, 16.0, 64.0, 32.0)
+    assert close(cx.to_f64(), 0.0, 1.0e-7) && close(cy.to_f64(), 0.0, 1.0e-7)
+
+    let (u0, v0) = quad_uv(0u64)
+    let (u1, v1) = quad_uv(1u64)
+    let (u2, v2) = quad_uv(2u64)
+    let (u3, v3) = quad_uv(3u64)
+    let (u4, v4) = quad_uv(4u64)
+    let (u5, v5) = quad_uv(5u64)
+    assert u0 == 0.0 && v0 == 0.0
+    assert u1 == 1.0 && v1 == 0.0
+    assert u2 == 0.0 && v2 == 1.0
+    assert u3 == 0.0 && v3 == 1.0
+    assert u4 == 1.0 && v4 == 0.0
+    assert u5 == 1.0 && v5 == 1.0
+}
+
+test "Orbit eye placement, clamping and sanitization" {
+    let o = Orbit.new(0.0, 0.0, 5.0, geom.Vec3.new(0.0, 0.0, 0.0))
+    let e0 = o.eye()
+    assert close(e0.x, 0.0, 1.0e-9) && close(e0.y, 0.0, 1.0e-9) && close(e0.z, 5.0, 1.0e-9)
+    let e_yaw = Orbit.new(std.f32.PI / 2.0, 0.0, 5.0, o.target).eye()
+    assert close(e_yaw.x, 5.0, 1.0e-5) && close(e_yaw.z, 0.0, 1.0e-5)
+    let high = Orbit.new(0.0, 10.0, 5.0, o.target).eye()
+    let clamped = Orbit.new(0.0, MAX_PITCH_RAD, 5.0, o.target).eye()
+    assert close(high.y, clamped.y, 1.0e-12) && close(high.z, clamped.z, 1.0e-12)
+    assert clamped.y > 0.0 && clamped.z > 0.0
+    let low = Orbit.new(0.0, -10.0, 5.0, o.target).eye()
+    let low_clamped = Orbit.new(0.0, -MAX_PITCH_RAD, 5.0, o.target).eye()
+    assert close(low.y, low_clamped.y, 1.0e-12) && low.y < 0.0
+    let nan_pitch = Orbit.new(0.0, std.f32.NAN, 5.0, o.target).eye()
+    assert close(nan_pitch.y, 0.0, 1.0e-9) && close(nan_pitch.z, 5.0, 1.0e-9)
+    let nan_yaw = Orbit.new(std.f32.NAN, 0.0, 5.0, o.target).eye()
+    assert close(nan_yaw.z, 5.0, 1.0e-9)
+    let tiny = Orbit.new(0.0, 0.0, 0.0, geom.Vec3.new(1.0, 2.0, 3.0)).eye()
+    assert close(tiny.z, 3.001, 1.0e-9)
+    let extra = Orbit.new(0.0, 0.0, 2.5, geom.Vec3.new(1.0, 2.0, 3.0)).eye()
+    assert close(extra.x, 1.0, 1.0e-9) && close(extra.y, 2.0, 1.0e-9) && close(extra.z, 5.5, 1.0e-9)
+}
+
+test "orbit_camera and Camera view/projection follow the Metal clip convention" {
+    let o = Orbit.new(0.5, 0.25, 6.0, geom.Vec3.new(1.0, 2.0, 3.0))
+    let cam = orbit_camera(o, 1.0, 0.1, 100.0)
+    let e = o.eye()
+    assert cam.eye.x == e.x && cam.eye.y == e.y && cam.eye.z == e.z
+    assert cam.target.x == 1.0 && cam.target.y == 2.0 && cam.target.z == 3.0
+    assert cam.up.y == 1.0 && cam.up.x == 0.0 && cam.up.z == 0.0
+    assert cam.fov_y_rad == 1.0 && cam.near == 0.1 && cam.far == 100.0
+
+    let base = Camera.new(geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0), geom.Vec3.new(0.0, 1.0, 0.0), std.f32.PI / 2.0, 0.1, 10.0)
+    let view = base.view()
+    let in_view = geom.Mat4.transform_point(view, geom.Vec3.new(1.0, 2.0, -3.0))
+    assert close(in_view.x, 1.0, 1.0e-5) && close(in_view.y, 2.0, 1.0e-5) && close(in_view.z, -3.0, 1.0e-5)
+    assert view.m[15] <= 1.0 && view.m[15] > 0.0
+
+    let vp = base.view_projection(1.0)
+    // near → 0, far → 1 in clip z
+    let cn = geom.Mat4.transform_homogeneous(vp, [0.0, 0.0, -0.1, 1.0])
+    let cf = geom.Mat4.transform_homogeneous(vp, [0.0, 0.0, -10.0, 1.0])
+    assert close((cn[2] / cn[3]).to_f64(), 0.0, 1.0e-3)
+    assert close((cf[2] / cf[3]).to_f64(), 1.0, 1.0e-3)
+
+    // project: view centre at fov 90 maps the point (1, 1, -1) to the top-right corner
+    let centre = base.project(1.0, 64.0, 64.0, geom.Vec3.new(0.0, 0.0, -1.0))
+    assert centre is .Some
+    if centre is .Some(c) {
+        assert close(c.0.to_f64(), 32.0, 1.0e-3) && close(c.1.to_f64(), 32.0, 1.0e-3)
+    }
+    let tr = base.project(1.0, 64.0, 64.0, geom.Vec3.new(1.0, 1.0, -1.0))
+    assert tr is .Some
+    if tr is .Some(c) {
+        assert close(c.0.to_f64(), 64.0, 1.0e-3) && close(c.1.to_f64(), 0.0, 1.0e-3)
+    }
+    assert base.project(1.0, 64.0, 64.0, geom.Vec3.new(0.0, 0.0, 1.0)) is .None
+}
+
+test "Camera.screen_ray hits pixel centres and inverts project" {
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0), geom.Vec3.new(0.0, 1.0, 0.0), std.f32.PI / 2.0, 0.1, 100.0)
+    let (o, d) = cam.screen_ray(50.0, 50.0, 100.0, 100.0)
+    assert o.x == 0.0 && o.y == 0.0 && o.z == 0.0
+    assert close(d.x, 0.0, 1.0e-9) && close(d.y, 0.0, 1.0e-9) && close(d.z, -1.0, 1.0e-9)
+    let (_, dr) = cam.screen_ray(75.0, 50.0, 100.0, 100.0)
+    assert close(dr.x, 0.4472136, 1.0e-5) && close(dr.y, 0.0, 1.0e-9) && close(dr.z, -0.8944272, 1.0e-5)
+    let (_, du) = cam.screen_ray(50.0, 25.0, 100.0, 100.0)
+    assert close(du.x, 0.0, 1.0e-9) && close(du.y, 0.4472136, 1.0e-5) && close(du.z, -0.8944272, 1.0e-5)
+    // centre ray passes through the projected centre point
+    let p = geom.Vec3.new(0.0, 0.0, -2.0)
+    let proj = cam.project(1.0, 100.0, 100.0, p)
+    assert proj is .Some
+    if proj is .Some(pp) {
+        let (_, dc) = cam.screen_ray(pp.0, pp.1, 100.0, 100.0)
+        assert close(dc.x, 0.0, 1.0e-4) && close(dc.y, 0.0, 1.0e-4) && close(dc.z, -1.0, 1.0e-4)
+    }
+}
+
+test "default option constructors hold the documented values" {
+    let p = PointOpts.default()
+    assert p.additive && p.size_scale == 1.0 && p.fade == 1.0 && !p.attenuate && p.ref_dist == 1.0
+    let m = MeshOpts.default()
+    assert m.albedo is .None && m.emissive_map is .None
+    assert m.sun_dir.x == 0.0 && m.sun_dir.y == 1.0 && m.sun_dir.z == 0.0
+    assert m.sun_color[0] == 1.0 && m.ambient[0] == 0.1
+    assert m.emissive[0] == 0.0 && m.emissive_strength == 1.0 && m.alpha == 1.0
+    assert !m.blend_alpha && m.cull_back && m.depth_test
+    assert m.model.m[0] == 1.0 && m.model.m[15] == 1.0
+    let q = QuadOpts.default()
+    assert q.alpha == 1.0 && q.clip is .None
+    assert q.blend is .Normal
+}

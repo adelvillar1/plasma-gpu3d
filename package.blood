@@ -1,0 +1,24 @@
+// gpu3d — Metal-backed 3D rendering over one ObjC bridge (Plasma L2 adapter).
+// entry gpu3d.main = examples/render_points.blood (offscreen render -> PNG;
+// dispatches to gpu3d.bench() when invoked with `-- --bench`).
+// deps: geom (camera/pick matrices), png (readback + round-trip tests),
+//       golden (bridge capture tests), ui (.Blood; external-texture bridge).
+Package {
+    name: "gpu3d"
+    version: "0.1.0"
+    entry: "gpu3d.main"
+    deps: [
+        Dep { name: "geom" },
+        Dep { name: "png" },
+        Dep { name: "golden" },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    ffi: Ffi {
+        symbols: ["gpu3d_*"]
+        macos: Link {
+            c_sources: ["src/gpu3d_metal.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Foundation", "Metal", "QuartzCore", "CoreGraphics"]
+        }
+    }
+}

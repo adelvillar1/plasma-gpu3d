@@ -1,0 +1,81 @@
+/// Tiny offscreen gpu3d example: render an additive point cloud into a
+/// 320x200 RGBA8 sRGB target, read it back and write a PNG file.
+///
+/// Run from the repo root:
+///
+///   blood run --release gpu3d.main              # writes examples/out/points_320x200.png
+///   blood run --release gpu3d.main -- --bench   # prints the release bench report
+namespace gpu3d
+
+priv fn example_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// True when any argument after `--` is `--bench` (`std.os.args()` holds only
+/// the arguments after `--`, starting at index 0).
+priv fn wants_bench() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    for a in args {
+        if a == "--bench" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn example_run() -> u8 needs { std.sys.Stdio, std.sys.Fs, gpu3d.GpuMetal } fails { GpuError, std.sys.IoError } {
+    let ctx = GpuContext.new()?
+    let rt = ctx.target(320u64, 200u64)?
+
+    // 600 points along a two-turn spiral in the XZ plane, warm core to cool tips.
+    let n = 600u64
+    let pos = Vec.with_capacity<f32>(n * 3u64)
+    let col = Vec.with_capacity<f32>(n * 3u64)
+    for i in 0..n {
+        let t = i.to_f64() / n.to_f64()
+        let ang = t * 4.0 * std.f64.PI
+        let r = 0.25 + t * 2.6
+        pos.push((std.f64.cos(ang) * r).to_f32())
+        pos.push(((i % 7u64).to_f64() * 0.02 - 0.06).to_f32())
+        pos.push((std.f64.sin(ang) * r).to_f32())
+        col.push((0.35 + 0.6 * (1.0 - t)).to_f32())
+        col.push((0.45 + 0.3 * t).to_f32())
+        col.push((0.95 - 0.35 * t).to_f32())
+    }
+    let cloud = ctx.point_cloud_uniform(pos.view_of(), col.view_of(), 3.5, 1.0)?
+    let cam = orbit_camera(Orbit.new(0.0, 0.55, 7.5, geom.Vec3.new(0.0, 0.0, 0.0)), 1.0, 0.1, 100.0)
+
+    rt.begin_frame([0.01, 0.015, 0.035, 1.0], 1.0)?
+    rt.draw_points(cloud, cam, PointOpts.default())?
+    rt.end_frame()?
+
+    let bytes = readback_png(rt)?
+    let _ = std.sys.Fs.make_dir_all("examples/out") ?? ()
+    let path = "examples/out/points_320x200.png"
+    std.sys.Fs.write(path, bytes)?
+    let img = rt.readback_rgba8()?
+    example_out("wrote ${path} bytes=${bytes.len()} size=${img.w}x${img.h} gpu_ms=${rt.gpu_ms_last()} fnv1a=${std.hash.fnv1a(img.rgba)}\n")
+
+    cloud.release(ctx)?
+    rt.release()?
+    ctx.drop()
+    0u8
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        if wants_bench() {
+            try {
+                bench()?
+            } catch {
+                GpuError.NoDevice | GpuError.BadInput | GpuError.TooLarge { .. } | GpuError.OutOfMemory | GpuError.BadHandle | GpuError.UnsupportedFormat | GpuError.ShaderCompile | GpuError.Pipeline | GpuError.ReadbackFailed | GpuError.FrameState | GpuError.GpuFailure => 1u8
+            }
+        } else {
+            try {
+                example_run()?
+            } catch {
+                GpuError.NoDevice | GpuError.BadInput | GpuError.TooLarge { .. } | GpuError.OutOfMemory | GpuError.BadHandle | GpuError.UnsupportedFormat | GpuError.ShaderCompile | GpuError.Pipeline | GpuError.ReadbackFailed | GpuError.FrameState | GpuError.GpuFailure | std.sys.IoError { .. } => 1u8
+            }
+        }
+    }
+}

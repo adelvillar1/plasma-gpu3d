@@ -1,0 +1,161 @@
+/// Pure camera and orbit model on `geom.Mat4` (right-handed, Metal clip space).
+/// No GPU, no services: aspect is supplied at projection time.
+namespace gpu3d
+
+/// Largest absolute orbit pitch (radians, ~85.9 degrees): keeps the eye away
+/// from the vertical singularity so `geom.Mat4.look_at` has a usable up vector.
+pub const MAX_PITCH_RAD: f32 = 1.5
+
+/// Orbit-camera state around `target`: `yaw` and `pitch` in radians, `dist`
+/// eye distance in world units.
+///
+/// Convention: `yaw = 0`, `pitch = 0` places the eye at `target + (0, 0, dist)`
+/// looking down -Z with +Y up. Positive `yaw` swings the eye toward +X; positive
+/// `pitch` raises the eye toward +Y. `pitch` is clamped to ±`MAX_PITCH_RAD`
+/// and `dist` to at least 0.001 when the eye is evaluated.
+@derive(Copy)
+pub struct Orbit {
+    /// Yaw angle in radians about +Y.
+    pub yaw: f32
+    /// Pitch angle in radians above the parent plane.
+    pub pitch: f32
+    /// Distance from `target` to the eye.
+    pub dist: f32
+    /// Look-at point in world space.
+    pub target: geom.Vec3
+}
+
+/// Builds an orbit state from its four fields.
+pub fn Orbit.new(yaw: f32, pitch: f32, dist: f32, target: geom.Vec3) -> Orbit {
+    Orbit { yaw: yaw, pitch: pitch, dist: dist, target: target }
+}
+
+/// A pleasant default orbit: yaw 0, pitch 0.35 rad, distance 4, target origin.
+pub fn Orbit.default() -> Orbit {
+    Orbit { yaw: 0.0, pitch: 0.35, dist: 4.0, target: geom.Vec3.new(0.0, 0.0, 0.0) }
+}
+
+priv fn sanitize_angle(a: f32) -> f32 {
+    if a != a {
+        0.0
+    } else {
+        a
+    }
+}
+
+priv fn sanitize_pitch(p: f32) -> f32 {
+    if p != p {
+        return 0.0
+    }
+    if p > MAX_PITCH_RAD {
+        return MAX_PITCH_RAD
+    }
+    if p < -MAX_PITCH_RAD {
+        return -MAX_PITCH_RAD
+    }
+    p
+}
+
+priv fn sanitize_dist(d: f32) -> f32 {
+    if d != d || d < 0.001 {
+        return 0.001
+    }
+    d
+}
+
+/// World-space eye position for an orbit: `target + dist * (cos(pitch) * sin(yaw),
+/// sin(pitch), cos(pitch) * cos(yaw))` after clamping pitch and distance.
+pub fn Orbit.eye(o: Orbit) -> geom.Vec3 {
+    let yaw = sanitize_angle(o.yaw).to_f64()
+    let pitch = sanitize_pitch(o.pitch).to_f64()
+    let dist = sanitize_dist(o.dist).to_f64()
+    let cp = std.f64.cos(pitch)
+    let dx = cp * std.f64.sin(yaw)
+    let dy = std.f64.sin(pitch)
+    let dz = cp * std.f64.cos(yaw)
+    geom.Vec3.new(o.target.x + dx * dist, o.target.y + dy * dist, o.target.z + dz * dist)
+}
+
+/// A perspective camera: eye and look-at target in world space, up vector,
+/// vertical field of view in radians and near/far clip distances.
+pub struct Camera {
+    /// World-space eye position.
+    pub eye: geom.Vec3
+    /// World-space look-at point.
+    pub target: geom.Vec3
+    /// Up hint (world space).
+    pub up: geom.Vec3
+    /// Vertical field of view in radians.
+    pub fov_y_rad: f32
+    /// Near clip distance along the view direction (positive).
+    pub near: f32
+    /// Far clip distance along the view direction (greater than `near`).
+    pub far: f32
+}
+
+/// Builds a camera from its six fields (no validation; `geom.Mat4.perspective`
+/// uses the near/far values as given).
+pub fn Camera.new(eye: geom.Vec3, target: geom.Vec3, up: geom.Vec3, fov_y_rad: f32, near: f32, far: f32) -> Camera {
+    Camera { eye: eye, target: target, up: up, fov_y_rad: fov_y_rad, near: near, far: far }
+}
+
+/// Builds a camera from an orbit state: `eye = orbit.eye()`, up `(0, 1, 0)`.
+pub fn orbit_camera(o: Orbit, fov_y_rad: f32, near: f32, far: f32) -> Camera {
+    Camera.new(o.eye(), o.target, geom.Vec3.new(0.0, 1.0, 0.0), fov_y_rad, near, far)
+}
+
+/// Right-handed view matrix (`geom.Mat4.look_at`: camera at `eye` looking down
+/// -Z in view space).
+pub fn Camera.view(cam: Camera) -> geom.Mat4 {
+    geom.Mat4.look_at(cam.eye, cam.target, cam.up)
+}
+
+/// Metal clip-space perspective projection (`geom.Mat4.perspective`: NDC x/y in
+/// `[-1, 1]`, clip z in `[0, 1]`, near maps to 0 and far to 1). `aspect` is
+/// `width / height` in pixels.
+pub fn Camera.projection(cam: Camera, aspect: f32) -> geom.Mat4 {
+    geom.Mat4.perspective(cam.fov_y_rad, aspect, cam.near, cam.far)
+}
+
+/// Combined `projection * view`: applies the view matrix first, so
+/// `view_projection.transform_homogeneous([p, 1])` yields Metal clip coordinates.
+pub fn Camera.view_projection(cam: Camera, aspect: f32) -> geom.Mat4 {
+    geom.Mat4.mul(cam.projection(aspect), cam.view())
+}
+
+/// Projects a world point to viewport pixels `(x, y)` (top-left origin, y down):
+/// `x = (ndc.x * 0.5 + 0.5) * w`, `y = (0.5 - ndc.y * 0.5) * h`. Returns `.None`
+/// when the point is at or behind the eye (`clip.w <= 0`) or non-finite.
+/// Points nearer than `near` can still produce coordinates (no near clip).
+pub fn Camera.project(cam: Camera, aspect: f32, w: f32, h: f32, p: geom.Vec3) -> Option<(f32, f32)> {
+    let vp = cam.view_projection(aspect)
+    let clip = geom.Mat4.transform_homogeneous(vp, [p.x.to_f32(), p.y.to_f32(), p.z.to_f32(), 1.0])
+    if clip[3] <= 0.0 || clip[3] != clip[3] {
+        return .None
+    }
+    let ndc_x = clip[0] / clip[3]
+    let ndc_y = clip[1] / clip[3]
+    .Some(((ndc_x * 0.5 + 0.5) * w, (0.5 - ndc_y * 0.5) * h))
+}
+
+/// World-space picking ray through a viewport pixel:
+/// `(origin = eye, unit direction)`. `(px, py)` is in pixels with `(0, 0)` at
+/// the top-left of the `w` by `h` viewport; the direction passes through that
+/// pixel's centre when `px` and `py` are pixel coordinates (add 0.5 for centres).
+/// Zero `w`/`h` produces non-finite components; a degenerate `up` collapses the
+/// right/up basis to zero vectors (total, no trap).
+pub fn Camera.screen_ray(cam: Camera, px: f32, py: f32, w: f32, h: f32) -> (geom.Vec3, geom.Vec3) {
+    let aspect = w.to_f64() / h.to_f64()
+    let ndc_x = px.to_f64() / w.to_f64() * 2.0 - 1.0
+    let ndc_y = 1.0 - py.to_f64() / h.to_f64() * 2.0
+    let f = geom.Vec3.normalize(geom.Vec3.sub(cam.target, cam.eye))
+    let r = geom.Vec3.normalize(geom.Vec3.cross(f, cam.up))
+    let u = geom.Vec3.cross(r, f)
+    let tan_y = std.f64.tan(cam.fov_y_rad.to_f64() / 2.0)
+    let tan_x = tan_y * aspect
+    let dir = geom.Vec3.add(
+        geom.Vec3.add(geom.Vec3.scale(r, ndc_x * tan_x), geom.Vec3.scale(u, ndc_y * tan_y)),
+        f,
+    )
+    (cam.eye, geom.Vec3.normalize(dir))
+}

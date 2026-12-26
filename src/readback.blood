@@ -1,0 +1,39 @@
+/// Pixel readback for gpu3d targets: RGBA8 sRGB bytes as `png.Image` and PNG
+/// file bytes via `png.encode`. No window or pkg/ui dependency.
+namespace gpu3d
+
+/// Reads the finished frame of an `Srgba8` target into a `png.Image` (RGBA8,
+/// row-major top-to-bottom, `w * h * 4` bytes, sRGB-encoded as stored).
+///
+/// The frame must be closed with `end_frame()` and the target must have
+/// completed at least one frame: fails `.FrameState` while a frame is open or
+/// before the first completed frame, `.UnsupportedFormat` for an `Rgba16f`
+/// target, `.BadHandle` for a stale target, `.ReadbackFailed` when the GPU blit
+/// fails.
+pub fn RenderTarget.readback_rgba8(rt: RenderTarget) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    if rt.format is .Rgba16f {
+        fail .UnsupportedFormat
+    }
+    let n = rt.w * rt.h * 4u64
+    let buf = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        buf.push(0u8)
+    }
+    let rc = GpuMetal.gpu3d_target_readback(rt.ctx.handle, rt.id, mut buf)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    png.Image { w: rt.w, h: rt.h, rgba: buf }
+}
+
+/// Reads the target back and encodes it as PNG file bytes (`png.encode`):
+/// deterministic for the same pixels, filter 0, single IDAT.
+pub fn readback_png(rt: RenderTarget) -> Vec<u8> needs { gpu3d.GpuMetal } fails { GpuError } {
+    let img = rt.readback_rgba8()?
+    png.encode(img)
+}
+
+/// Convenience: `rt.readback_rgba8()` for callers that pass the target by borrow.
+pub fn readback_image(rt: RenderTarget) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.readback_rgba8()?
+}

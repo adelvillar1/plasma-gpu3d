@@ -1,0 +1,226 @@
+/// GPU context, render targets, typed errors and frame lifecycle for gpu3d.
+///
+/// One `GpuContext` owns a Metal device, command queue, shader library and all
+/// objects created from it (targets, point clouds, meshes, textures). A target
+/// is an offscreen colour texture (`RGBA8Unorm_sRGB` by default, `RGBA16Float`
+/// optional) plus a `Depth32Float` depth texture. Frames are synchronous:
+/// `end_frame` commits one command buffer and waits for the GPU to finish.
+namespace gpu3d
+
+/// Typed failures from gpu3d GPU operations (no panics on device, pipeline,
+/// texture or frame mistakes).
+@derive(Copy, Eq, Show)
+pub enum GpuError {
+    /// No Metal device is available (`MTLCreateSystemDefaultDevice` returned nil).
+    NoDevice
+    /// An argument or buffer length is invalid (zero-sized target, mismatched
+    /// point/mesh/texture array lengths, out-of-range index, singular model matrix).
+    BadInput
+    /// Target or texture dimensions exceed the limit (`MAX_TARGET_DIM` per side
+    /// or `MAX_TARGET_PIXELS` total pixels).
+    TooLarge { w: u64, h: u64 }
+    /// A Metal texture or buffer allocation failed.
+    OutOfMemory
+    /// A handle is not an object of the expected kind in this context (for
+    /// example a double release or an id from another context).
+    BadHandle
+    /// The operation is unsupported for the target format (readback of an
+    /// `Rgba16f` target, external presentation of a non-sRGB target).
+    UnsupportedFormat
+    /// The runtime MSL shader library failed to compile.
+    ShaderCompile
+    /// A Metal render pipeline state failed to build.
+    Pipeline
+    /// The readback blit failed or the GPU frame could not complete.
+    ReadbackFailed
+    /// Frame sequencing error: begin twice, draw/end without begin, readback
+    /// while a frame is open or before any frame completed, or release while open.
+    FrameState
+    /// The GPU command buffer failed to complete.
+    GpuFailure
+}
+
+/// Colour format of an offscreen render target.
+@derive(Copy, Eq, Show)
+pub enum TargetFormat {
+    /// `MTLPixelFormatRGBA8Unorm_sRGB`: colours are linear in the shader and
+    /// stored/read back as sRGB-encoded bytes (default; matches external
+    /// presentation into pkg/ui's `BGRA8Unorm_sRGB` surface).
+    Srgba8
+    /// `MTLPixelFormatRGBA16Float`: linear half-float colours; no RGBA8 readback
+    /// in v0.1 (reserved for bloom/tonemap passes).
+    Rgba16f
+}
+
+/// Maximum target/texture side length in pixels.
+pub const MAX_TARGET_DIM: u64 = 16384
+/// Maximum target/texture pixel count (`w * h`), 256 MiB of RGBA8.
+pub const MAX_TARGET_PIXELS: u64 = 67_108_864
+/// Maximum point count accepted by one point cloud upload.
+pub const MAX_POINTS: u64 = 20_000_000
+
+priv fn map_error(code: i64) -> GpuError {
+    if code == -1i64 {
+        return .BadInput
+    }
+    if code == -2i64 {
+        return .NoDevice
+    }
+    if code == -3i64 {
+        return .OutOfMemory
+    }
+    if code == -4i64 {
+        return .ShaderCompile
+    }
+    if code == -5i64 {
+        return .Pipeline
+    }
+    if code == -6i64 {
+        return .BadHandle
+    }
+    if code == -7i64 {
+        return .ReadbackFailed
+    }
+    if code == -8i64 {
+        return .FrameState
+    }
+    if code == -9i64 {
+        return .UnsupportedFormat
+    }
+    .GpuFailure
+}
+
+/// Owner handle for a Metal device, command queue and object registry.
+///
+/// Create with `GpuContext.new()` (needs `{ gpu3d.GpuMetal }`), release with
+/// `ctx.drop()`. A context must be used from one thread at a time.
+@derive(Copy)
+pub struct GpuContext {
+    priv handle: u64
+}
+
+/// Creates a Metal context on `MTLCreateSystemDefaultDevice()`. Fails
+/// `.NoDevice` when Metal is unavailable. No shader compiling happens here:
+/// the MSL library and pipelines are built lazily on the first draw.
+pub fn GpuContext.new() -> GpuContext needs { gpu3d.GpuMetal } fails { GpuError } {
+    let handle = GpuMetal.gpu3d_ctx_new()
+    if handle == 0u64 {
+        fail .NoDevice
+    }
+    GpuContext { handle: handle }
+}
+
+/// Releases the context and every object still registered in it (targets,
+/// point clouds, meshes, textures). A target currently bound to a pkg/ui
+/// external slot stays alive through pkg/ui's own retain until the slot is
+/// cleared or rebound; call `Window.clear_external` before dropping if you want
+/// a deterministic teardown.
+pub fn GpuContext.drop(mut ctx: GpuContext) needs { gpu3d.GpuMetal } {
+    if ctx.handle != 0u64 {
+        let _ = GpuMetal.gpu3d_ctx_free(ctx.handle)
+        ctx.handle = 0u64
+    }
+}
+
+/// An offscreen colour + depth render target owned by a `GpuContext`.
+///
+/// Draw into it between `rt.begin_frame(...)` and `rt.end_frame()`, then
+/// `rt.readback_rgba8()` (or `readback_png`), or present its texture into a
+/// pkg/ui window with `present_to_window`.
+@derive(Copy)
+pub struct RenderTarget {
+    /// Width in pixels.
+    pub w: u64
+    /// Height in pixels.
+    pub h: u64
+    /// Colour format.
+    pub format: TargetFormat
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// Creates an `RGBA8Unorm_sRGB` target with a `Depth32Float` depth buffer.
+/// Fails `.BadInput` for a zero dimension and `.TooLarge` past the limits.
+pub fn GpuContext.target(ctx: GpuContext, w: u64, h: u64) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
+    GpuContext.target_with_format(ctx, w, h, .Srgba8)?
+}
+
+/// Creates a target with an explicit colour format. `w == 0` or `h == 0` fails
+/// `.BadInput`; sizes over `MAX_TARGET_DIM` / `MAX_TARGET_PIXELS` fail
+/// `.TooLarge { w, h }`.
+pub fn GpuContext.target_with_format(
+    ctx: GpuContext,
+    w: u64,
+    h: u64,
+    format: TargetFormat,
+) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 {
+        fail .BadInput
+    }
+    if w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .TooLarge { w: w, h: h }
+    }
+    let kind: u64 = match format {
+        .Srgba8 => 0u64
+        .Rgba16f => 1u64
+    }
+    let rc = GpuMetal.gpu3d_target_new(ctx.handle, w, h, kind)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    RenderTarget { w: w, h: h, format: format, ctx: ctx, id: rc.to_u64() }
+}
+
+/// Releases the target's colour and depth textures. Fails `.FrameState` while
+/// a frame is open and `.BadHandle` when the target was already released.
+pub fn RenderTarget.release(rt: RenderTarget) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_target_free(rt.ctx.handle, rt.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Begins a frame: clears colour to `clear` (linear RGBA, converted to sRGB on
+/// a `Srgba8` target) and depth to `clear_depth` (1.0 is far), then opens the
+/// render encoder. All draws between `begin_frame` and `end_frame` encode into
+/// one command buffer. Fails `.FrameState` when a frame is already open.
+pub fn RenderTarget.begin_frame(
+    rt: RenderTarget,
+    clear: [f32; 4],
+    clear_depth: f32,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_target_begin(rt.ctx.handle, rt.id, clear[0], clear[1], clear[2], clear[3], clear_depth)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Ends the frame, commits its command buffer and waits for GPU completion.
+/// After this returns, the target's texture holds the finished frame and
+/// `rt.gpu_ms_last()` reports the GPU time for it. Fails `.FrameState` when no
+/// frame is open.
+pub fn RenderTarget.end_frame(rt: RenderTarget) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_target_end(rt.ctx.handle, rt.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// GPU execution time of the most recently completed frame on this target, in
+/// milliseconds, from `MTLCommandBuffer.GPUStartTime` / `GPUEndTime`. Returns
+/// 0.0 before the first completed frame or when the driver reports no span.
+pub fn RenderTarget.gpu_ms_last(rt: RenderTarget) -> f64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_target_gpu_ms(rt.ctx.handle, rt.id)
+}
+
+/// Raw `MTLTexture` pointer (`uintptr_t`) of the target's colour texture, or 0
+/// for a bad handle. Exists for `present_to_window`; the context keeps the
+/// texture alive until `rt.release()` / `ctx.drop()`.
+pub fn RenderTarget.texture_ptr(rt: RenderTarget) -> u64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_target_texture_ptr(rt.ctx.handle, rt.id)
+}
+
+/// Raw GPU time (ms) of the last completed frame on this context, or 0.0.
+pub fn GpuContext.gpu_ms_last(ctx: GpuContext) -> f64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ctx_gpu_ms_last(ctx.handle)
+}

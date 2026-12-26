@@ -1,0 +1,166 @@
+/// Bridge integration tests: a headless pkg/ui window presents a gpu3d
+/// `RenderTarget` through `ui.Window.bind_external(.MetalTexture, ...)`, draws
+/// it with `View.image(image_id(slot))`, and `golden.capture_frame` /
+/// `golden.capture_png` read back the pixels pkg/ui composited.
+///
+/// Mandatory rule exercised throughout: call `scene.invalidate()` before every
+/// GPU-driven `step_with`, and `present` before capturing.
+namespace gpu3d
+
+@derive(Copy)
+pub struct BridgePaint {
+    slot: u32
+    w: f32
+    h: f32
+}
+
+priv fn bridge_draw(p: BridgePaint, mut v: ui.View<u32>) {
+    let id = image_id(ui.ExternalSlot { raw: p.slot })
+    v.image("gpu", ui.Size { w: p.w, h: p.h }, id)
+}
+
+priv fn adiff_b(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+/// Max per-channel difference between two same-size RGBA images.
+priv fn max_diff(a: png.Image, b: png.Image) -> u64 {
+    let worst: u64 = 0
+    let i: u64 = 0
+    while i < a.rgba.len() {
+        let d = adiff_b(a.rgba[i], b.rgba[i])
+        if d > worst {
+            worst = d
+        }
+        i += 1u64
+    }
+    worst
+}
+
+priv fn px_b(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn near_b(got: [u8; 4], r: u8, g: u8, b: u8, a: u8, tol: u64) -> bool {
+    adiff_b(got[0], r) <= tol && adiff_b(got[1], g) <= tol && adiff_b(got[2], b) <= tol && adiff_b(got[3], a) <= tol
+}
+
+priv fn flat_tex_b(ctx: GpuContext, r: u8, g: u8, b: u8, a: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(4u64)
+    v.push(r)
+    v.push(g)
+    v.push(b)
+    v.push(a)
+    ctx.texture(v.view_of(), 1u64, 1u64, true)?
+}
+
+test "headless pkg/ui window shows the gpu3d Metal texture and captures it" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal } {
+        let out_dir = "tests/out"
+        let _ = std.sys.Fs.make_dir_all(out_dir) ?? ()
+
+        let sh = ui.Window.open(320.0, 220.0, "gpu3d bridge", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        let slot = ui.ExternalSlot.new(1u32) ?? ui.ExternalSlot { raw: 1u32 }
+        let scene = ui.Scene.open<u32>(64u64, 320.0, 220.0)
+        scene.prefer(ui.MotionPref.Instant)
+        let paint = BridgePaint { slot: 1u32, w: 320.0, h: 220.0 }
+
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(320u64, 220u64)?
+        let white = flat_tex_b(ctx, 255u8, 255u8, 255u8, 255u8)?
+
+        // frame 1: sRGB clear (0.25, 0.5, 0.75) + an opaque white quad
+        rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt.draw_textured_quad(white, QuadTransform.from_rect(20.0, 20.0, 40.0, 24.0), QuadOpts.default())?
+        rt.end_frame()?
+        let expected1 = rt.readback_rgba8()?
+        assert near_b(px_b(expected1, 30u64, 30u64), 255u8, 255u8, 255u8, 255u8, 0u64)
+        assert near_b(px_b(expected1, 5u64, 5u64), 137u8, 188u8, 225u8, 255u8, 0u64)
+
+        let bound = present_to_window(ctx, mut sh, rt, slot, false)?
+        assert bound
+        // REQUIRED for GPU-driven frames: invalidate before stepping
+        scene.invalidate()
+        let kind = scene.step_with(paint, mut sh, ui.OutlineText {}, bridge_draw)
+        let _ = ui.Window.present(mut sh, mut scene, kind, true)
+
+        let frame1 = golden.capture_frame(sh, 320u64, 220u64)?
+        assert frame1.w == 320u64 && frame1.h == 220u64
+        // pkg/ui composited the external texture 1:1 (1 pt = 1 px, opaque alpha)
+        assert max_diff(frame1, expected1) <= 1u64
+        assert near_b(px_b(frame1, 30u64, 30u64), 255u8, 255u8, 255u8, 255u8, 1u64)
+        assert near_b(px_b(frame1, 5u64, 5u64), 137u8, 188u8, 225u8, 255u8, 1u64)
+
+        // golden.capture_png writes the presented frame to a PNG file
+        let png_path = "tests/out/bridge_gpu3d.png"
+        assert golden.capture_png(sh, png_path)
+        let bytes = std.sys.Fs.read(png_path)?
+        let saved = png.decode(bytes)?
+        assert saved.w == 320u64 && saved.h == 220u64
+        assert max_diff(saved, frame1) == 0u64
+
+        // frame 2: mutate the same texture in place; invalidate + step + present
+        rt.begin_frame([0.1, 0.5, 0.9, 1.0], 1.0)?
+        rt.end_frame()?
+        let expected2 = rt.readback_rgba8()?
+        let bound2 = present_to_window(ctx, mut sh, rt, slot, false)?
+        assert bound2
+        scene.invalidate()
+        let kind2 = scene.step_with(paint, mut sh, ui.OutlineText {}, bridge_draw)
+        let _ = ui.Window.present(mut sh, mut scene, kind2, true)
+        let frame2 = golden.capture_frame(sh, 320u64, 220u64)?
+        assert max_diff(frame2, expected2) <= 1u64
+        assert near_b(px_b(frame2, 5u64, 5u64), srgb8_from_linear(0.1), 188u8, srgb8_from_linear(0.9), 255u8, 1u64)
+        // the white quad from frame 1 is gone (fresh clear)
+        assert near_b(px_b(frame2, 30u64, 30u64), srgb8_from_linear(0.1), 188u8, srgb8_from_linear(0.9), 255u8, 1u64)
+
+        // Rgba16f targets are rejected for external presentation with a typed error
+        let rt16 = ctx.target_with_format(8u64, 8u64, TargetFormat.Rgba16f)?
+        let tag16 = try {
+            let _ = present_to_window(ctx, mut sh, rt16, slot, false)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 3u64
+            _ => ?
+        }
+        assert tag16 == 3u64
+        rt16.release()?
+
+        // rebind the slot to a half-alpha straight-alpha target
+        let rt_a = ctx.target(320u64, 220u64)?
+        rt_a.begin_frame([0.75, 0.25, 0.5, 0.5], 1.0)?
+        rt_a.end_frame()?
+        let bound_a = present_to_window(ctx, mut sh, rt_a, slot, false)?
+        assert bound_a
+        scene.invalidate()
+        let kind_a = scene.step_with(paint, mut sh, ui.OutlineText {}, bridge_draw)
+        let _ = ui.Window.present(mut sh, mut scene, kind_a, true)
+        // straight texels (premultiplied=false): golden.capture_png un-premultiplies
+        // the frame, so the authored sRGB colour is recovered at alpha 128.
+        // (golden.capture_frame returns raw premultiplied frame bytes instead.)
+        let path_a = "tests/out/bridge_alpha_straight.png"
+        assert golden.capture_png(sh, path_a)
+        let saved_a = png.decode(std.sys.Fs.read(path_a)?)?
+        assert near_b(px_b(saved_a, 10u64, 10u64), 225u8, 137u8, 189u8, 128u8, 2u64)
+
+        // same texture declared premultiplied: pkg/ui skips the *alpha step -> brighter
+        let bound_p = present_to_window(ctx, mut sh, rt_a, slot, true)?
+        assert bound_p
+        scene.invalidate()
+        let kind_p = scene.step_with(paint, mut sh, ui.OutlineText {}, bridge_draw)
+        let _ = ui.Window.present(mut sh, mut scene, kind_p, true)
+        let path_p = "tests/out/bridge_alpha_premul.png"
+        assert golden.capture_png(sh, path_p)
+        let saved_p = png.decode(std.sys.Fs.read(path_p)?)?
+        assert near_b(px_b(saved_p, 10u64, 10u64), 255u8, 187u8, 255u8, 128u8, 2u64)
+
+        // unbind and release
+        unbind_window(mut sh, slot)
+        rt_a.release()?
+        rt.release()?
+        ctx.drop()
+        sh.close()
+    }
+}

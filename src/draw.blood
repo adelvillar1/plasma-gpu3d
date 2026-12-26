@@ -1,0 +1,259 @@
+/// Per-frame draw options and the `RenderTarget` draw API for gpu3d.
+///
+/// Every draw encodes into the frame opened by `rt.begin_frame(...)` and must be
+/// followed by `rt.end_frame()`. Draw order is submission order; the shared
+/// depth buffer resolves occluded lit-mesh fragments (`depth_test`). Points and
+/// affine quads never depth-test or write depth.
+namespace gpu3d
+
+/// Options for `rt.draw_points(...)`.
+@derive(Copy)
+pub struct PointOpts {
+    /// `true` (default): additive `src.rgb * src.a + dst.rgb` (Three.js
+    /// AdditiveBlending). `false`: normal straight-alpha over blending.
+    pub additive: bool
+    /// Multiplies every point's pixel diameter (`size_px = size * size_scale`).
+    pub size_scale: f32
+    /// Global alpha multiplier applied to every point's alpha.
+    pub fade: f32
+    /// When `true`, multiplies `size_px` by `ref_dist / clip_w` (perspective
+    /// attenuation: points at distance `ref_dist` keep their size, farther
+    /// points shrink; clamped below at `clip_w = 1e-4`).
+    pub attenuate: bool
+    /// Reference distance in world units for `attenuate`.
+    pub ref_dist: f32
+}
+
+/// Default point options: additive, `size_scale` 1, `fade` 1, no attenuation,
+/// `ref_dist` 1.
+pub fn PointOpts.default() -> PointOpts {
+    PointOpts { additive: true, size_scale: 1.0, fade: 1.0, attenuate: false, ref_dist: 1.0 }
+}
+
+/// Options for `rt.draw_mesh(...)`.
+pub struct MeshOpts {
+    /// Model matrix (column-major f32). Its upper-left 3x3 must be invertible
+    /// (a singular model fails `.BadInput`).
+    pub model: geom.Mat4
+    /// Albedo texture sampled in UV space. `.None` binds a 1x1 white sRGB
+    /// texture, so lighting alone colours the mesh.
+    pub albedo: Option<Texture>
+    /// Optional emissive colour map (sRGB), added on top of lighting and scaled
+    /// by `emissive_strength`. `.None` adds nothing.
+    pub emissive_map: Option<Texture>
+    /// World-space direction **toward** the sun (normalized in the shader; a
+    /// zero vector gives no Lambert term).
+    pub sun_dir: geom.Vec3
+    /// Sun colour times intensity (linear RGB).
+    pub sun_color: [f32; 3]
+    /// Ambient colour (linear RGB).
+    pub ambient: [f32; 3]
+    /// Constant additive emissive colour (linear RGB).
+    pub emissive: [f32; 3]
+    /// Multiplier for `emissive_map` (ignored when no map is bound; a map
+    /// with strength 0 adds nothing).
+    pub emissive_strength: f32
+    /// Opacity multiplier on the albedo alpha (1.0 = opaque).
+    pub alpha: f32
+    /// Enable straight-alpha over blending (`src.a, 1 - src.a`) for rings and
+    /// veils. `false` writes colour and alpha directly (opaque).
+    pub blend_alpha: bool
+    /// Cull back faces (front faces are counter-clockwise in world space as
+    /// seen from outside; see the README winding note).
+    pub cull_back: bool
+    /// Depth test `less_equal` with depth writes (needed for correct occlusion);
+    /// `false` compares `always` and writes no depth.
+    pub depth_test: bool
+}
+
+/// Default mesh options: identity model, no textures, sun straight up at
+/// `(0, 1, 0)` with white sun `[1, 1, 1]`, ambient `[0.1, 0.1, 0.1]`, no
+/// emissive, `alpha` 1, opaque (no alpha blend), back-face culling on and
+/// depth testing on.
+pub fn MeshOpts.default() -> MeshOpts {
+    MeshOpts {
+        model: geom.Mat4.identity(),
+        albedo: .None,
+        emissive_map: .None,
+        sun_dir: geom.Vec3.new(0.0, 1.0, 0.0),
+        sun_color: [1.0, 1.0, 1.0],
+        ambient: [0.1, 0.1, 0.1],
+        emissive: [0.0, 0.0, 0.0],
+        emissive_strength: 1.0,
+        alpha: 1.0,
+        blend_alpha: false,
+        cull_back: true,
+        depth_test: true,
+    }
+}
+
+/// Blend mode for `rt.draw_textured_quad(...)`.
+@derive(Copy, Eq, Show)
+pub enum QuadBlend {
+    /// Straight-alpha over: `src.rgb * src.a + dst.rgb * (1 - src.a)`.
+    Normal
+    /// Screen: `src.rgb * (1 - dst.rgb) + dst.rgb` (WebGL screen blend with
+    /// factors source `oneMinusDestinationColor`, destination `one`). `alpha`
+    /// scales the source colour so fading a plate fades its screen contribution.
+    Screen
+}
+
+/// Options for `rt.draw_textured_quad(...)`.
+@derive(Copy)
+pub struct QuadOpts {
+    /// Opacity in `[0, 1]` (multiplies source alpha; for `Screen`, also the
+    /// source colour).
+    pub alpha: f32
+    /// `Normal` (straight-alpha over) or `Screen`.
+    pub blend: QuadBlend
+    /// Optional integer-aligned scissor rectangle in viewport pixels (top-left
+    /// origin, y down): fragments outside are discarded. `.None` clips only to
+    /// the target bounds.
+    pub clip: Option<geom.Rect>
+}
+
+/// Default quad options: opaque, normal blend, no scissor clip.
+pub fn QuadOpts.default() -> QuadOpts {
+    QuadOpts { alpha: 1.0, blend: .Normal, clip: .None }
+}
+
+/// Draws a point cloud: `cloud.count` screen-facing quads centred on each
+/// point's projection, each `size * opts.size_scale` pixels wide (optionally
+/// distance-attenuated). Colour is `rgb * (alpha * fade)` with blending chosen
+/// by `opts.additive`; no depth test or write.
+///
+/// The camera is projected for the target's aspect ratio (`rt.w / rt.h`) with
+/// `Camera.view_projection`. Points behind the eye are clipped by hardware
+/// (`w <= 0`); fragments outside the target are clipped by Metal. Fails
+/// `.FrameState` when no frame is open, `.BadHandle` for a stale cloud.
+pub fn RenderTarget.draw_points(
+    rt: RenderTarget,
+    cloud: PointCloud,
+    cam: Camera,
+    opts: PointOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let atten: u64 = if opts.attenuate { 1u64 } else { 0u64 }
+    let additive: u64 = if opts.additive { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_draw_points(
+        rt.ctx.handle,
+        rt.id,
+        cloud.id,
+        vp.m,
+        rt.w.to_f32(),
+        rt.h.to_f32(),
+        opts.size_scale,
+        opts.fade,
+        atten,
+        opts.ref_dist,
+        additive,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Draws an indexed triangle mesh with Lambert sun + ambient lighting and an
+/// optional albedo/emissive texture:
+///
+/// `color = albedo.rgb * (ambient + sun_color * max(dot(N, sun_dir), 0)) +
+///          emissive + emissive_map.rgb * emissive_strength`
+/// `alpha = albedo.a * alpha`
+///
+/// Normals are transformed by `geom.Mat4.normal_matrix(model)` and normalized
+/// per fragment. Colours are linear; an `Srgba8` target encodes to sRGB on
+/// write. Fails `.BadInput` for a singular model matrix, `.FrameState` without
+/// an open frame, `.BadHandle` for a stale mesh/texture handle.
+pub fn RenderTarget.draw_mesh(
+    rt: RenderTarget,
+    mesh: Mesh,
+    cam: Camera,
+    opts: MeshOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
+        .Some(nm) => nm
+        .None => fail .BadInput
+    }
+    let albedo_id: u64 = match opts.albedo {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let emissive_id: u64 = match opts.emissive_map {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let em_strength: f32 = match opts.emissive_map {
+        .Some(_) => opts.emissive_strength
+        .None => 0.0
+    }
+    let uniforms = mesh_uniform_floats(
+        opts.model,
+        vp,
+        normal_mat,
+        opts.sun_dir,
+        opts.sun_color,
+        opts.ambient,
+        opts.emissive,
+        em_strength,
+        opts.alpha,
+    )
+    let flags: u64 =
+        (if opts.cull_back { 1u64 } else { 0u64 })
+        + (if opts.depth_test { 2u64 } else { 0u64 })
+        + (if opts.blend_alpha { 4u64 } else { 0u64 })
+    let rc = GpuMetal.gpu3d_draw_mesh(rt.ctx.handle, rt.id, mesh.id, albedo_id, emissive_id, uniforms.view_of(), flags)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Draws a textured quad in viewport pixel space through an affine 2x3
+/// transform: unit-quad `(u, v)` maps to pixel `(a*u + b*v + tx, c*u + d*v + ty)`
+/// with `(0, 0)` at the top-left of the target (y down). Texture UV `(0, 0)` is
+/// the top-left texel (Metal convention); sampling is linear with clamp-to-edge.
+///
+/// Blend mode and opacity come from `opts`; an optional `opts.clip` rectangle
+/// is applied as an integer scissor rect (rounded outward and clamped to the
+/// target). No depth test or write. Fails `.FrameState` without an open frame,
+/// `.BadHandle` for a stale texture.
+pub fn RenderTarget.draw_textured_quad(
+    rt: RenderTarget,
+    tex: Texture,
+    transform: QuadTransform,
+    opts: QuadOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let xf: [f32; 6] = [transform.a, transform.b, transform.c, transform.d, transform.tx, transform.ty]
+    let screen: u64 = match opts.blend {
+        .Normal => 0u64
+        .Screen => 1u64
+    }
+    let use_clip: u64 = 0u64
+    let clip_vals: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    if opts.clip is .Some(r) {
+        use_clip = 1u64
+        clip_vals[0] = r.x.to_f32()
+        clip_vals[1] = r.y.to_f32()
+        clip_vals[2] = (r.x + r.w).to_f32()
+        clip_vals[3] = (r.y + r.h).to_f32()
+    }
+    let no_clip: [f32] = []
+    let clip_slice: [f32] = if use_clip == 1u64 { clip_vals } else { no_clip }
+    let rc = GpuMetal.gpu3d_draw_quad(
+        rt.ctx.handle,
+        rt.id,
+        tex.id,
+        xf,
+        rt.w.to_f32(),
+        rt.h.to_f32(),
+        opts.alpha,
+        screen,
+        clip_slice,
+        use_clip,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
