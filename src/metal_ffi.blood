@@ -33,6 +33,7 @@ pub extern service GpuMetal {
 
     fn gpu3d_draw_points(ctx: u64, target: u64, cloud: u64, vp: [f32], w: f32, h: f32, size_scale: f32, fade: f32, attenuate: u64, ref_dist: f32, additive: u64) -> i64 = "gpu3d_draw_points"
     fn gpu3d_draw_mesh(ctx: u64, target: u64, mesh: u64, albedo: u64, emissive: u64, uniforms: [f32], flags: u64) -> i64 = "gpu3d_draw_mesh"
+    fn gpu3d_draw_mesh_depth(ctx: u64, target: u64, mesh: u64, model: [f32], vp: [f32], cull: u64, depth_test: u64) -> i64 = "gpu3d_draw_mesh_depth"
     fn gpu3d_draw_quad(ctx: u64, target: u64, tex: u64, transform: [f32], w: f32, h: f32, alpha: f32, screen: u64, clip: [f32], use_clip: u64, u0: f32, v0: f32, u1: f32, v1: f32) -> i64 = "gpu3d_draw_quad"
     fn gpu3d_draw_quad4(ctx: u64, target: u64, tex: u64, corners: [f32], w: f32, h: f32, alpha: f32, screen: u64, clip: [f32], use_clip: u64, u0: f32, v0: f32, u1: f32, v1: f32) -> i64 = "gpu3d_draw_quad4"
     fn gpu3d_draw_custom(ctx: u64, target: u64, shader: u64, uniforms: [f32], mut msg: [u8]) -> i64 = "gpu3d_draw_custom"
@@ -53,4 +54,10 @@ pub extern service GpuMetal {
     fn gpu3d_post_new(ctx: u64) -> i64 = "gpu3d_post_new"
     fn gpu3d_post_free(ctx: u64, id: u64) -> i64 = "gpu3d_post_free"
     fn gpu3d_post_process(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64) -> i64 = "gpu3d_post_process"
+
+    fn gpu3d_ao_new(ctx: u64) -> i64 = "gpu3d_ao_new"
+    fn gpu3d_ao_free(ctx: u64, id: u64) -> i64 = "gpu3d_ao_free"
+    fn gpu3d_ao_ms(ctx: u64, id: u64) -> f64 = "gpu3d_ao_ms"
+    fn gpu3d_ao_compute(ctx: u64, id: u64, target: u64, proj: [f32], inv_proj: [f32], radius: f32, bias: f32, samples: u64, edge_guard: u64, strength: f32) -> i64 = "gpu3d_ao_compute"
+    fn gpu3d_target_set_ao(ctx: u64, target: u64, ao: u64) -> i64 = "gpu3d_target_set_ao"
 }

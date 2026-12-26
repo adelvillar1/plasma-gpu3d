@@ -84,6 +84,11 @@ pub struct MeshOpts {
     /// Default `true`; has no effect when no shadow map is bound
     /// (`RenderTarget.set_shadow`), so v0.1–v0.5 output is unchanged.
     pub receive_shadow: bool
+    /// Multiplies only the ambient + hemisphere lighting terms by the target's
+    /// bound SSAO result (v0.8.0; `AoPass.compute` binds it). Default `false`;
+    /// has no effect when no AO was computed on the target, so v0.7 output is
+    /// byte-identical (the sun/emissive terms are never scaled by AO).
+    pub ao: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -168,6 +173,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         depth_test: true,
         cast_shadow: false,
         receive_shadow: true,
+        ao: false,
     }
 }
 
@@ -357,6 +363,7 @@ pub fn RenderTarget.draw_mesh(
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
         + (if opts.blend_alpha { 4u64 } else { 0u64 })
+        + (if opts.ao { 8u64 } else { 0u64 })
     let rc = GpuMetal.gpu3d_draw_mesh(rt.ctx.handle, rt.id, mesh.id, albedo_id, emissive_id, uniforms.view_of(), flags)
     if rc < 0i64 {
         fail map_error(rc)

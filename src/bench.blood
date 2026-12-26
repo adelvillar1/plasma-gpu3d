@@ -357,6 +357,248 @@ priv fn bench_hdr_post(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.Gpu
     ok
 }
 
+/// v0.8.0: SSAO scene — ground + box depth pre-pass, half-res AO compute
+/// (12 samples + bilateral blur + full-res apply), forward lit mesh pass
+/// sampling AO for ambient + hemisphere. Reports prepass / AO / forward /
+/// combined scene timings and how many pixels AO changed (AO-off vs AO-on).
+priv fn bench_build_ao_meshes(ctx: GpuContext) -> (Mesh, Mesh) needs { gpu3d.GpuMetal } fails { GpuError } {
+    // ground: 160 m square y=0, normal +Y, CCW from above
+    let half = 80.0f32
+    let gp = Vec.with_capacity<f32>(12u64)
+    let gn = Vec.with_capacity<f32>(12u64)
+    let gu = Vec.with_capacity<f32>(8u64)
+    let gi = Vec.with_capacity<u32>(6u64)
+    gp.push(-half)
+    gp.push(0.0)
+    gp.push(-half)
+    gp.push(-half)
+    gp.push(0.0)
+    gp.push(half)
+    gp.push(half)
+    gp.push(0.0)
+    gp.push(half)
+    gp.push(half)
+    gp.push(0.0)
+    gp.push(-half)
+    for _ in 0..4u64 {
+        gn.push(0.0)
+        gn.push(1.0)
+        gn.push(0.0)
+        gu.push(0.0)
+        gu.push(0.0)
+    }
+    gi.push(0u32)
+    gi.push(1u32)
+    gi.push(2u32)
+    gi.push(0u32)
+    gi.push(2u32)
+    gi.push(3u32)
+    let ground = ctx.mesh(gp.view_of(), gn.view_of(), gu.view_of(), gi.view_of())?
+
+    // box centred (0, 0.8, -2.0), half (0.8, 0.8, 0.8): 6 outward CCW faces
+    let bp = Vec.with_capacity<f32>(72u64)
+    let bn = Vec.with_capacity<f32>(72u64)
+    let bu = Vec.with_capacity<f32>(48u64)
+    let bi = Vec.with_capacity<u32>(36u64)
+    let cx = 0.0f32
+    let cy = 0.8f32
+    let cz = -2.0f32
+    let hx = 0.8f32
+    let hy = 0.8f32
+    let hz = 0.8f32
+    // face definitions: center xyz, a xyz, b xyz, normal xyz
+    let defs: [f32; 66] = [
+        cx + hx, cy, cz, 0.0, hy, 0.0, 0.0, 0.0, hz, 1.0, 0.0,
+        cx - hx, cy, cz, 0.0, 0.0, hz, 0.0, hy, 0.0, -1.0, 0.0,
+        cx, cy + hy, cz, 0.0, 0.0, hz, hx, 0.0, 0.0, 0.0, 1.0,
+        cx, cy - hy, cz, hx, 0.0, 0.0, 0.0, 0.0, hz, 0.0, -1.0,
+        cx, cy, cz + hz, hx, 0.0, 0.0, 0.0, hy, 0.0, 0.0, 0.0,
+        cx, cy, cz - hz, 0.0, hy, 0.0, hx, 0.0, 0.0, 0.0, 0.0,
+    ]
+    for f in 0..6u64 {
+        let o = f * 10u64
+        let fx = defs[o]
+        let fy = defs[o + 1u64]
+        let fz = defs[o + 2u64]
+        let ax = defs[o + 3u64]
+        let ay = defs[o + 4u64]
+        let az = defs[o + 5u64]
+        let bx = defs[o + 6u64]
+        let by = defs[o + 7u64]
+        let bz = defs[o + 8u64]
+        let nx: f32 = if f == 0u64 { 1.0 } else if f == 1u64 { -1.0 } else { 0.0 }
+        let ny: f32 = if f == 2u64 { 1.0 } else if f == 3u64 { -1.0 } else { 0.0 }
+        let nz: f32 = if f == 4u64 { 1.0 } else if f == 5u64 { -1.0 } else { 0.0 }
+        let base = bp.len() / 3u64
+        let xs: [f32; 4] = [fx - ax - bx, fx + ax - bx, fx + ax + bx, fx - ax + bx]
+        let ys: [f32; 4] = [fy - ay - by, fy + ay - by, fy + ay + by, fy - ay + by]
+        let zs: [f32; 4] = [fz - az - bz, fz + az - bz, fz + az + bz, fz - az + bz]
+        for i in 0..4u64 {
+            bp.push(xs[i])
+            bp.push(ys[i])
+            bp.push(zs[i])
+            bn.push(nx)
+            bn.push(ny)
+            bn.push(nz)
+            bu.push(0.0)
+            bu.push(0.0)
+        }
+        bi.push(base.to_u32())
+        bi.push((base + 1u64).to_u32())
+        bi.push((base + 2u64).to_u32())
+        bi.push(base.to_u32())
+        bi.push((base + 2u64).to_u32())
+        bi.push((base + 3u64).to_u32())
+    }
+    let box = ctx.mesh(bp.view_of(), bn.view_of(), bu.view_of(), bi.view_of())?
+    (ground, box)
+}
+
+priv fn bench_ao(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let opts = TargetOpts { w: BENCH_W, h: BENCH_H, format: .Srgba8, samples: TARGET_SAMPLES_1X, depth_readable: true }
+    let rt = ctx.target_opts(opts)?
+    let (ground, box) = bench_build_ao_meshes(ctx)?
+    let cam = Camera.new(
+        geom.Vec3.new(0.0, 2.4, 3.8),
+        geom.Vec3.new(0.0, 0.4, -1.2),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.959931,
+        0.1,
+        100.0,
+    )
+    let pre_opts = MeshOpts.default()
+    let fwd = MeshOpts.default()
+    fwd.sun_dir = geom.Vec3.new(0.4, 0.6, 0.7)
+    fwd.sun_color = [0.8, 0.75, 0.7]
+    fwd.ambient = [0.15, 0.16, 0.18]
+    fwd.hemi = .Some(Hemi.new([0.3, 0.32, 0.36], [0.08, 0.08, 0.09]))
+    fwd.ao = true
+    let ao = Ao.new()
+    let pass = ctx.ao_pass()?
+    let clear: [f32; 4] = [0.01, 0.012, 0.02, 1.0]
+    // Warm up: prepass, AO compute, forward frame; then AO on/off readback diff.
+    for _ in 0..BENCH_WARMUP {
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh_depth(ground, cam, pre_opts)?
+        rt.draw_mesh_depth(box, cam, pre_opts)?
+        rt.end_frame()?
+        pass.compute(rt, cam, ao)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, cam, fwd)?
+        rt.draw_mesh(box, cam, fwd)?
+        rt.end_frame()?
+    }
+    // Evidence: AO changes pixels (on vs off).
+    rt.begin_frame(clear, 1.0)?
+    rt.draw_mesh(ground, cam, fwd)?
+    rt.draw_mesh(box, cam, fwd)?
+    rt.end_frame()?
+    let img_on = rt.readback_rgba8()?
+    let fwd_off = MeshOpts.default()
+    fwd_off.sun_dir = fwd.sun_dir
+    fwd_off.sun_color = fwd.sun_color
+    fwd_off.ambient = fwd.ambient
+    fwd_off.hemi = fwd.hemi
+    fwd_off.ao = false
+    rt.begin_frame(clear, 1.0)?
+    rt.draw_mesh(ground, cam, fwd_off)?
+    rt.draw_mesh(box, cam, fwd_off)?
+    rt.end_frame()?
+    let img_off = rt.readback_rgba8()?
+    let diff_px: u64 = 0
+    let i: u64 = 0
+    while i < BENCH_W * BENCH_H {
+        let at = i * 4u64
+        let d0 = ao_adiff_bench(img_on.rgba[at], img_off.rgba[at])
+        let d1 = ao_adiff_bench(img_on.rgba[at + 1u64], img_off.rgba[at + 1u64])
+        let d2 = ao_adiff_bench(img_on.rgba[at + 2u64], img_off.rgba[at + 2u64])
+        if d0 > 2u64 || d1 > 2u64 || d2 > 2u64 {
+            diff_px += 1u64
+        }
+        i += 1u64
+    }
+    // Component 1: depth pre-pass frame.
+    let pre_wall_sum: u64 = 0
+    let pre_gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh_depth(ground, cam, pre_opts)?
+        rt.draw_mesh_depth(box, cam, pre_opts)?
+        rt.end_frame()?
+        let t1 = std.perf.now_ns()
+        pre_wall_sum += t1 - t0
+        pre_gpu_sum += rt.gpu_ms_last()
+    }
+    // Component 2: AO compute (half-res 12 samples + 4x4 blur + full-res apply).
+    let ao_wall_sum: u64 = 0
+    let ao_gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        pass.compute(rt, cam, ao)?
+        let t1 = std.perf.now_ns()
+        ao_wall_sum += t1 - t0
+        ao_gpu_sum += pass.gpu_ms_last(ctx)
+    }
+    // Component 3: forward lit-mesh frame sampling AO.
+    let fwd_wall_sum: u64 = 0
+    let fwd_gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, cam, fwd)?
+        rt.draw_mesh(box, cam, fwd)?
+        rt.end_frame()?
+        let t1 = std.perf.now_ns()
+        fwd_wall_sum += t1 - t0
+        fwd_gpu_sum += rt.gpu_ms_last()
+    }
+    // Combined scene: pre-pass + AO + forward in one measured span.
+    let full_wall_sum: u64 = 0
+    let full_gpu_sum: f64 = 0.0
+    for _ in 0..BENCH_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh_depth(ground, cam, pre_opts)?
+        rt.draw_mesh_depth(box, cam, pre_opts)?
+        rt.end_frame()?
+        pass.compute(rt, cam, ao)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, cam, fwd)?
+        rt.draw_mesh(box, cam, fwd)?
+        rt.end_frame()?
+        let t1 = std.perf.now_ns()
+        full_wall_sum += t1 - t0
+        full_gpu_sum += rt.gpu_ms_last() + pass.gpu_ms_last(ctx)
+    }
+    let pre_wall = pre_wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let pre_gpu = pre_gpu_sum / BENCH_FRAMES.to_f64()
+    let ao_wall = ao_wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let ao_gpu = ao_gpu_sum / BENCH_FRAMES.to_f64()
+    let fwd_wall = fwd_wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let fwd_gpu = fwd_gpu_sum / BENCH_FRAMES.to_f64()
+    let full_wall = full_wall_sum.to_f64() / 1000000.0 / BENCH_FRAMES.to_f64()
+    let full_gpu = full_gpu_sum / BENCH_FRAMES.to_f64()
+    let pre_fps = 1000.0 / pre_wall
+    let ao_fps = 1000.0 / ao_wall
+    let fwd_fps = 1000.0 / fwd_wall
+    let full_fps = 1000.0 / full_wall
+    let ok = pre_fps >= MIN_FPS && ao_fps >= MIN_FPS && fwd_fps >= MIN_FPS && full_fps >= MIN_FPS && diff_px > 0u64
+    out_b("ao_prepass target=${BENCH_W}x${BENCH_H} meshes=2 frames=${BENCH_FRAMES} wall_ms avg=${pre_wall} gpu_ms avg=${pre_gpu} fps=${pre_fps} gate_30fps=${pre_fps >= MIN_FPS}\n")
+    out_b("ao_pass target=${BENCH_W}x${BENCH_H} ao=640x440 samples=12 frames=${BENCH_FRAMES} wall_ms avg=${ao_wall} gpu_ms avg=${ao_gpu} fps=${ao_fps} gate_30fps=${ao_fps >= MIN_FPS}\n")
+    out_b("ao_forward target=${BENCH_W}x${BENCH_H} meshes=2 frames=${BENCH_FRAMES} wall_ms avg=${fwd_wall} gpu_ms avg=${fwd_gpu} fps=${fwd_fps} gate_30fps=${fwd_fps >= MIN_FPS}\n")
+    out_b("ao_scene prepass+ao+forward target=${BENCH_W}x${BENCH_H} frames=${BENCH_FRAMES} ao_diff_px=${diff_px} wall_ms avg=${full_wall} gpu_ms avg=${full_gpu} fps=${full_fps} gate_30fps=${full_fps >= MIN_FPS}\n")
+    pass.release(ctx)?
+    box.release(ctx)?
+    ground.release(ctx)?
+    rt.release()?
+    ok
+}
+
+priv fn ao_adiff_bench(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
 priv fn bench_run() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
     out_b("gpu3d bench (release) — offscreen headless Metal, target 1280x880\n")
     let ctx = GpuContext.new()?
@@ -365,8 +607,9 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuErr
     let ok280 = bench_points(ctx, 280_000u64)?
     let okmesh = bench_mesh(ctx)?
     let okhdr = bench_hdr_post(ctx)?
+    let okao = bench_ao(ctx)?
     ctx.drop()
-    if ok200 && ok280 && okmesh && okhdr {
+    if ok200 && ok280 && okmesh && okhdr && okao {
         out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
         0u8
     } else {

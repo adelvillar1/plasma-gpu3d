@@ -5,14 +5,41 @@ window framework**: offscreen render targets (RGBA8 sRGB or HDR RGBA16F, 1× or
 4× MSAA with resolve and optional readable depth), additive/lit point clouds,
 lit textured meshes, affine textured quads (normal or screen blend), HDR
 post-processing (UnrealBloom pyramid + exposure + three-r160 ACES into an
-Srgba8 output), runtime-compiled custom fullscreen MSL shaders, pixel readback
-to PNG, and an optional bridge that presents a target's texture inside a
-`pkg/ui` window.
+Srgba8 output), screen-space ambient occlusion from a depth pre-pass (half-res
+hemisphere AO + bilateral blur, sampled by lit meshes for ambient/hemisphere
+only), runtime-compiled custom fullscreen MSL shaders, pixel readback to PNG,
+and an optional bridge that presents a target's texture inside a `pkg/ui`
+window.
 
-Status: **v0.7.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.8.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.8.0 adds **SSAO** (generic; no post multiply on the lit colour): a depth
+pre-pass (`RenderTarget.draw_mesh_depth`: mesh depth-only draw with colour
+writes masked), `GpuContext.ao_pass()` → `AoPass.compute(pass, rt, cam, ao)`
+(half-res 12-sample Hammersley hemisphere AO from depth, depth-derived normals
+with edge guard, hard radius cutoff + 0.8·r fade, 4×4 depth-aware bilateral
+blur, full-res apply with background → AO 1), `Ao { radius_m = 2.0, strength =
+0.6, bias_m = 0.03, samples = 12, edge_guard = true }` and `MeshOpts.ao =
+false` — when `true`, the forward lit-mesh fragment shader samples the
+target's bound full-res AO texture at its pixel UV and multiplies **only the
+ambient + hemisphere terms** by `mix(1, ao, strength)` (sun, shadows and
+emissive are untouched; the AO-off path `params.z = 0` is byte-identical to
+v0.7). `AoPass.compute` requires a `depth_readable` target with a completed
+frame (`.UnsupportedFormat` / `.FrameState` otherwise), validates settings
+(`.BadInput` for samples outside 1..=16, radius ≤ 0, bias < 0, strength outside
+[0,1] or NaN), and binds the AO result to the target; `RenderTarget.set_ao`
+clears/restores it. `AoPass.release`, `AoPass.gpu_ms_last`. AO is half-res
+(640×440 at 1280×880; raw 2.25 MB + blur 2.25 MB + full-res 9 MB RGBA16F) and
+measured **0.37–0.42 ms GPU** for compute (+ ~0.07 ms pre-pass, ~0.08–0.10 ms
+forward mesh pass; combined 0.46–0.58 ms GPU / 1.38–1.72 ms wall at
+1280×880 on the M4, see BENCH.md). Limits: AO does not apply to `CustomShader` fullscreen output,
+textured quads or point sprites; no G-buffer normals (depth-derived normals +
+edge guard; thin-geometry halos remain a documented KI); AO needs the
+pre-pass to include every forward mesh that writes depth; one `AoPass` per
+target size.
 
 v0.7.0 adds the **HDR image-quality pass** (whole-scene HDR is the planned
 consumer flow; the library stays generic):
@@ -121,7 +148,12 @@ centres keep their exact v0.1 colour.
   textured sphere 0.30–0.38 ms/frame (2.6–3.4k fps wall) at 1280×880 on Apple
   M4. v0.7.0 HDR bench: 4× MSAA RGBA16F post-only 0.92–1.23 ms frame
   (0.49–0.70 ms GPU, ~810–1080 fps wall) and scene (sphere + bright points) +
-  post 1.28–2.70 ms frame (0.56–1.32 ms GPU, ~371–778 fps wall). Gate: ≥ 30 fps.
+  post 1.28–2.70 ms frame (0.56–1.32 ms GPU, ~371–778 fps wall). v0.8.0 SSAO
+  bench: pre-pass 0.31–0.35 ms frame (0.07 ms GPU), AO compute 0.75–0.82 ms
+  frame (0.37–0.42 ms GPU), forward AO mesh pass 0.39–0.43 ms frame
+  (0.08–0.10 ms GPU), combined pre-pass + AO + forward 1.38–1.72 ms frame
+  (0.46–0.58 ms GPU, ~580–726 fps wall; AO changed 13,177 pixels at
+  1280×880). Gate: ≥ 30 fps.
 - Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
 
 ## Consumer requirements (FFI + providers)
@@ -230,7 +262,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound). |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one). |
 | `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write. |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
@@ -312,6 +344,68 @@ chain.release(ctx)?; out.release()?; hdr.release()?;
 | `GpuContext.post_chain(ctx) -> PostChain fails { GpuError }` | Create a post chain. `.BadHandle` on a stale context. |
 | `PostChain.process(chain, hdr: RenderTarget, out: RenderTarget, settings: PostSettings) fails { GpuError }` | `hdr` must be `Rgba16f` with a completed frame; `out` must be `Srgba8` of the same `w`/`h`; neither may have an open frame. Bright pass `smoothstep(threshold, threshold + 0.01, dot(rgb, (0.299, 0.587, 0.114))) * texel`; 5 mips at `ceil(prev/2)` with `K = [3, 5, 7, 9, 11]` Gaussian coefficients `0.39894 * exp(-0.5 i² / K²) / K` normalized by `c0 + 2·Σc_i`; composite `scene + strength · Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` (`f = {1.0, 0.8, 0.6, 0.4, 0.2}`); `exposure / 0.6`; exact three-r160 `ACESInputMat` + `RRTAndODTFit` + `ACESOutputMat` + `saturate`; written as linear ACES into `Srgba8` (hardware sRGB encode). `bloom_enabled = false` encodes only the composite pass. Fails `.UnsupportedFormat` (formats), `.BadInput` (size mismatch), `.FrameState` (open frame / source without a completed frame), `.BadHandle` (stale target/chain). |
 | `PostChain.release(chain, ctx: GpuContext) fails { GpuError }` | Free the pyramid textures (`.BadHandle` on double release / foreign handle). |
+
+### Ambient occlusion (v0.8.0; `src/ao.blood`)
+
+SSAO scales **only the ambient + hemisphere terms** of the lit-mesh shader, so
+it cannot be a post multiply on the finished HDR colour. The flow is depth
+pre-pass → AO compute → forward lit pass sampling the AO texture:
+
+```blood
+let hdr = ctx.target_opts(TargetOpts { w: 1280, h: 880, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?;
+let ao_pass = ctx.ao_pass()?;
+// 1. depth pre-pass: every mesh that writes depth in the forward pass
+hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?;
+hdr.draw_mesh_depth(ground_mesh, cam, ground_opts)?;
+hdr.draw_mesh_depth(box_mesh, cam, box_opts)?;
+hdr.end_frame()?;
+// 2. half-res SSAO from that depth + 4x4 bilateral blur + full-res apply
+let ao = Ao.new()                  // radius 2.0, strength 0.6, bias 0.03, 12 samples, edge guard
+ao_pass.compute(hdr, cam, ao)?     // binds the AO result to hdr
+// 3. forward frame: opts.ao = true samples AO for ambient + hemisphere only
+let fwd = MeshOpts.default()
+fwd.sun_dir = ...; fwd.sun_color = ...; fwd.ambient = ...; fwd.hemi = ...
+fwd.ao = true
+hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?;
+hdr.draw_mesh(ground_mesh, cam, fwd)?;
+hdr.draw_mesh(box_mesh, cam, fwd)?;
+hdr.end_frame()?;
+chain.process(hdr, out, PostSettings.web_defaults())?;
+```
+
+AO is generic (no app constants): `AoPass.compute` reconstructs view-space
+positions from depth with `geom.Mat4.inverse(cam.projection(aspect))`,
+derives normals from depth-neighbour taps (optional edge guard clamps
+neighbour view-z to ±`max(0.10, 0.02·|z|)` m), samples `samples`
+cosine-weighted Hammersley hemisphere points rotated per half-res pixel by
+interleaved-gradient noise with kernel length `L = radius_m·(0.15 + 0.85·u1²)`,
+re-projects each sample through `proj` for the depth compare (`sp.z < sc.z −
+bias_m`, hard `radius_m` cutoff, `smoothstep(0.8·radius_m, radius_m, Δz)`
+range fade), writes half-res AO (raw → 4×4 depth-aware bilateral blur with
+weight `1/(1 + |Δz|/0.05)` and centre-sample fallback → full-res apply with
+background depth `>= 0.99999` forced to AO 1). The forward fragment shader
+samples the full-res AO texture at `in.pos.xy / full_res` and scales
+`ambient + hemi` by `mix(1, ao, strength)`; the sun, shadow and emissive terms
+are byte-identical to AO-off.
+
+| Signature | Meaning |
+| --- | --- |
+| `Ao { radius_m: f32, strength: f32, bias_m: f32, samples: u64, edge_guard: bool }` (`@derive(Copy)`), `Ao.new()` / `.default()` | Settings: default radius 2.0 world units, strength 0.6, bias 0.03, samples 12, edge guard `true`. `samples` must be 1..=16 (`AO_SAMPLES_MIN`/`AO_SAMPLES_MAX`), `radius_m > 0`, `bias_m >= 0`, `strength` in `[0,1]` and finite. Constants: `AO_DEFAULT_RADIUS_M = 2.0`, `AO_DEFAULT_STRENGTH = 0.6`, `AO_DEFAULT_BIAS_M = 0.03`, `AO_DEFAULT_SAMPLES = 12`, `AO_SAMPLES_MIN = 1`, `AO_SAMPLES_MAX = 16`, `AO_BLUR_SIGMA_M = 0.05`, `AO_RANGE_FADE_START = 0.8`. `strength` is snapshotted by `compute`. |
+| `AoPass` (`@derive(Copy, Eq, Show)`, `priv id`) | Context-owned AO pass: owns half-res raw/blur (`ceil(w/2) × ceil(h/2)`) and full-res `RGBA16Float` AO textures, lazily sized per target (re-allocated when dimensions change; one pass per target size). |
+| `GpuContext.ao_pass(ctx) -> AoPass fails { GpuError }` | Create a pass (`.BadHandle` on a stale context). |
+| `AoPass.compute(pass, rt, cam: Camera, ao: Ao) fails { GpuError }` | Runs the 3 passes (half-res AO, blur, full-res apply) in one command buffer (commit + wait; updates `pass.gpu_ms_last()`), requires `rt.depth_readable` (else `.UnsupportedFormat`) and a completed frame (`rt` prepass; else `.FrameState`), validates `ao` (`.BadInput`), and binds the result to `rt` (also stores `ao.strength`). `cam` must match the camera/aspect used for the depth pre-pass. `.BadHandle` for stale target/pass. |
+| `RenderTarget.set_ao(rt, ao: Option<AoPass>) fails { GpuError }` | Bind or clear the AO result sampled by `draw_mesh` with `MeshOpts.ao = true`. `.FrameState` while a frame is open; `.BadHandle` for a stale target/pass. `AoPass.compute` binds automatically. |
+| `RenderTarget.draw_mesh_depth(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Depth-only mesh draw into the open frame's depth buffer with colour writes masked (`writeMask = none`), same vertex layout/model/view-projection/CCW winding/`cull_back`/`depth_test` (less_equal + write when true) as `draw_mesh`. Fails `.BadInput` (singular model), `.FrameState` (no open frame), `.BadHandle` (stale mesh/target). |
+| `AoPass.release(pass, ctx) fails { GpuError }` | Free the pass's textures (`.BadHandle` on double release). A target still bound keeps its own reference until `set_ao(.None)` / recompute / drop. |
+| `AoPass.gpu_ms_last(pass, ctx) -> f64` | GPU ms of the last compute (`0.0` before the first). |
+| `MeshOpts.ao: bool` (default `false`) | Forward `draw_mesh`: `true` multiplies only `ambient + hemisphere` by `mix(1, ao, strength)` from the target's bound full-res AO texture. No effect when no AO is bound, when `strength == 0`, or when the bound pass's size differs from the target; AO-off is byte-identical to v0.7. Custom fullscreen shaders, quads and points are unaffected. |
+
+AO is half-res (`ceil(w/2) × ceil(h/2)`; e.g. 640×440 at 1280×880): the finest
+crease feature is ~2 full-res pixels. `edge_guard` clamps stale neighbour
+depths before the normal cross product (recommended; protects thin geometry
+silhouettes). The forward apply uses the target depth at full res only through
+the pre-computed full-res AO texture's background guard, so AO is sampled in
+the forward pass without binding depth as a texture there.
 
 ### Custom fullscreen shaders (v0.7.0; `src/custom_shader.blood`)
 
@@ -464,6 +558,27 @@ sh.release(ctx)?;
   `*_sRGB` targets (matches WebGL's sRGB framebuffer behaviour and Three.js
   additive/screen math up to 8-bit rounding). Tests assert blended/textured
   pixels with tolerance 1–2; unblended clear bytes are exact.
+
+### AO contract (v0.8.0)
+
+- AO runs entirely in linear light on `RGBA16Float` textures (half-res raw +
+  blurred, full-res applied); the forward fragment multiplies only the
+  ambient + hemisphere light sum by `mix(1, ao, strength)` before the target
+  store. Half-float store truncation (KI-21) applies to AO intermediates
+  (≤ 1 ULP of half ≈ 0.0005 near 1); probe values (strength 1, ambient-only,
+  sRGB output) are ground contact 0.768 / wall 0.718 against a 0.5 ambient
+  base, with far ground / open ground / unoccluded box top = 1.0 (spike
+  0b measured ground 0.706–0.777, wall 0.675–0.752, flat ground mean
+  0.9963). Tests assert pixel ratios in linear light with ±2/255-equivalent
+  tolerances.
+- Depth pre-pass depth values are raw Metal NDC depth in `[0,1]` (`1.0` =
+  background); AO reconstructs view-space with `inv(proj)` and re-projects
+  through `proj`; distances are world units (metres) because the view matrix
+  is rigid.
+- AO texture sampling in the forward pass is linear clamp at full-res
+  `in.pos.xy / full_res`; sky/background pixels never reach the mesh shader
+  (AO is not a post multiply) and the full-res apply forces AO 1 wherever the
+  pre-pass depth is background.
 
 ### Round soft point sprites (v0.2)
 
@@ -654,9 +769,23 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   view-space position (no fog parameter).
 - Post (v0.7.0) is one fixed UnrealBloom + exposure + three-r160 ACES chain
   (`PostChain`): 5 mip levels, fixed smoothWidth 0.01, no custom bloom kernels,
-  no SSAO (planned v0.8.0), no DOF/SSR/lens flare/volumetric/temporal AA, no
-  HDR display output (output is 8-bit sRGB). `HaloDilate` alpha is a fixed
-  formula (`k = 1.0`).
+  no DOF/SSR/lens flare/volumetric/temporal AA, no HDR display output (output
+  is 8-bit sRGB). `HaloDilate` alpha is a fixed formula (`k = 1.0`).
+- Ambient occlusion (v0.8.0) is one fixed screen-space AO pass on the lit-mesh
+  pipeline: the depth pre-pass (`draw_mesh_depth`) must list every forward mesh
+  that writes depth; `AoPass.compute` needs `depth_readable = true` and a
+  completed prepass frame (depth read as `Depth32Float`, 1× stored / 4×
+  resolved); half-res `ceil(w/2) × ceil(h/2)` AO (RGBA16Float raw/blur plus a
+  full-res RGBA16Float apply) with 1..=16 cosine-weighted Hammersley samples,
+  IGN rotation, depth-derived normals (+ optional edge guard), hard radius
+  cutoff + 0.8·r fade, 4×4 bilateral blur (σ 0.05 m, centre fallback) and
+  background → AO 1. `MeshOpts.ao = true` scales only the `ambient +
+  hemisphere` terms in `g3d_mesh_fs` — the sun, shadow visibility and emissive
+  terms are never affected. No G-buffer normals (thin-geometry halos remain,
+  KI-27), no bent normals/specular occlusion, no AO on `CustomShader`
+  fullscreen output, textured quads or point sprites, linear (not bilateral)
+  upsample with the full-res background guard, one `AoPass` per target size,
+  and `strength` is snapshotted at `compute`.
 - `CustomShader` (v0.7.0) compiles MSL at runtime from a string with fixed
   entry point names `vertex_main`/`fragment_main`, a fullscreen triangle only
   (no vertex buffers/attributes, no textures/samplers, no MRT/depth access),
@@ -693,7 +822,7 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 Window creation, event loops, UI layout, image decoding (use `png` or
 `imaging` and `texture_from_png`), text, compute shaders, video, offscreen
 audio, WebGL/WebGPU portability (Metal on macOS only; the `ffi.macos` link
-section is the only compiled bridge), SSAO (v0.8.0), DOF, SSR, volumetric fog,
+section is the only compiled bridge), DOF, SSR, volumetric fog,
 temporal AA, HDR-display output, skeletal animation, scene graphs, and asset
 loading.
 
@@ -728,13 +857,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 54 tests: 54 passed (dev)
+blood test .                                                # 66 tests: 66 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-54 tests, all headless (no window except the bridge tests' headless pkg/ui
+66 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -814,6 +943,33 @@ window):
   wrong formats, no frame, size mismatch, open frames, stale handles, double
   release, dropped chain); bloom pyramid re-sizing across source sizes; 4× MSAA
   quad and point pipelines.
+- `tests/ao_tests.blood` (12, v0.8.0; 2 pure + 10 headless Metal): `Ao`
+  defaults/constants and `MeshOpts.ao` false; perspective inverse
+  reconstruction round-trip (`geom.Mat4.inverse(Camera.projection)` recovers
+  view-space positions within 1e-3); flat open ground AO ≈ 1 (mean within
+  ±0.02, every pixel in [0.97, 1.03], centre byte-identical); wall-ground
+  crease darkens at contact (measured ground 0.768 / wall 0.718 at strength 1,
+  box top / far / open ground ≈ 1, sky untouched); AO scales ambient and
+  hemisphere only (sun-only and emissive-only byte-identical with AO on/off,
+  hemi-only darkened at contact, mixed ambient+sun ratio = (1 + AO)/2 ± 0.035);
+  `MeshOpts.ao = false` byte-identical to a no-AO target (hemi+sun+ambient+fog
+  scene), `ao = true` differs, `strength = 0` byte-identical, quad/point draws
+  ignore AO state; depth pre-pass writes no colour (readback equals a
+  clear-only frame), writes depth, is occluder-order independent
+  (ground→box == box→ground depth and AO image), `depth_test = false` writes
+  nothing (AO = 1); radius 1 vs 2 contact darkening ordering, samples 8 vs 16
+  finite and spatially close (mean |Δlinear| ≤ 0.05), edge guard off valid and
+  ≤ 1, strength 0.5 halfway; thin 10 cm pole silhouette stays finite (AO ≤ 1,
+  never brightens, no NaN/zero collapse, background pixels untouched, pole
+  base darkened); determinism (recompute + fresh pass byte-identical); typed
+  errors (no scene FrameState, open frame FrameState, missing `depth_readable`
+  UnsupportedFormat, invalid samples 0/17, radius 0/-1/NaN, bias −0.01,
+  strength 1.5/NaN BadInput, stale target/pass/mesh BadHandle, `set_ao(.None)`
+  clears, `set_ao(.Some)` restores, `set_ao` while open FrameState,
+  `draw_mesh_depth` no-frame FrameState / singular model BadInput / stale mesh
+  BadHandle, double release, dropped context); 4× MSAA `Rgba16f` +
+  `readback_depth_f32` + `PostChain` end-to-end (contact darkens ≥ 4 bytes
+  through ACES, far ground within 2 bytes, no-AO post output identical).
 - `tests/bridge_tests.blood` (2, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
@@ -831,15 +987,16 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.7.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.8.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
-                           MSL (points, mesh with shadows/Pcf.Wide, shadow depth pass,
+                           MSL (points, mesh with shadows/Pcf.Wide/SSAO,
+                           shadow depth pass, depth pre-pass, AO raw/blur/apply,
                            quad, post bright/blur/composite, custom MSL library),
                            MSAA targets + resolve, pipelines (sample-count cache keys),
                            depth states, samplers, buffers, textures, draws, depth
-                           readback, custom shader compile, post chain, readback
+                           readback, custom shader compile, post chain, AO pass, readback
     metal_ffi.blood        extern service GpuMetal (gpu3d_* C entry points)
     context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, ShaderStage, GpuError, frame lifecycle
     buffers.blood          PointCloud, Mesh, Texture upload/release
@@ -848,16 +1005,18 @@ gpu3d/
     draw.blood             PointOpts, MeshOpts, QuadOpts, QuadBlend, draw_points/mesh/textured_quad
     shadow.blood           ShadowConfig, Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7)
     post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7)
+    ao.blood               Ao, AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8)
     custom_shader.blood    CustomShader, custom_shader, draw_custom_fullscreen (v0.7)
     readback.blood         readback_rgba8, readback_depth_f32, readback_png, readback_image
     ui_bridge.blood        image_id, present_to_window, unbind_window
-    bench.blood            bench() + 1280x880 scenes (incl. HDR post+MSAA) and 30 fps gate
+    bench.blood            bench() + 1280x880 scenes (incl. HDR post+MSAA, SSAO) and 30 fps gate
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
     pure_tests.blood       16 pure tests
     metal_tests.blood      16 headless Metal tests
     post_tests.blood       19 headless Metal tests (v0.7 HDR/post/MSAA/custom shader/PCF.Wide)
+    ao_tests.blood         12 SSAO tests (2 pure + 10 headless Metal, v0.8)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

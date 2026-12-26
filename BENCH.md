@@ -39,6 +39,18 @@ raw lines are quoted verbatim.
   fov 0.9, near 0.1, far 100)`. `lit_pixels` counts pixels in one warm-up
   readback differing from the clear colour by > 2/255 — 231,635 of 1,126,400
   (20.6 %), proving the sphere drew (not culled).
+- **ao (v0.8.0)** — 1280×880 `Srgba8` target with `depth_readable = true`,
+  ground quad (160 m square at y=0) + box (centre `(0, 0.8, -2.0)`, half
+  `0.8`), camera eye `(0, 2.4, 3.8)` → target `(0, 0.4, -1.2)`, fov 0.959931
+  rad, near 0.1, far 100. Measured components: `ao_prepass` = depth pre-pass
+  frame (`draw_mesh_depth` ×2), `ao_pass` = `AoPass.compute` (half-res
+  640×440 12-sample hemisphere AO + 4×4 bilateral blur + full-res apply,
+  3 passes in one command buffer), `ao_forward` = lit-mesh frame with
+  `MeshOpts.ao = true` (ambient `(0.15,0.16,0.18)`, hemi
+  `([0.3,0.32,0.36],[0.08,0.08,0.09])`, sun `(0.8,0.75,0.7)`), and
+  `ao_scene` = pre-pass + AO + forward in one measured span. `ao_diff_px`
+  counts pixels differing from the same forward frame with `ao = false` by
+  > 2/255 in any channel (13,177 px — AO visibly darkens creases/contact).
 
 ## Commands
 
@@ -101,6 +113,54 @@ hdr_post scene+post hdr=1280x880 msaa=4 tris=32768 points=1024 frames=30 wall_ms
 gate: PASS (all scenes >= 30 fps wall at 1280x880)
 
 ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+```
+
+## v0.8.0 results — SSAO at 1280×880
+
+v0.8.0 adds the `ao_*` lines to the same bench harness (see Scenes). Measured
+2026-12-26 on the same Apple M4 / macOS 27.2.1 / Blood 0.0.19 (release build,
+30 frames, 3 warm-up; three runs — the gated release bench test and two
+`blood run --release gpu3d.main -- --bench` reports):
+
+| Scene | wall ms avg | GPU ms avg | fps (wall) | Gate ≥ 30 fps |
+| --- | --- | --- | --- | --- |
+| ao_prepass (depth pre-pass, 2 meshes) | 0.308 – 0.345 | 0.068 – 0.070 | 2,898 – 3,246 | PASS |
+| ao_pass (640×440 AO 12 samples + blur + full-res apply) | 0.746 – 0.821 | 0.369 – 0.421 | 1,218 – 1,341 | PASS |
+| ao_forward (lit meshes sampling AO) | 0.387 – 0.435 | 0.075 – 0.103 | 2,301 – 2,586 | PASS |
+| ao_scene (pre-pass + AO + forward; ao_diff_px=13,177) | 1.368 – 1.723 | 0.457 – 0.581 | 580 – 731 | PASS |
+| clear (baseline) | 0.312 – 0.336 | 0.014 – 0.017 | 2,977 – 3,207 | — |
+| points 200,000 | 2.735 – 2.917 | 2.321 – 2.492 | 343 – 366 | PASS |
+| points 280,000 | 3.003 – 3.023 | 2.628 – 2.630 | 331 – 333 | PASS |
+| mesh 51,200 tris + 256² tex | 0.323 – 0.364 | 0.067 – 0.100 | 2,746 – 3,095 | PASS |
+| hdr_post post_only (4× MSAA → bloom+ACES) | 0.911 – 1.014 | 0.491 – 0.573 | 986 – 1,098 | PASS |
+| hdr_post scene+post | 1.281 – 1.381 | 0.644 – 0.648 | 724 – 781 | PASS |
+
+All runs: `gate: PASS (all scenes >= 30 fps wall at 1280x880)`. AO compute
+matches the Phase 0b spike (AO + blur 0.29 ms GPU isolated; v0.8 adds the
+full-res apply pass inside the same 3-pass command buffer → 0.37–0.42 ms GPU
+including prepare/commit). Combined pre-pass + AO + forward is ~0.5 ms GPU
+(~1.4–1.7 ms wall), far inside the plan's ≤ 3.5 ms GPU gate.
+
+### Raw output (v0.8.0)
+
+Report run (`blood run --release gpu3d.main -- --bench`):
+
+```text
+ao_prepass target=1280x880 meshes=2 frames=30 wall_ms avg=0.31177920000000003 gpu_ms avg=0.06812360952608287 fps=3207.398056060186 gate_30fps=true
+ao_pass target=1280x880 ao=640x440 samples=12 frames=30 wall_ms avg=0.7459848333333333 gpu_ms avg=0.3697027762730916 fps=1340.5098271658337 gate_30fps=true
+ao_forward target=1280x880 meshes=2 frames=30 wall_ms avg=0.39125836666666663 gpu_ms avg=0.10191111165719728 fps=2555.855887554609 gate_30fps=true
+ao_scene prepass+ao+forward target=1280x880 frames=30 ao_diff_px=13177 wall_ms avg=1.3684319333333332 gpu_ms avg=0.4736930539365858 fps=730.7634202631635 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Gated release bench test (`blood test . --release -k "release bench" --show-output`):
+
+```text
+ao_prepass target=1280x880 meshes=2 frames=30 wall_ms avg=0.34507506666666665 gpu_ms avg=0.06990555169371267 fps=2897.920182004843 gate_30fps=true
+ao_pass target=1280x880 ao=640x440 samples=12 frames=30 wall_ms avg=0.8207763666666666 gpu_ms avg=0.4211736163900544 fps=1218.3586670035293 gate_30fps=true
+ao_forward target=1280x880 meshes=2 frames=30 wall_ms avg=0.4345194666666667 gpu_ms avg=0.07548333184483151 fps=2301.39286433197 gate_30fps=true
+ao_scene prepass+ao+forward target=1280x880 frames=30 ao_diff_px=13177 wall_ms avg=1.7229777666666666 gpu_ms avg=0.5805152643006295 fps=580.3905420872813 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
 ```
 
 ## v0.2.0 results — round soft point sprites (four release runs)

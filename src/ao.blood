@@ -1,0 +1,256 @@
+/// Screen-space ambient occlusion for gpu3d v0.8.0: a depth pre-pass
+/// (`RenderTarget.draw_mesh_depth`) writes occluder depth into the target's
+/// depth buffer without colour writes, `AoPass.compute` turns that depth into
+/// half-res hemisphere AO (12-sample Hammersley kernel rotated by
+/// interleaved-gradient noise, depth-derived normals with an optional edge
+/// guard, hard range cutoff + 0.8·radius fade), runs a 4×4 depth-aware
+/// bilateral blur and resolves a full-res AO texture (background depth → 1);
+/// forward `draw_mesh` draws with `MeshOpts.ao = true` sample that AO and
+/// multiply **only the ambient + hemisphere lighting terms** (sun and emissive
+/// are untouched).
+///
+/// Adding AO to ambient/hemisphere only cannot be a post multiply on the lit
+/// HDR colour: the forward lit pass samples the AO texture itself. With
+/// `MeshOpts.ao = false` (default) or no AO computed on the target, every draw
+/// is byte-identical to v0.7. The AO math mirrors the verified Wave 7 Phase 0b
+/// spike (`view_from_uv` via inverse projection, kernel length
+/// `radius · (0.15 + 0.85·u1²)`, bilateral weight `1/(1 + |Δz|/σ)` with
+/// σ = 0.05 m and centre-sample fallback).
+namespace gpu3d
+
+/// Default AO radius in world units (metres; spike-measured sweet spot).
+pub const AO_DEFAULT_RADIUS_M: f32 = 2.0
+/// Default AO strength applied to the ambient + hemisphere terms
+/// (`mix(1, ao, strength)`; spike-measured sweet spot).
+pub const AO_DEFAULT_STRENGTH: f32 = 0.6
+/// Default depth bias in world units (3 cm view-z bias; keeps flat ground at
+/// AO 1 while counting occluders 5–30 cm behind a wall face).
+pub const AO_DEFAULT_BIAS_M: f32 = 0.03
+/// Default sample count per half-res AO pixel (12; 16 lowers raw noise ~7 %
+/// for ~20 % more GPU time, not worth it with the bilateral blur).
+pub const AO_DEFAULT_SAMPLES: u64 = 12
+/// Minimum accepted `Ao.samples`.
+pub const AO_SAMPLES_MIN: u64 = 1
+/// Maximum accepted `Ao.samples` (the shader's kernel loop bound).
+pub const AO_SAMPLES_MAX: u64 = 16
+/// Bilateral blur depth weight σ in world units (view-space z, 5 cm).
+pub const AO_BLUR_SIGMA_M: f32 = 0.05
+/// Range fade start as a fraction of `radius_m` (smoothstep from
+/// `0.8·radius_m` to `radius_m`, then hard cutoff at `radius_m`).
+pub const AO_RANGE_FADE_START: f32 = 0.8
+
+/// Screen-space ambient occlusion settings for `AoPass.compute` (v0.8.0).
+///
+/// `Ao.new()` / `Ao.default()` give the spike-recommended defaults: radius 2.0
+/// world units, strength 0.6, bias 0.03, 12 samples, edge guard on.
+///
+/// `AoPass.compute` validates the settings before any GPU work: `samples`
+/// must be in `AO_SAMPLES_MIN..=AO_SAMPLES_MAX` (1..=16), `radius_m > 0`,
+/// `bias_m >= 0`, `strength` in `[0, 1]` and finite — otherwise `.BadInput`.
+/// `strength` is snapshotted by `AoPass.compute` into the AO state bound to
+/// the target (re-run `compute` to change it).
+@derive(Copy)
+pub struct Ao {
+    /// Hemisphere sampling radius in world units (metres; > 0).
+    pub radius_m: f32
+    /// Ambient/hemisphere darkening amount in `[0, 1]`
+    /// (`mix(1, ao, strength)`; 0 disables the effect, 1 uses raw AO).
+    pub strength: f32
+    /// View-space depth bias in world units (>= 0): a sample only occludes
+    /// when it is closer than `sp.z − bias_m`.
+    pub bias_m: f32
+    /// Samples per half-res pixel (`AO_SAMPLES_MIN..=AO_SAMPLES_MAX`).
+    pub samples: u64
+    /// Clamp depth-neighbour taps to ±`max(0.10, 0.02·|z|)` m before the
+    /// normal cross product so a background neighbour cannot flip the derived
+    /// normal (recommended on; raises pole-edge AO and removes the behind-pole
+    /// halo in the spike).
+    pub edge_guard: bool
+}
+
+/// Default AO settings: radius 2.0, strength 0.6, bias 0.03, 12 samples,
+/// edge guard `true`.
+pub fn Ao.new() -> Ao {
+    Ao {
+        radius_m: AO_DEFAULT_RADIUS_M,
+        strength: AO_DEFAULT_STRENGTH,
+        bias_m: AO_DEFAULT_BIAS_M,
+        samples: AO_DEFAULT_SAMPLES,
+        edge_guard: true
+    }
+}
+
+/// Same spike-recommended defaults as `Ao.new()`.
+pub fn Ao.default() -> Ao {
+    Ao.new()
+}
+
+/// A context-owned SSAO pass (v0.8.0): owns the half-res raw/blur and full-res
+/// resolved `RGBA16Float` AO textures, lazily sized to the target on each
+/// `AoPass.compute` (re-allocated when dimensions change). One pass serves one
+/// target size at a time — computing on another target size re-allocates and
+/// rebinds the textures, so keep one `AoPass` per target size.
+@derive(Copy, Eq, Show)
+pub struct AoPass {
+    priv id: u64
+}
+
+/// Creates an AO pass owned by `ctx`. Fails `.BadHandle` on a stale context.
+pub fn GpuContext.ao_pass(ctx: GpuContext) -> AoPass needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ao_new(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    AoPass { id: rc.to_u64() }
+}
+
+/// Releases the AO pass's textures (`.BadHandle` on a second release or a
+/// handle from another context). A target still bound to the pass keeps its
+/// own reference until `set_ao(.None)` / `AoPass.compute` replaces it / the
+/// context drops.
+pub fn AoPass.release(pass: AoPass, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ao_free(ctx.handle, pass.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// GPU time of the last completed AO compute in milliseconds (`MTLCommandBuffer`
+/// `GPUStartTime`/`GPUEndTime`; 0.0 before the first compute).
+pub fn AoPass.gpu_ms_last(pass: AoPass, ctx: GpuContext) -> f64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ao_ms(ctx.handle, pass.id)
+}
+
+/// Validates AO settings (`.BadInput` on invalid samples/radius/bias/strength).
+priv fn ao_valid(ao: Ao) -> bool {
+    if ao.samples < AO_SAMPLES_MIN || ao.samples > AO_SAMPLES_MAX {
+        return false
+    }
+    if !(ao.radius_m > 0.0) || ao.radius_m != ao.radius_m {
+        return false
+    }
+    if !(ao.bias_m >= 0.0) || ao.bias_m != ao.bias_m {
+        return false
+    }
+    if !(ao.strength >= 0.0) || !(ao.strength <= 1.0) {
+        return false
+    }
+    true
+}
+
+/// Computes half-res SSAO from `rt`'s depth buffer (its rendered depth
+/// pre-pass) and binds the resolved full-res AO texture to `rt` for subsequent
+/// `draw_mesh` calls with `MeshOpts.ao = true`.
+///
+/// Steps (one command buffer, commit + wait; updates `pass.gpu_ms_last()`):
+/// 1. half-res AO (`ceil(w/2) × ceil(h/2)`): reconstructs view-space position
+///    from depth via the inverse of `cam.projection(rt.w/rt.h)`, derives the
+///    normal from depth-neighbour taps with the optional edge guard, samples
+///    `ao.samples` cosine-weighted Hammersley hemisphere points rotated per
+///    half-res pixel by interleaved-gradient noise (`L = radius•(0.15 +
+///    0.85·u1²)`), re-projects through the projection for the depth compare
+///    with a hard `radius_m` cutoff and `smoothstep(0.8·r, r, Δz)` range fade,
+///    `ao = 1 − occ / samples`;
+/// 2. 4×4 depth-aware bilateral blur (weight `1/(1 + |Δz|/0.05)` in view z,
+///    centre-sample fallback when the weight sum underflows);
+/// 3. full-res apply: linear upsample of the blurred half-res AO, forced to 1
+///    where the full-res depth is background (`>= 0.99999`, sky guard).
+///
+/// Requires `rt.depth_readable = true` (fails `.UnsupportedFormat` otherwise)
+/// with at least one completed frame containing the depth pre-pass (fails
+/// `.FrameState` when a frame is open or before the first completed frame).
+/// `cam` must be the camera used to render the depth pre-pass (same
+/// projection/aspect `rt.w/rt.h`). Invalid `ao` settings fail `.BadInput`;
+/// stale target/pass handles fail `.BadHandle`.
+pub fn AoPass.compute(
+    pass: AoPass,
+    rt: RenderTarget,
+    cam: Camera,
+    ao: Ao,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !ao_valid(ao) {
+        fail .BadInput
+    }
+    if !rt.depth_readable {
+        fail .UnsupportedFormat
+    }
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let proj = cam.projection(aspect)
+    let inv_proj = match geom.Mat4.inverse(proj) {
+        .Some(inv) => inv
+        .None => fail .BadInput
+    }
+    let eg: u64 = if ao.edge_guard { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_ao_compute(
+        rt.ctx.handle,
+        pass.id,
+        rt.id,
+        proj.m,
+        inv_proj.m,
+        ao.radius_m,
+        ao.bias_m,
+        ao.samples,
+        eg,
+        ao.strength,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Binds (`.Some(pass)`) or clears (`.None`) the AO result sampled by this
+/// target's `draw_mesh` calls with `MeshOpts.ao = true`. `AoPass.compute`
+/// binds the pass automatically on success; `.None` returns every draw to the
+/// v0.7 AO-off path. The binding persists across frames until changed. Takes
+/// effect only while the pass's textures match this target's dimensions.
+/// Fails `.FrameState` while a frame is open, `.BadHandle` for a stale target
+/// or pass.
+pub fn RenderTarget.set_ao(rt: RenderTarget, ao: Option<AoPass>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let aid: u64 = match ao {
+        .Some(p) => p.id
+        .None => 0u64
+    }
+    let rc = GpuMetal.gpu3d_target_set_ao(rt.ctx.handle, rt.id, aid)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Depth pre-pass draw of `mesh` into the open frame's depth buffer (v0.8.0):
+/// same vertex layout, model/view-projection, `cull_back`, `depth_test`
+/// (less_equal + write when true; always + no write when false) and CCW front
+/// winding as `draw_mesh`, but **colour writes are masked off** — the frame's
+/// colour attachment keeps its clear value. Include every mesh that writes
+/// depth in the forward pass so the AO depth buffer matches the visible
+/// surfaces.
+///
+/// Call inside `begin_frame` / `end_frame`: after `end_frame` commits the
+/// pre-pass depth, `AoPass.compute` reads it and the forward frame draws
+/// normally. Fails `.BadInput` for a singular model matrix, `.FrameState`
+/// without an open frame, `.BadHandle` for a stale mesh/target.
+pub fn RenderTarget.draw_mesh_depth(
+    rt: RenderTarget,
+    mesh: Mesh,
+    cam: Camera,
+    opts: MeshOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if geom.Mat4.normal_matrix(opts.model) is .None {
+        fail .BadInput
+    }
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let cull: u64 = if opts.cull_back { 1u64 } else { 0u64 }
+    let depth_test: u64 = if opts.depth_test { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_draw_mesh_depth(
+        rt.ctx.handle,
+        rt.id,
+        mesh.id,
+        opts.model.m,
+        vp.m,
+        cull,
+        depth_test,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

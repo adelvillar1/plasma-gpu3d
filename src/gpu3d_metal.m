@@ -78,6 +78,7 @@ enum {
 @end
 
 @class G3DShadowObj;
+@class G3DAoObj;
 
 @interface G3DTargetObj : NSObject {
 @public
@@ -88,6 +89,7 @@ enum {
     uint32_t samples;            // v0.7.0: 1 or 4
     BOOL depth_readable;         // v0.7.0: depth ShaderRead + resolve + readback allowed
     G3DShadowObj *shadow;
+    G3DAoObj *ao;                // v0.8.0: bound SSAO result (strong; survives AoPass.release)
     id<MTLBuffer> rbuf;
     uint64_t rbuf_len;
     uint32_t w;
@@ -156,6 +158,24 @@ enum {
 @end
 
 @implementation G3DShadowObj
+@end
+
+// v0.8.0 SSAO pass owner: lazily sized half-res raw/blur + full-res resolved AO textures.
+@interface G3DAoObj : NSObject {
+@public
+    uint32_t w;
+    uint32_t h;
+    uint32_t aw;
+    uint32_t ah;
+    id<MTLTexture> ao_raw;
+    id<MTLTexture> ao_blur;
+    id<MTLTexture> ao_full;
+    float strength;
+    double gpu_ms;
+}
+@end
+
+@implementation G3DAoObj
 @end
 
 // v0.7.0 HDR post chain owner: lazily sized bloom pyramid (bright + H/V per mip).
@@ -356,8 +376,10 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> albedo_tex [[texture(0)]],\n"
     "                            texture2d<float> emissive_tex [[texture(1)]],\n"
     "                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    "                            texture2d<float> ao_tex [[texture(3)]],\n"
     "                            sampler samp [[sampler(0)]],\n"
-    "                            sampler shadow_samp [[sampler(1)]]) {\n"
+    "                            sampler shadow_samp [[sampler(1)]],\n"
+    "                            sampler ao_samp [[sampler(2)]]) {\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
     "    bool has_fog = u.fog_params.y > 0.5;\n"
@@ -392,6 +414,20 @@ static NSString *const kG3DMslSource =
     "    float3 light = u.ambient.rgb + u.sun_color.rgb * ndl * sun_vis;\n"
     "    if (u.hemi_sky.a > 0.5) {\n"
     "        light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    "    }\n"
+    "    // v0.8.0 SSAO: scales ONLY the ambient + hemisphere terms (sun and\n"
+    "    // emissive untouched); params.z = strength (0 = off, v0.7 path exact).\n"
+    "    if (u.params.z > 0.0) {\n"
+    "        float2 full = float2(ao_tex.get_width(), ao_tex.get_height());\n"
+    "        float2 uv_ao = in.pos.xy / full;\n"
+    "        float ao = ao_tex.sample(ao_samp, uv_ao).r;\n"
+    "        float aof = mix(1.0, ao, clamp(u.params.z, 0.0, 1.0));\n"
+    "        float3 amb_light = u.ambient.rgb;\n"
+    "        if (u.hemi_sky.a > 0.5) {\n"
+    "            amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    "        }\n"
+    "        float3 sun_light = u.sun_color.rgb * ndl * sun_vis;\n"
+    "        light = amb_light * aof + sun_light;\n"
     "    }\n"
     "    float3 lit = albedo.rgb * light;\n"
     "    float alpha = albedo.a * u.params.y;\n"
@@ -549,6 +585,143 @@ static NSString *const kG3DMslSource =
     "        alpha = max(alpha, saturate(bl * u[1]));\n"
     "    }\n"
     "    return float4(col, alpha);\n"
+    "}\n"
+    "\n"
+    "// ---- v0.8.0 depth pre-pass (depth-only mesh draw, colour writes masked) ----\n"
+    "struct G3DDepthOut { float4 pos [[position]]; };\n"
+    "struct G3DDepthU { float4x4 model; float4x4 view_proj; };\n"
+    "vertex G3DDepthOut g3d_depth_vs(uint vid [[vertex_id]],\n"
+    "                                device const float *verts [[buffer(0)]],\n"
+    "                                constant G3DDepthU &u [[buffer(1)]]) {\n"
+    "    uint b = vid * 8u;\n"
+    "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
+    "    G3DDepthOut o;\n"
+    "    o.pos = u.view_proj * (u.model * float4(p, 1.0));\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 g3d_depth_fs() { return float4(0.0); }\n"
+    "\n"
+    "// ---- v0.8.0 SSAO: half-res hemisphere AO from depth, 4x4 bilateral blur,\n"
+    "// full-res apply (background depth -> AO 1). Port of the Phase 0b spike. ----\n"
+    "inline float3 g3d_view_from_uv(float2 uv, float d, float4x4 invp) {\n"
+    "    float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);\n"
+    "    float4 v = invp * float4(ndc, d, 1.0f);\n"
+    "    return v.xyz / v.w;\n"
+    "}\n"
+    "inline float g3d_ao_radical_inverse(uint i) {\n"
+    "    i = (i << 16u) | (i >> 16u);\n"
+    "    i = ((i & 0x55555555u) << 1u) | ((i & 0xAAAAAAAAu) >> 1u);\n"
+    "    i = ((i & 0x33333333u) << 2u) | ((i & 0xCCCCCCCCu) >> 2u);\n"
+    "    i = ((i & 0x0F0F0F0Fu) << 4u) | ((i & 0xF0F0F0F0u) >> 4u);\n"
+    "    i = ((i & 0x00FF00FFu) << 8u) | ((i & 0xFF00FF00u) >> 8u);\n"
+    "    return float(i) * 2.3283064365386963e-10f;\n"
+    "}\n"
+    "inline float g3d_ao_ign(float2 p) {\n"
+    "    return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));\n"
+    "}\n"
+    "struct G3DAoU { float4x4 proj; float4x4 inv_proj; float4 p; float4 s; };\n"
+    "fragment float4 g3d_ao_fs(G3DPostOut in [[stage_in]],\n"
+    "                          constant G3DAoU &u [[buffer(0)]],\n"
+    "                          texture2d<float> depthTex [[texture(0)]],\n"
+    "                          sampler near_samp [[sampler(0)]]) {\n"
+    "    float2 uv = in.pos.xy / u.s.zw;\n"
+    "    float d0 = depthTex.sample(near_samp, uv).r;\n"
+    "    if (!(d0 < 0.99999f)) { return float4(1.0f); }\n"
+    "    float3 p0 = g3d_view_from_uv(uv, d0, u.inv_proj);\n"
+    "    float2 tx = float2(1.0f / u.s.x, 0.0f);\n"
+    "    float2 ty = float2(0.0f, 1.0f / u.s.y);\n"
+    "    float dr = depthTex.sample(near_samp, uv + tx).r;\n"
+    "    float dd = depthTex.sample(near_samp, uv + ty).r;\n"
+    "    float3 pr = g3d_view_from_uv(uv + tx, dr, u.inv_proj);\n"
+    "    float3 pd = g3d_view_from_uv(uv + ty, dd, u.inv_proj);\n"
+    "    if (u.p.w > 0.5f) {\n"
+    "        float guard = max(0.10f, 0.02f * abs(p0.z));\n"
+    "        float dzr = pr.z - p0.z;\n"
+    "        if (dzr > guard) { pr.z = p0.z + guard; } else if (dzr < -guard) { pr.z = p0.z - guard; }\n"
+    "        float dzd = pd.z - p0.z;\n"
+    "        if (dzd > guard) { pd.z = p0.z + guard; } else if (dzd < -guard) { pd.z = p0.z - guard; }\n"
+    "    }\n"
+    "    float3 n = normalize(cross(pd - p0, pr - p0));\n"
+    "    if (!(dot(n, n) > 0.5f)) { return float4(1.0f); }\n"
+    "    if (dot(n, p0) > 0.0f) { n = -n; }\n"
+    "    float radius = max(u.p.x, 1e-3f);\n"
+    "    float bias = max(u.p.y, 0.0f);\n"
+    "    uint N = (uint)clamp(u.p.z, 1.0f, 16.0f);\n"
+    "    float angle = g3d_ao_ign(floor(in.pos.xy)) * 6.28318530718f;\n"
+    "    float3 upv = (abs(n.z) < 0.999f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);\n"
+    "    float3 t0 = normalize(cross(upv, n));\n"
+    "    float3 b0 = cross(n, t0);\n"
+    "    float ca = cos(angle);\n"
+    "    float sa = sin(angle);\n"
+    "    float3 T = t0 * ca + b0 * sa;\n"
+    "    float3 B = cross(n, T);\n"
+    "    float occ = 0.0f;\n"
+    "    for (uint i = 0u; i < N; i++) {\n"
+    "        float u1 = (float(i) + 0.5f) / float(N);\n"
+    "        float u2 = g3d_ao_radical_inverse(i);\n"
+    "        float rr = sqrt(u1);\n"
+    "        float phi = 6.28318530718f * u2;\n"
+    "        float3 sm = float3(rr * cos(phi), rr * sin(phi), sqrt(max(1.0f - u1, 0.0f)));\n"
+    "        float L = radius * (0.15f + 0.85f * u1 * u1);\n"
+    "        float3 sp = p0 + (T * sm.x + B * sm.y + n * sm.z) * L;\n"
+    "        float4 clip = u.proj * float4(sp, 1.0f);\n"
+    "        if (!(clip.w > 1e-5f)) { continue; }\n"
+    "        float3 ndc = clip.xyz / clip.w;\n"
+    "        float2 suv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);\n"
+    "        if (suv.x < 0.0f || suv.x > 1.0f || suv.y < 0.0f || suv.y > 1.0f) { continue; }\n"
+    "        float sd = depthTex.sample(near_samp, suv).r;\n"
+    "        if (!(sd < 0.99999f)) { continue; }\n"
+    "        float3 sc = g3d_view_from_uv(suv, sd, u.inv_proj);\n"
+    "        float dzv = abs(p0.z - sc.z);\n"
+    "        if (!(dzv < radius)) { continue; }\n"
+    "        float rng = 1.0f - smoothstep(0.80f * radius, radius, dzv);\n"
+    "        occ += ((sp.z < sc.z - bias) ? 1.0f : 0.0f) * rng;\n"
+    "    }\n"
+    "    float ao = saturate(1.0f - occ / float(N));\n"
+    "    return float4(ao, ao, ao, 1.0f);\n"
+    "}\n"
+    "struct G3DBlurU { float4x4 inv_proj; float4 p; float4 q; };\n"
+    "fragment float4 g3d_ao_blur_fs(G3DPostOut in [[stage_in]],\n"
+    "                               constant G3DBlurU &u [[buffer(0)]],\n"
+    "                               texture2d<float> aoTex [[texture(0)]],\n"
+    "                               texture2d<float> depthTex [[texture(1)]],\n"
+    "                               sampler near_samp [[sampler(0)]],\n"
+    "                               sampler lin_samp [[sampler(1)]]) {\n"
+    "    float2 uv = in.pos.xy / u.p.xy;\n"
+    "    float2 texel = 1.0f / u.p.xy;\n"
+    "    float d0 = depthTex.sample(near_samp, uv).r;\n"
+    "    if (!(d0 < 0.99999f)) { return float4(1.0f); }\n"
+    "    float3 p0 = g3d_view_from_uv(uv, d0, u.inv_proj);\n"
+    "    float sigma = max(u.q.x, 1e-3f);\n"
+    "    float sum = 0.0f;\n"
+    "    float wsum = 0.0f;\n"
+    "    for (int j = 0; j < 4; j++) {\n"
+    "        for (int i = 0; i < 4; i++) {\n"
+    "            float2 tuv = uv + (float2(float(i), float(j)) - 1.5f) * texel;\n"
+    "            float2 cut = clamp(tuv, 0.0f, 1.0f);\n"
+    "            float a = aoTex.sample(lin_samp, cut).r;\n"
+    "            float dt = depthTex.sample(near_samp, cut).r;\n"
+    "            float3 pt = g3d_view_from_uv(cut, min(dt, 0.99999f), u.inv_proj);\n"
+    "            float w = 1.0f / (1.0f + abs(pt.z - p0.z) / sigma);\n"
+    "            sum += a * w;\n"
+    "            wsum += w;\n"
+    "        }\n"
+    "    }\n"
+    "    float v = (wsum > 1e-4f) ? saturate(sum / wsum) : saturate(aoTex.sample(lin_samp, uv).r);\n"
+    "    return float4(v, v, v, 1.0f);\n"
+    "}\n"
+    "struct G3DApplyU { float4 p; };\n"
+    "fragment float4 g3d_ao_apply_fs(G3DPostOut in [[stage_in]],\n"
+    "                                constant G3DApplyU &u [[buffer(0)]],\n"
+    "                                texture2d<float> aoTex [[texture(0)]],\n"
+    "                                texture2d<float> depthTex [[texture(1)]],\n"
+    "                                sampler lin_samp [[sampler(0)]],\n"
+    "                                sampler near_samp [[sampler(1)]]) {\n"
+    "    float2 uv = in.pos.xy / u.p.xy;\n"
+    "    float d = depthTex.sample(near_samp, uv).r;\n"
+    "    float ao = (d < 0.99999f) ? aoTex.sample(lin_samp, uv).r : 1.0f;\n"
+    "    ao = saturate(ao);\n"
+    "    return float4(ao, ao, ao, 1.0f);\n"
     "}\n";
 
 static id<MTLLibrary> g3d_library(G3DContextObj *c) {
@@ -805,6 +978,41 @@ static id<MTLRenderPipelineState> g3d_post_blur_pso(G3DContextObj *c) {
 
 static id<MTLRenderPipelineState> g3d_post_comp_pso(G3DContextObj *c) {
     return g3d_post_pso(c, @"post_comp", @"g3d_post_composite_fs", MTLPixelFormatRGBA8Unorm_sRGB);
+}
+
+// v0.8.0 AO passes: half-res AO, half-res bilateral blur, full-res apply.
+static id<MTLRenderPipelineState> g3d_ao_pso(G3DContextObj *c) {
+    return g3d_post_pso(c, @"ao", @"g3d_ao_fs", MTLPixelFormatRGBA16Float);
+}
+
+static id<MTLRenderPipelineState> g3d_ao_blur_pso(G3DContextObj *c) {
+    return g3d_post_pso(c, @"ao_blur", @"g3d_ao_blur_fs", MTLPixelFormatRGBA16Float);
+}
+
+static id<MTLRenderPipelineState> g3d_ao_apply_pso(G3DContextObj *c) {
+    return g3d_post_pso(c, @"ao_apply", @"g3d_ao_apply_fs", MTLPixelFormatRGBA16Float);
+}
+
+// v0.8.0 depth pre-pass pipeline: mesh vertex layout, depth-only, colour writes masked.
+static id<MTLRenderPipelineState> g3d_depth_pso(G3DContextObj *c, uint32_t fmt_kind, uint32_t samples) {
+    NSString *key = [NSString stringWithFormat:@"depth:%u:%u", fmt_kind, samples];
+    id<MTLRenderPipelineState> hit = c->pipelines[key];
+    if (hit) return hit;
+    id<MTLLibrary> lib = g3d_library(c);
+    if (!lib) return nil;
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = [lib newFunctionWithName:@"g3d_depth_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"g3d_depth_fs"];
+    if (!pd.vertexFunction || !pd.fragmentFunction) {
+        fprintf(stderr, "gpu3d: depth shader functions missing\n");
+        return nil;
+    }
+    MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+    ca.pixelFormat = g3d_pixel_format(fmt_kind);
+    ca.writeMask = MTLColorWriteMaskNone;
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    pd.rasterSampleCount = samples;
+    return g3d_finish_pso(c, key, pd);
 }
 
 // Lazily builds (or fetches) a custom shader pipeline for a target (format, sample count).
@@ -1446,6 +1654,14 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     BOOL depth_test = (flags & 2u) != 0;
     BOOL blend_alpha = (flags & 4u) != 0;
     BOOL cull_back = (flags & 1u) != 0;
+    BOOL ao_flag = (flags & 8u) != 0;
+    BOOL use_ao = ao_flag && t->ao != nil && t->ao->ao_full != nil
+        && t->ao->w == t->w && t->ao->h == t->h && t->ao->strength > 0.0f;
+    // v0.8.0: fill the reserved mesh uniform slot params.z (index 82) with the
+    // bound AO strength when enabled; 0.0 keeps the v0.7 AO-off path exact.
+    float uu[124];
+    memcpy(uu, u, 124u * sizeof(float));
+    uu[82] = use_ao ? t->ao->strength : 0.0f;
     id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples);
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
@@ -1454,8 +1670,8 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:u length:496 atIndex:1];
-    [t->enc setFragmentBytes:u length:496 atIndex:1];
+    [t->enc setVertexBytes:uu length:496 atIndex:1];
+    [t->enc setFragmentBytes:uu length:496 atIndex:1];
     [t->enc setFragmentTexture:albedo atIndex:0];
     [t->enc setFragmentTexture:emissive atIndex:1];
     // v0.6.0: shadow map at texture(2) + nearest clamp sampler at sampler(1).
@@ -1467,8 +1683,15 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     id<MTLSamplerState> ssamp = g3d_sampler_shadow(c);
     if (!ssamp) return G3D_E_ALLOC;
     [t->enc setFragmentTexture:shadow_tex atIndex:2];
+    // v0.8.0: resolved full-res AO at texture(3) + linear clamp sampler at sampler(2).
+    id<MTLTexture> ao_tex = use_ao ? t->ao->ao_full : g3d_white_tex(c);
+    if (!ao_tex) return G3D_E_ALLOC;
+    id<MTLSamplerState> aosamp = g3d_sampler(c);
+    if (!aosamp) return G3D_E_ALLOC;
+    [t->enc setFragmentTexture:ao_tex atIndex:3];
     [t->enc setFragmentSamplerState:samp atIndex:0];
     [t->enc setFragmentSamplerState:ssamp atIndex:1];
+    [t->enc setFragmentSamplerState:aosamp atIndex:2];
     [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
                         indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
     return G3D_OK;
@@ -2034,6 +2257,208 @@ int64_t gpu3d_post_process(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t
         out->has_frame = YES;
         p->gpu_ms = ms;
         c->gpu_ms_last = ms;
+        return G3D_OK;
+    }
+}
+
+// --- v0.8.0 depth pre-pass + SSAO ------------------------------------------------------------
+
+// Depth-only mesh draw into the open frame's depth buffer (colour writes masked).
+int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, const float *model, size_t model_n,
+                              const float *vp, size_t vp_n, uint64_t cull, uint64_t depth_test) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    int64_t err = G3D_OK;
+    G3DTargetObj *t = g3d_open_target(c, tid, &err);
+    if (!t) return err;
+    id mo = g3d_obj_get(c, mid);
+    if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
+    G3DMeshObj *m = (G3DMeshObj *)mo;
+    if (!model || model_n < 16u || !vp || vp_n < 16u) return G3D_E_INPUT;
+    id<MTLRenderPipelineState> pso = g3d_depth_pso(c, t->fmt_kind, t->samples);
+    if (!pso) return G3D_E_PIPELINE;
+    float du[32];
+    memcpy(du, model, 16u * sizeof(float));
+    memcpy(du + 16, vp, 16u * sizeof(float));
+    [t->enc setRenderPipelineState:pso];
+    [t->enc setDepthStencilState:g3d_depth_state(c, depth_test != 0 ? YES : NO)];
+    [t->enc setCullMode:cull != 0 ? MTLCullModeBack : MTLCullModeNone];
+    [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
+    [t->enc setVertexBytes:du length:128 atIndex:1];
+    [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                        indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    return G3D_OK;
+}
+
+static id<MTLTexture> g3d_ao_tex(G3DContextObj *c, uint64_t w, uint64_t h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                 width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    return [c->device newTextureWithDescriptor:td];
+}
+
+int64_t gpu3d_ao_new(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DAoObj *p = [[G3DAoObj alloc] init];
+    p->w = 0;
+    p->h = 0;
+    p->aw = 0;
+    p->ah = 0;
+    p->strength = 0.0f;
+    return (int64_t)g3d_obj_put(c, p);
+}
+
+int64_t gpu3d_ao_free(uint64_t ch, uint64_t aid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, aid);
+    if (![o isKindOfClass:[G3DAoObj class]]) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:aid]];
+    return G3D_OK;
+}
+
+double gpu3d_ao_ms(uint64_t ch, uint64_t aid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0.0;
+    id o = g3d_obj_get(c, aid);
+    if (![o isKindOfClass:[G3DAoObj class]]) return 0.0;
+    return ((G3DAoObj *)o)->gpu_ms;
+}
+
+int64_t gpu3d_target_set_ao(uint64_t ch, uint64_t tid, uint64_t aid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, tid);
+    if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)o;
+    if (t->open) return G3D_E_FRAME;
+    if (aid == 0u) {
+        t->ao = nil;
+        return G3D_OK;
+    }
+    id ao = g3d_obj_get(c, aid);
+    if (![ao isKindOfClass:[G3DAoObj class]]) return G3D_E_HANDLE;
+    t->ao = (G3DAoObj *)ao;
+    return G3D_OK;
+}
+
+static void g3d_encode_ao_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<MTLRenderPipelineState> pso,
+                               const void *params, size_t plen,
+                               id<MTLTexture> t0, id<MTLTexture> t1, int ntex,
+                               id<MTLSamplerState> s0, id<MTLSamplerState> s1, int nsamp) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:pso];
+    if (params && plen > 0) [enc setFragmentBytes:params length:plen atIndex:0];
+    if (ntex > 0) [enc setFragmentTexture:t0 atIndex:0];
+    if (ntex > 1) [enc setFragmentTexture:t1 atIndex:1];
+    if (nsamp > 0) [enc setFragmentSamplerState:s0 atIndex:0];
+    if (nsamp > 1) [enc setFragmentSamplerState:s1 atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
+
+// Half-res SSAO (proj/inv_proj sphere sampling) -> 4x4 bilateral blur -> full-res apply.
+// Commits one command buffer and waits; requires a depth_readable target with a completed
+// frame (the depth pre-pass). Binds the pass to the target on success.
+int64_t gpu3d_ao_compute(uint64_t ch, uint64_t aid, uint64_t tid,
+                         const float *proj, size_t proj_n, const float *inv_proj, size_t inv_n,
+                         float radius, float bias, uint64_t samples, uint64_t edge_guard, float strength) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id ao = g3d_obj_get(c, aid);
+    if (![ao isKindOfClass:[G3DAoObj class]]) return G3D_E_HANDLE;
+    G3DAoObj *p = (G3DAoObj *)ao;
+    id to = g3d_obj_get(c, tid);
+    if (![to isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)to;
+    if (!proj || proj_n < 16u || !inv_proj || inv_n < 16u) return G3D_E_INPUT;
+    if (!(radius > 0.0f) || radius != radius) return G3D_E_INPUT;
+    if (!(bias >= 0.0f) || bias != bias) return G3D_E_INPUT;
+    if (samples < 1u || samples > 16u) return G3D_E_INPUT;
+    if (!(strength >= 0.0f && strength <= 1.0f)) return G3D_E_INPUT;
+    if (t->open || !t->has_frame) return G3D_E_FRAME;
+    if (!t->depth_readable) return G3D_E_FORMAT;
+    id<MTLTexture> depth_tex = (t->samples > 1u) ? t->depth_res : t->depth;
+    if (!depth_tex) return G3D_E_FORMAT;
+    @autoreleasepool {
+        if (p->w != t->w || p->h != t->h || !p->ao_full || !p->ao_blur || !p->ao_raw) {
+            p->ao_raw = nil;
+            p->ao_blur = nil;
+            p->ao_full = nil;
+            p->w = 0;
+            p->h = 0;
+            uint64_t aw = ((uint64_t)t->w + 1u) / 2u;
+            uint64_t ah = ((uint64_t)t->h + 1u) / 2u;
+            id<MTLTexture> raw = g3d_ao_tex(c, aw, ah);
+            id<MTLTexture> blur = g3d_ao_tex(c, aw, ah);
+            id<MTLTexture> full = g3d_ao_tex(c, t->w, t->h);
+            if (!raw || !blur || !full) return G3D_E_ALLOC;
+            p->ao_raw = raw;
+            p->ao_blur = blur;
+            p->ao_full = full;
+            p->w = t->w;
+            p->h = t->h;
+            p->aw = (uint32_t)aw;
+            p->ah = (uint32_t)ah;
+        }
+        id<MTLRenderPipelineState> p_ao = g3d_ao_pso(c);
+        id<MTLRenderPipelineState> p_blur = g3d_ao_blur_pso(c);
+        id<MTLRenderPipelineState> p_apply = g3d_ao_apply_pso(c);
+        if (!p_ao || !p_blur || !p_apply) return G3D_E_PIPELINE;
+        id<MTLSamplerState> near_s = g3d_sampler_shadow(c);
+        id<MTLSamplerState> lin_s = g3d_sampler(c);
+        if (!near_s || !lin_s) return G3D_E_ALLOC;
+        // AoU: proj[16], inv_proj[16], p = (radius, bias, samples, edge_guard),
+        // s = (full_w, full_h, ao_w, ao_h) — 160 bytes.
+        float au[40];
+        memset(au, 0, sizeof(au));
+        memcpy(au, proj, 16u * sizeof(float));
+        memcpy(au + 16, inv_proj, 16u * sizeof(float));
+        au[32] = radius;
+        au[33] = bias;
+        au[34] = (float)samples;
+        au[35] = edge_guard != 0u ? 1.0f : 0.0f;
+        au[36] = (float)t->w;
+        au[37] = (float)t->h;
+        au[38] = (float)p->aw;
+        au[39] = (float)p->ah;
+        // BlurU: inv_proj[16], p = (ao_w, ao_h, 0, 0), q = (sigma_m, 0, 0, 0) — 96 bytes.
+        float bu[24];
+        memset(bu, 0, sizeof(bu));
+        memcpy(bu, inv_proj, 16u * sizeof(float));
+        bu[16] = (float)p->aw;
+        bu[17] = (float)p->ah;
+        bu[20] = 0.05f;
+        // ApplyU: p = (full_w, full_h, 0, 0) — 16 bytes.
+        float fu[4] = { (float)t->w, (float)t->h, 0.0f, 0.0f };
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        if (!cb) return G3D_E_GPU;
+        g3d_encode_ao_pass(cb, p->ao_raw, p_ao, au, sizeof(au), depth_tex, nil, 1, near_s, nil, 1);
+        g3d_encode_ao_pass(cb, p->ao_blur, p_blur, bu, sizeof(bu), p->ao_raw, depth_tex, 2, near_s, lin_s, 2);
+        g3d_encode_ao_pass(cb, p->ao_full, p_apply, fu, sizeof(fu), p->ao_blur, depth_tex, 2, lin_s, near_s, 2);
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gpu3d: AO pass failed: %s\n",
+                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
+            return G3D_E_GPU;
+        }
+        double ms = 0.0;
+        if (@available(macOS 10.15, *)) {
+            double start = cb.GPUStartTime;
+            double end = cb.GPUEndTime;
+            if (end > start && start > 0.0) ms = (end - start) * 1000.0;
+        }
+        p->gpu_ms = ms;
+        p->strength = strength;
+        t->ao = p;
         return G3D_OK;
     }
 }
