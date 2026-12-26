@@ -8,6 +8,196 @@ pub const POINT_FLOATS: u64 = 8
 pub const MESH_VERTEX_FLOATS: u64 = 8
 /// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`).
 pub const MESH_UNIFORM_FLOATS: u64 = 124
+/// Floats in the packed point-draw uniform block (`point_uniform_floats`,
+/// v0.9.0): 8 float4s = 128 bytes.
+pub const POINT_UNIFORM_FLOATS: u64 = 32
+
+/// Cylindrical differential spin parameters for `PointOpts.cyl_spin` (v0.9.0).
+///
+/// Each point at `(x, y, z)` in the cloud's **local** coordinates is rotated
+/// about the local +Y axis by
+///
+/// `r = sqrt(x*x + z*z)`
+/// `omega_r = v_flat * r / sqrt(r*r + r_core*r_core) / max(r, r_floor)`
+/// `ang = theta_scale_rad * mix(omega_p, omega_r, diff)`
+/// `(x', z') = (cos(ang)*x - sin(ang)*z, sin(ang)*x + cos(ang)*z)`, `y' = y`.
+///
+/// The galactic plane is the local **XZ** plane and `y` is height above it
+/// (`r` and the angle use only `x`/`z`; `y` never changes). `theta_scale_rad`
+/// folds the time and unit conversion into one factor (for the Milky Way web
+/// shader it is `time_myr * K_ROT` with `K_ROT = 0.0010227` rad/Myr per
+/// km/s/kpc; `omega_p` is the flat pattern speed in km/s/kpc; `v_flat`,
+/// `r_core`, `r_floor` are in the same units as the point coordinates and
+/// `v_flat`). `diff = 0` is exactly a rigid rotation by `ang =
+/// theta_scale_rad * omega_p` (same point map as `geom.Mat4.rotation_y(-ang)`
+/// applied to the positions); `diff = 1` is the pure differential profile
+/// `omega_r`. `CylSpin` is applied to local coordinates **before**
+/// `PointOpts.model`.
+///
+/// Validated on draw (`.BadInput`): every field finite, `r_core > 0`,
+/// `r_floor > 0`, `diff` in `[0, 1]`.
+@derive(Copy)
+pub struct CylSpin {
+    /// Time/unit factor multiplying the mixed angular speed (radians per
+    /// unit of `omega_p`/`omega_r`), e.g. `time_myr * K_ROT`.
+    pub theta_scale_rad: f32
+    /// Flat pattern angular speed (`omega_p`), the `diff = 0` rate.
+    pub omega_p: f32
+    /// Flat rotation speed (`v_flat`) in the differential profile
+    /// `omega_r = v_flat * r / sqrt(r*r + r_core*r_core) / max(r, r_floor)`.
+    pub v_flat: f32
+    /// Core softening radius (`r_core > 0`) of the differential profile.
+    pub r_core: f32
+    /// Minimum radius clamp (`r_floor > 0`) in the denominator of `omega_r`;
+    /// bounds the inner angular speed (no divergence at `r = 0`).
+    pub r_floor: f32
+    /// Mix weight in `[0, 1]`: `0` = rigid `omega_p`, `1` = `omega_r`.
+    pub diff: f32
+}
+
+/// Builds a `CylSpin` from explicit fields (see `CylSpin` for the formula and
+/// validation rules).
+pub fn CylSpin.new(
+    theta_scale_rad: f32,
+    omega_p: f32,
+    v_flat: f32,
+    r_core: f32,
+    r_floor: f32,
+    diff: f32,
+) -> CylSpin {
+    CylSpin {
+        theta_scale_rad: theta_scale_rad,
+        omega_p: omega_p,
+        v_flat: v_flat,
+        r_core: r_core,
+        r_floor: r_floor,
+        diff: diff,
+    }
+}
+
+/// Neutral `CylSpin` defaults: `theta_scale_rad = 0` (zero angle -> identity),
+/// `omega_p = 1`, `v_flat = 1`, `r_core = 1`, `r_floor = 0.08`, `diff = 0`
+/// (rigid). Valid by `cyl_spin_valid`.
+pub fn CylSpin.default() -> CylSpin {
+    CylSpin {
+        theta_scale_rad: 0.0,
+        omega_p: 1.0,
+        v_flat: 1.0,
+        r_core: 1.0,
+        r_floor: 0.08,
+        diff: 0.0,
+    }
+}
+
+/// True when `s` is a valid `CylSpin`: all six fields finite, `r_core > 0`,
+/// `r_floor > 0` and `diff` in `[0, 1]`. `RenderTarget.draw_points` rejects
+/// invalid settings with `.BadInput` before any GPU work.
+pub fn cyl_spin_valid(s: CylSpin) -> bool {
+    let finite = s.theta_scale_rad - s.theta_scale_rad == 0.0
+    let finite = finite && s.omega_p - s.omega_p == 0.0
+    let finite = finite && s.v_flat - s.v_flat == 0.0
+    let finite = finite && s.r_core - s.r_core == 0.0
+    let finite = finite && s.r_floor - s.r_floor == 0.0
+    let finite = finite && s.diff - s.diff == 0.0
+    finite && s.r_core > 0.0 && s.r_floor > 0.0 && s.diff >= 0.0 && s.diff <= 1.0
+}
+
+/// Differential angular speed at radius `r`:
+/// `v_flat * r / sqrt(r*r + r_core*r_core) / max(r, r_floor)` (f32, mirrors
+/// the point vertex shader).
+pub fn cyl_spin_omega_of(s: CylSpin, r: f32) -> f32 {
+    let denom = std.f32.sqrt(r * r + s.r_core * s.r_core)
+    let r_eff = if r > s.r_floor { r } else { s.r_floor }
+    s.v_flat * r / denom / r_eff
+}
+
+/// Mixed spin angle in radians for a local point at `(x, z)`:
+/// `theta_scale_rad * mix(omega_p, omega_r, diff)` with
+/// `r = sqrt(x*x + z*z)` and `omega_r = cyl_spin_omega_of(s, r)`
+/// (`mix(a, b, t) = a + (b - a) * t`).
+pub fn cyl_spin_angle(s: CylSpin, x: f32, z: f32) -> f32 {
+    let r = std.f32.sqrt(x * x + z * z)
+    let omega_r = cyl_spin_omega_of(s, r)
+    let w = s.omega_p + (omega_r - s.omega_p) * s.diff
+    s.theta_scale_rad * w
+}
+
+/// Applies the spin to a local `(x, z)` pair: `(cos(ang)*x - sin(ang)*z,
+/// sin(ang)*x + cos(ang)*z)` with `ang = cyl_spin_angle(s, x, z)`.
+pub fn cyl_spin_apply(s: CylSpin, x: f32, z: f32) -> (f32, f32) {
+    let ang = cyl_spin_angle(s, x, z)
+    let c = std.f32.cos(ang)
+    let sn = std.f32.sin(ang)
+    (c * x - sn * z, sn * x + c * z)
+}
+
+/// Packs the 32-float (128-byte) point-draw uniform block consumed by
+/// `g3d_points_vs` (v0.9.0; buffer 2):
+///
+/// - floats `0..4`: `w`, `h`, `size_scale`, `fade` (v0.1 layout)
+/// - `4..8`: `attenuate` (1.0/0.0), `ref_dist`, `0`, `0` (v0.1 layout)
+/// - `8..24`: `model` (column-major `geom.Mat4`, 4 float4 columns; v0.9.0)
+/// - `24..28`: `spin.theta_scale_rad`, `spin.omega_p`, `spin.v_flat`,
+///   `spin.r_core` (zeros when `spin` is `.None`; v0.9.0)
+/// - `28..32`: `spin.r_floor`, `spin.diff`, `spin_on` (1.0 with a `CylSpin`,
+///   else 0.0), `model_identity` (1.0 when `model` is exactly the identity
+///   matrix, else 0.0)
+///
+/// The shader skips the spin block when `spin_on <= 0.5` and skips the model
+/// multiply when `model_identity > 0.5`, so the default `PointOpts`
+/// (identity model, no spin) takes the v0.8 arithmetic path unchanged.
+pub fn point_uniform_floats(
+    w: f32,
+    h: f32,
+    size_scale: f32,
+    fade: f32,
+    attenuate: bool,
+    ref_dist: f32,
+    model: geom.Mat4,
+    spin: Option<CylSpin>,
+) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(POINT_UNIFORM_FLOATS)
+    out.push(w)
+    out.push(h)
+    out.push(size_scale)
+    out.push(fade)
+    out.push(if attenuate { 1.0 } else { 0.0 })
+    out.push(ref_dist)
+    out.push(0.0)
+    out.push(0.0)
+    for i in 0..16u64 {
+        out.push(model.m[i])
+    }
+    match spin {
+        .Some(s) => {
+            out.push(s.theta_scale_rad)
+            out.push(s.omega_p)
+            out.push(s.v_flat)
+            out.push(s.r_core)
+            out.push(s.r_floor)
+            out.push(s.diff)
+            out.push(1.0)
+        }
+        .None => {
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+            out.push(0.0)
+        }
+    }
+    let ident = geom.Mat4.identity()
+    let is_ident = true
+    for i in 0..16u64 {
+        if model.m[i] != ident.m[i] {
+            is_ident = false
+        }
+    }
+    out.push(if is_ident { 1.0 } else { 0.0 })
+    out
+}
 
 /// Packs `n` points into `8n` floats: `[x, y, z, r, g, b, a, size]` per point.
 ///

@@ -1,0 +1,777 @@
+/// v0.9.0 point-motion tests: `PointOpts.model` and `PointOpts.cyl_spin` —
+/// pure uniform-block layout + CylSpin formula checks, and headless Metal
+/// readback parity (identity defaults, model vs CPU-transformed cloud,
+/// rigid diff=0 vs `rotation_y`, differential analytic profile, r_floor
+/// clamp, spin-before-model order, validation errors, determinism).
+namespace gpu3d
+
+priv fn pm_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn pm_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn pm_near(got: [u8; 4], r: u8, g: u8, b: u8, a: u8, tol: u64) -> bool {
+    pm_adiff(got[0], r) <= tol && pm_adiff(got[1], g) <= tol && pm_adiff(got[2], b) <= tol && pm_adiff(got[3], a) <= tol
+}
+
+/// True when every RGBA byte of both readbacks differs by at most `tol` and
+/// the images have the same dimensions.
+priv fn pm_same(a: png.Image, b: png.Image, tol: u64) -> bool {
+    if a.w != b.w || a.h != b.h || a.rgba.len() != b.rgba.len() {
+        return false
+    }
+    let ok = true
+    for i in 0..a.rgba.len() {
+        if pm_adiff(a.rgba[i], b.rgba[i]) > tol {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Largest per-channel byte difference between two readbacks (0 if identical).
+priv fn pm_maxdiff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let d = pm_adiff(a.rgba[i], b.rgba[i])
+        if d > m {
+            m = d
+        }
+    }
+    m
+}
+
+/// Number of pixels with any non-black RGB byte.
+priv fn pm_covered(img: png.Image) -> u64 {
+    let n = 0u64
+    for p in 0..(img.rgba.len() / 4u64) {
+        let at = p * 4u64
+        if img.rgba[at] > 0u8 || img.rgba[at + 1u64] > 0u8 || img.rgba[at + 2u64] > 0u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// fov 90 (tan 45 = 1), aspect 1, near 0.1 far 100, eye at (0, 0, dist).
+priv fn pm_cam_z(dist: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        std.f32.PI / 2.0,
+        0.1,
+        100.0,
+    )
+}
+
+/// Point cloud with one shared colour, alpha and size.
+priv fn pm_cloud(
+    ctx: GpuContext,
+    positions: [f32],
+    r: f32,
+    g: f32,
+    b: f32,
+    size: f32,
+    alpha: f32,
+) -> PointCloud needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = positions.len() / 3u64
+    let col = Vec.with_capacity<f32>(n * 3u64)
+    for _ in 0..n {
+        col.push(r)
+        col.push(g)
+        col.push(b)
+    }
+    ctx.point_cloud_uniform(positions, col.view_of(), size, alpha)?
+}
+
+/// Builds a cloud from three parallel position/colour/size lists for a
+/// 64x64 sprite scene.
+priv fn pm_rich_cloud(
+    ctx: GpuContext,
+    positions: [f32],
+    colours: [f32],
+    sizes: [f32],
+) -> PointCloud needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = sizes.len()
+    let as_ = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        as_.push(1.0)
+    }
+    ctx.point_cloud(positions, colours, sizes, as_.view_of())?
+}
+
+/// Renders `cloud` with `opts` into a fresh 64x64 target and returns the
+/// readback.
+priv fn pm_render(
+    ctx: GpuContext,
+    cloud: PointCloud,
+    cam: Camera,
+    opts: PointOpts,
+) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(64u64, 64u64)?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_points(cloud, cam, opts)?
+    rt.end_frame()?
+    let img = rt.readback_rgba8()?
+    rt.release()?
+    img
+}
+
+/// Transforms `positions` (3n floats) on the CPU by `m`, returning 3n floats.
+priv fn pm_transformed(positions: [f32], m: geom.Mat4) -> Vec<f32> {
+    let n = positions.len() / 3u64
+    let out = Vec.with_capacity<f32>(positions.len())
+    for i in 0..n {
+        let p = geom.Vec3.new(
+            positions[i * 3u64].to_f64(),
+            positions[i * 3u64 + 1u64].to_f64(),
+            positions[i * 3u64 + 2u64].to_f64(),
+        )
+        let q = geom.Mat4.transform_point(m, p)
+        out.push(q.x.to_f32())
+        out.push(q.y.to_f32())
+        out.push(q.z.to_f32())
+    }
+    out
+}
+
+/// Six asymmetric points at mixed radii, heights and colours.
+priv fn pm_asym() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(18u64)
+    v.push(0.45)
+    v.push(0.20)
+    v.push(0.10)
+    v.push(-0.35)
+    v.push(0.45)
+    v.push(0.55)
+    v.push(0.20)
+    v.push(-0.30)
+    v.push(-0.65)
+    v.push(0.80)
+    v.push(0.05)
+    v.push(-0.20)
+    v.push(-0.60)
+    v.push(-0.25)
+    v.push(-0.35)
+    v.push(0.15)
+    v.push(0.60)
+    v.push(0.30)
+    v
+}
+
+priv fn pm_asym_colours() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(24u64)
+    v.push(0.9)
+    v.push(0.3)
+    v.push(0.2)
+    v.push(1.0)
+    v.push(0.2)
+    v.push(0.8)
+    v.push(0.4)
+    v.push(1.0)
+    v.push(0.3)
+    v.push(0.4)
+    v.push(0.9)
+    v.push(1.0)
+    v.push(0.8)
+    v.push(0.8)
+    v.push(0.2)
+    v.push(1.0)
+    v.push(0.7)
+    v.push(0.2)
+    v.push(0.8)
+    v.push(1.0)
+    v.push(0.2)
+    v.push(0.7)
+    v.push(0.8)
+    v.push(1.0)
+    v
+}
+
+priv fn pm_sizes(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        v.push(5.0)
+    }
+    v
+}
+
+test "v0.9.0 point uniform block layout and PointOpts/CylSpin defaults" {
+    assert POINT_UNIFORM_FLOATS == 32u64
+
+    // Default PointOpts: v0.8 fields + identity model + no spin.
+    let p = PointOpts.default()
+    assert p.additive && p.size_scale == 1.0 && p.fade == 1.0 && !p.attenuate && p.ref_dist == 1.0
+    assert p.model.m[0] == 1.0 && p.model.m[5] == 1.0 && p.model.m[10] == 1.0 && p.model.m[15] == 1.0
+    assert p.model.m[1] == 0.0 && p.model.m[4] == 0.0 && p.model.m[12] == 0.0
+    assert p.cyl_spin is .None
+
+    // Default uniform block: v0.1 fields in slots 0..8, identity model in
+    // 8..24, zero spin in 24..30, flags spin_on=0 at 30 and model_identity=1
+    // at 31.
+    let u = point_uniform_floats(640.0, 440.0, 2.0, 0.5, false, 1.0, geom.Mat4.identity(), .None)
+    assert u.len() == 32u64
+    assert u[0] == 640.0 && u[1] == 440.0 && u[2] == 2.0 && u[3] == 0.5
+    assert u[4] == 0.0 && u[5] == 1.0 && u[6] == 0.0 && u[7] == 0.0
+    assert u[8] == 1.0 && u[13] == 1.0 && u[18] == 1.0 && u[23] == 1.0
+    assert u[9] == 0.0 && u[12] == 0.0 && u[20] == 0.0
+    for i in 24..31u64 {
+        assert u[i] == 0.0
+    }
+    assert u[30] == 0.0 && u[31] == 1.0
+
+    // Explicit model + spin fill the v0.9.0 slots.
+    let spin = CylSpin.new(0.1, 4.0, 10.0, 1.0, 0.08, 0.75)
+    let t = geom.Mat4.translation(geom.Vec3.new(1.0, 2.0, 3.0))
+    let v = point_uniform_floats(64.0, 64.0, 1.0, 1.0, true, 2.5, t, .Some(spin))
+    assert v.len() == 32u64
+    assert v[4] == 1.0 && v[5] == 2.5
+    assert v[20] == 1.0 && v[21] == 2.0 && v[22] == 3.0 && v[23] == 1.0
+    assert v[24] == 0.1 && v[25] == 4.0 && v[26] == 10.0 && v[27] == 1.0
+    assert v[28] == 0.08 && v[29] == 0.75 && v[30] == 1.0 && v[31] == 0.0
+
+    // CylSpin defaults and constructor.
+    let d = CylSpin.default()
+    assert d.theta_scale_rad == 0.0 && d.omega_p == 1.0 && d.v_flat == 1.0
+    assert d.r_core == 1.0 && d.r_floor == 0.08 && d.diff == 0.0
+    assert cyl_spin_valid(d)
+    let s = CylSpin.new(0.1, 4.0, 10.0, 1.0, 0.08, 0.75)
+    assert s.theta_scale_rad == 0.1 && s.omega_p == 4.0 && s.v_flat == 10.0
+    assert s.r_core == 1.0 && s.r_floor == 0.08 && s.diff == 0.75
+}
+
+test "CylSpin formula: omega_of, angle, apply, r_floor clamp and validation" {
+    let d = CylSpin.default()
+    // Same s as the Metal analytic test.
+    let s = CylSpin.new(0.1, 4.0, 10.0, 1.0, 0.08, 1.0)
+    // omega_r(2) = 10*2/sqrt(4+1)/2 = 4.472136; omega_r(5) = 10*5/sqrt(26)/5 = 1.961161.
+    assert std.f32.is_finite(cyl_spin_omega_of(s, 2.0))
+    let o2 = cyl_spin_omega_of(s, 2.0)
+    assert o2 > 4.4720 && o2 < 4.4722
+    let o5 = cyl_spin_omega_of(s, 5.0)
+    assert o5 > 1.9610 && o5 < 1.9613
+    // angle = theta_scale * mix(omega_p, omega_r, diff)
+    let a2 = cyl_spin_angle(s, 2.0, 0.0)
+    assert a2 > 0.44715 && a2 < 0.44725
+    let rigid = CylSpin.new(0.1, 4.0, 10.0, 1.0, 0.08, 0.0)
+    let ar = cyl_spin_angle(rigid, 2.0, 0.0)
+    assert ar > 0.39999 && ar < 0.40001
+    let half = CylSpin.new(0.1, 4.0, 10.0, 1.0, 0.08, 0.5)
+    let ah = cyl_spin_angle(half, 2.0, 0.0)
+    assert ah > 0.4236 && ah < 0.4237
+    // apply: (r, 0) rotated by +angle -> (r cos, r sin); (0, r) uses theta=pi/2.
+    let q = cyl_spin_apply(s, 2.0, 0.0)
+    assert q.0 > 1.8032 && q.0 < 1.8034
+    assert q.1 > 0.8648 && q.1 < 0.8650
+    let q2 = cyl_spin_apply(s, 0.0, 5.0)
+    assert q2.0 > -0.9744 && q2.0 < -0.9742
+    assert q2.1 > 4.9040 && q2.1 < 4.9043
+    // r_floor clamp: omega(r) = v*r/sqrt(r^2+rc^2)/max(r, r_floor). With
+    // r = 0.04 < r_floor = 0.08 the denominator uses 0.08, so the value is
+    // half the unclamped rate.
+    let c = CylSpin.new(1.0, 0.0, 10.0, 0.5, 0.08, 1.0)
+    let oc = cyl_spin_omega_of(c, 0.04)
+    assert oc > 9.9675 && oc < 9.9688
+    // exact clamped closed form: 10*0.04/sqrt(0.0016+0.25)/0.08
+    let clamped = 10.0 / std.f32.sqrt(0.0016 + 0.25) / 2.0
+    assert oc > clamped - 0.0005 && oc < clamped + 0.0005
+    // r = 0 stays at the origin (no division by zero, no NaN).
+    assert cyl_spin_omega_of(c, 0.0) == 0.0
+    let z = cyl_spin_apply(c, 0.0, 0.0)
+    assert z.0 == 0.0 && z.1 == 0.0
+
+    // validation: valid cases
+    assert cyl_spin_valid(s) && cyl_spin_valid(rigid)
+    assert cyl_spin_valid(half)
+    assert cyl_spin_valid(CylSpin.new(0.0, 0.0, 0.0, 0.0001, 0.0001, 1.0))
+    assert cyl_spin_valid(CylSpin.new(-1.0, -2.0, -3.0, 1.0, 1.0, 0.0))
+    // invalid: r_core / r_floor must be > 0
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 0.0, 0.08, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, -1.0, 0.08, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 1.0, 0.0, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 1.0, -0.1, 0.0))
+    // invalid: diff outside [0, 1]
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 1.0, 0.08, -0.01))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 1.0, 0.08, 1.01))
+    // invalid: non-finite fields
+    assert !cyl_spin_valid(CylSpin.new(std.f32.NAN, 1.0, 1.0, 1.0, 0.08, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, std.f32.NAN, 1.0, 1.0, 0.08, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, std.f32.INFINITY, 1.0, 0.08, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, std.f32.NAN, 0.08, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 1.0, std.f32.INFINITY, 0.0))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 1.0, 0.08, std.f32.NAN))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, 1.0, 1.0, 0.08, std.f32.INFINITY))
+    assert !cyl_spin_valid(CylSpin.new(0.0, 1.0, std.f32.NEG_INFINITY, 1.0, 0.08, 0.0))
+}
+
+test "v0.9.0 PointOpts defaults are byte-identical to explicit identity options" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = pm_cam_z(5.0)
+        let positions = pm_asym()
+        let cloud = pm_rich_cloud(ctx, positions.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+
+        // Default options: v0.8 render.
+        let base = pm_render(ctx, cloud, cam, PointOpts.default())?
+        assert pm_covered(base) > 0u64
+
+        // Explicit identity model + .None spin: byte-identical.
+        let explicit = PointOpts {
+            additive: true,
+            size_scale: 1.0,
+            fade: 1.0,
+            attenuate: false,
+            ref_dist: 1.0,
+            model: geom.Mat4.identity(),
+            cyl_spin: .None,
+        }
+        let img_a = pm_render(ctx, cloud, cam, explicit)?
+        assert pm_same(base, img_a, 0u64)
+
+        // A CylSpin with zero theta_scale_rad is angle 0: identity, byte-equal.
+        let zero_spin = PointOpts.default()
+        zero_spin.cyl_spin = .Some(CylSpin { theta_scale_rad: 0.0, omega_p: 4.0, v_flat: 10.0, r_core: 1.0, r_floor: 0.08, diff: 0.7 })
+        let img_z = pm_render(ctx, cloud, cam, zero_spin)?
+        assert pm_same(base, img_z, 0u64)
+
+        // The default still renders the v0.8 single-point reference bytes.
+        let one_pos: [f32] = [0.0, 0.0, 0.0]
+        let one = pm_cloud(ctx, one_pos, 0.25, 0.5, 0.75, 8.0, 1.0)?
+        let img_one = pm_render(ctx, one, cam, PointOpts.default())?
+        assert pm_near(pm_px(img_one, 32u64, 32u64), 137u8, 188u8, 225u8, 255u8, 0u64)
+        assert pm_near(pm_px(img_one, 27u64, 32u64), 0u8, 0u8, 0u8, 255u8, 0u64)
+        ctx.drop()
+    }
+}
+
+test "PointOpts.model translation and rotation match CPU-transformed positions" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = pm_cam_z(5.0)
+        let positions = pm_asym()
+        let cloud = pm_rich_cloud(ctx, positions.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+
+        let unspun = pm_render(ctx, cloud, cam, PointOpts.default())?
+
+        // model = translation(0.35, -0.2, 0) * rotation_y(0.6): spin about Y
+        // first, then translate (Mat4.mul applies the right operand first).
+        let rot = geom.Mat4.rotation_y(0.6)
+        let model = geom.Mat4.mul(geom.Mat4.translation(geom.Vec3.new(0.35, -0.2, 0.0)), rot)
+        let opts = PointOpts.default()
+        opts.model = model
+        let a = pm_render(ctx, cloud, cam, opts)?
+        assert pm_covered(a) > 0u64
+
+        let cpu = pm_transformed(positions, model)
+        let ref_cloud = pm_rich_cloud(ctx, cpu.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+        let b = pm_render(ctx, ref_cloud, cam, PointOpts.default())?
+        assert pm_same(a, b, 1u64)
+        assert pm_maxdiff(a, unspun) > 2u64
+
+        // Rotation-only model matches a CPU-rotated cloud too.
+        let opts_rot = PointOpts.default()
+        opts_rot.model = rot
+        let c = pm_render(ctx, cloud, cam, opts_rot)?
+        let cpu_rot = pm_transformed(positions, rot)
+        let rot_cloud = pm_rich_cloud(ctx, cpu_rot.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+        let d = pm_render(ctx, rot_cloud, cam, PointOpts.default())?
+        assert pm_same(c, d, 1u64)
+        assert pm_maxdiff(c, unspun) > 2u64
+
+        // Translation-only model matches a CPU-translated cloud.
+        let tr = geom.Mat4.translation(geom.Vec3.new(0.25, 0.25, 0.0))
+        let opts_tr = PointOpts.default()
+        opts_tr.model = tr
+        let e = pm_render(ctx, cloud, cam, opts_tr)?
+        let cpu_tr = pm_transformed(positions, tr)
+        let tr_cloud = pm_rich_cloud(ctx, cpu_tr.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+        let f = pm_render(ctx, tr_cloud, cam, PointOpts.default())?
+        assert pm_same(e, f, 1u64)
+        assert pm_maxdiff(e, unspun) > 2u64
+        ctx.drop()
+    }
+}
+
+test "cyl_spin diff=0 matches a rigid rotation_y(-alpha) model" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = pm_cam_z(5.0)
+        let positions = pm_asym()
+        let cloud = pm_rich_cloud(ctx, positions.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+        let unspun = pm_render(ctx, cloud, cam, PointOpts.default())?
+
+        // diff = 0: ang = theta_scale_rad * omega_p = 1.0 * 0.7.
+        let alpha = 0.7
+        let spin = CylSpin.new(1.0, 0.7, 229.0, 1.5, 0.08, 0.0)
+        let opts = PointOpts.default()
+        opts.cyl_spin = .Some(spin)
+        let a = pm_render(ctx, cloud, cam, opts)?
+        assert pm_covered(a) > 0u64
+
+        // The shader rotates theta -> theta + alpha in the local XZ plane,
+        // which is geom.Mat4.rotation_y(-alpha) applied to the positions.
+        let opts_rot = PointOpts.default()
+        opts_rot.model = geom.Mat4.rotation_y(-alpha)
+        let b = pm_render(ctx, cloud, cam, opts_rot)?
+        assert pm_same(a, b, 1u64)
+        assert pm_maxdiff(a, unspun) > 2u64
+
+        // And matches a CPU cloud rotated by the explicit (cos, -sin; sin,
+        // cos) formula.
+        let cpu = Vec.with_capacity<f32>(18u64)
+        let c = std.f32.cos(alpha)
+        let s = std.f32.sin(alpha)
+        for i in 0..6u64 {
+            let x = positions[i * 3u64]
+            let y = positions[i * 3u64 + 1u64]
+            let z = positions[i * 3u64 + 2u64]
+            cpu.push(c * x - s * z)
+            cpu.push(y)
+            cpu.push(s * x + c * z)
+        }
+        let cpu_cloud = pm_rich_cloud(ctx, cpu.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+        let cc = pm_render(ctx, cpu_cloud, cam, PointOpts.default())?
+        assert pm_same(a, cc, 1u64)
+        ctx.drop()
+    }
+}
+
+test "cyl_spin differential rotates points by theta_scale * mix(omega_p, omega_r, diff)" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = pm_cam_z(8.0)
+        // Two points at r = 2 on +X and r = 5 on +Z; distinct colours.
+        let pos: [f32] = [2.0, 0.0, 0.0, 0.0, 0.0, 5.0]
+        let cols: [f32] = [0.8, 0.4, 0.2, 1.0, 0.2, 0.4, 0.8, 1.0]
+        let sizes: [f32] = [5.0, 5.0]
+        let cloud = pm_rich_cloud(ctx, pos, cols, sizes)?
+
+        let spin = CylSpin.new(0.1, 4.0, 10.0, 1.0, 0.08, 1.0)
+        let opts = PointOpts.default()
+        opts.cyl_spin = .Some(spin)
+        let a = pm_render(ctx, cloud, cam, opts)?
+        assert pm_covered(a) > 0u64
+
+        // CPU formula (independent f32 evaluation):
+        // r=2: omega_r = 10*2/sqrt(4+1)/2 = 4.4721360, ang = 0.4472136,
+        //      (x, z) = (1.8033112, 0.8649097)
+        // r=5: omega_r = 10*5/sqrt(25+1)/5 = 1.9611614, ang = 0.1961161,
+        //      (x, z) = (-0.9743070, 4.9041540)
+        let w2 = 10.0 * 2.0 / std.f32.sqrt(2.0 * 2.0 + 1.0 * 1.0) / 2.0
+        let ang2 = 0.1 * w2
+        let w5 = 10.0 * 5.0 / std.f32.sqrt(5.0 * 5.0 + 1.0 * 1.0) / 5.0
+        let ang5 = 0.1 * w5
+        let cpu: [f32] = [
+            std.f32.cos(ang2) * 2.0, 0.0, std.f32.sin(ang2) * 2.0,
+            std.f32.cos(ang5) * 0.0 - std.f32.sin(ang5) * 5.0, 0.0, std.f32.sin(ang5) * 0.0 + std.f32.cos(ang5) * 5.0,
+        ]
+        let ref_cloud = pm_rich_cloud(ctx, cpu, cols, sizes)?
+        let b = pm_render(ctx, ref_cloud, cam, PointOpts.default())?
+        assert pm_same(a, b, 1u64)
+
+        // Analytic landing pixels: project the predicted positions and compare
+        // the sprite-centre pixels (±1 LSB) against the expected linear colours.
+        let q2 = cam.project(1.0, 64.0, 64.0, geom.Vec3.new(cpu[0].to_f64(), 0.0, cpu[2].to_f64())) ?? (0.0, 0.0)
+        let q5 = cam.project(1.0, 64.0, 64.0, geom.Vec3.new(cpu[3].to_f64(), 0.0, cpu[5].to_f64())) ?? (0.0, 0.0)
+        assert pm_near(pm_px(a, q2.0.to_u64(), q2.1.to_u64()), srgb8_from_linear(0.8), srgb8_from_linear(0.4), srgb8_from_linear(0.2), 255u8, 1u64)
+        assert pm_near(pm_px(a, q5.0.to_u64(), q5.1.to_u64()), srgb8_from_linear(0.2), srgb8_from_linear(0.4), srgb8_from_linear(0.8), 255u8, 1u64)
+
+        // It is not the unspun cloud (no-op bug guard).
+        let unspun = pm_render(ctx, cloud, cam, PointOpts.default())?
+        assert pm_maxdiff(a, unspun) > 2u64
+        ctx.drop()
+    }
+}
+
+test "cyl_spin r_floor clamp bounds the inner rotation rate" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = pm_cam_z(8.0)
+        let pos: [f32] = [0.04, 0.0, 0.0]
+        let cloud = pm_cloud(ctx, pos, 0.9, 0.5, 0.2, 5.0, 1.0)?
+
+        // Pure differential (omega_p = 0, diff = 1) at r = 0.04 with
+        // r_floor = 0.08: the clamp halves the angular speed.
+        let spin = CylSpin.new(1.0, 0.0, 10.0, 0.5, 0.08, 1.0)
+        let opts = PointOpts.default()
+        opts.cyl_spin = .Some(spin)
+        let a = pm_render(ctx, cloud, cam, opts)?
+        assert pm_covered(a) > 0u64
+
+        // clamped omega = 10*0.04/sqrt(0.04^2+0.5^2)/0.08 = 9.968153
+        let w_clamp = 10.0 * 0.04 / std.f32.sqrt(0.04 * 0.04 + 0.5 * 0.5) / 0.08
+        let cpu_clamped: [f32] = [std.f32.cos(w_clamp) * 0.04, 0.0, std.f32.sin(w_clamp) * 0.04]
+        let c1 = pm_cloud(ctx, cpu_clamped, 0.9, 0.5, 0.2, 5.0, 1.0)?
+        let b = pm_render(ctx, c1, cam, PointOpts.default())?
+        assert pm_same(a, b, 1u64)
+
+        // Unclamped omega = 19.936306 lands elsewhere: the render must not
+        // match an unclamped prediction (r_floor is actually in effect).
+        let w_unclamp = 10.0 * 0.04 / std.f32.sqrt(0.04 * 0.04 + 0.5 * 0.5) / 0.04
+        let cpu_unclamped: [f32] = [std.f32.cos(w_unclamp) * 0.04, 0.0, std.f32.sin(w_unclamp) * 0.04]
+        let c2 = pm_cloud(ctx, cpu_unclamped, 0.9, 0.5, 0.2, 5.0, 1.0)?
+        let c = pm_render(ctx, c2, cam, PointOpts.default())?
+        assert pm_maxdiff(a, c) > 2u64
+
+        // r = 0 point: omega = 0, stays at the origin (no NaN/div-by-zero).
+        let zero_pos: [f32] = [0.0, 0.0, 0.0]
+        let zero_c = pm_cloud(ctx, zero_pos, 0.1, 0.8, 0.3, 5.0, 1.0)?
+        let opts_z = PointOpts.default()
+        opts_z.cyl_spin = .Some(spin)
+        let z = pm_render(ctx, zero_c, cam, opts_z)?
+        let q = cam.project(1.0, 64.0, 64.0, geom.Vec3.new(0.0, 0.0, 0.0)) ?? (0.0, 0.0)
+        assert pm_near(pm_px(z, q.0.to_u64(), q.1.to_u64()), srgb8_from_linear(0.1), srgb8_from_linear(0.8), srgb8_from_linear(0.3), 255u8, 1u64)
+        ctx.drop()
+    }
+}
+
+test "cyl_spin applies to local xz before the model matrix (y is height)" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = pm_cam_z(8.0)
+        // (1, 2, 0): y = 2 is height and must not enter r or the rotation.
+        let pos: [f32] = [1.0, 2.0, 0.0]
+        let cloud = pm_cloud(ctx, pos, 0.6, 0.7, 0.2, 5.0, 1.0)?
+
+        let spin = CylSpin.new(0.5, 1.0, 5.0, 1.0, 0.08, 0.3)
+        let model = geom.Mat4.translation(geom.Vec3.new(0.5, -0.25, 0.1))
+        let opts = PointOpts.default()
+        opts.cyl_spin = .Some(spin)
+        opts.model = model
+        let a = pm_render(ctx, cloud, cam, opts)?
+        assert pm_covered(a) > 0u64
+
+        // CPU: r = sqrt(1^2 + 0^2) = 1; omega_r = 5*1/sqrt(1+1)/1 = 3.5355339;
+        // w = 1 + (3.5355339 - 1)*0.3 = 1.7606602; ang = 0.5*w = 0.8803301;
+        // local spin (x' = cos*1, z' = sin*1, y' = 2) then translation ->
+        // (1.1368967, 1.75, 0.8709492).
+        let wr = 5.0 * 1.0 / std.f32.sqrt(1.0 + 1.0) / 1.0
+        let w = 1.0 + (wr - 1.0) * 0.3
+        let ang = 0.5 * w
+        let local = geom.Vec3.new(
+            (std.f32.cos(ang) * 1.0).to_f64(),
+            2.0,
+            (std.f32.sin(ang) * 1.0).to_f64(),
+        )
+        let p = geom.Mat4.transform_point(model, local)
+        let cpu: [f32] = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+        let ref_cloud = pm_cloud(ctx, cpu, 0.6, 0.7, 0.2, 5.0, 1.0)?
+        let b = pm_render(ctx, ref_cloud, cam, PointOpts.default())?
+        assert pm_same(a, b, 1u64)
+        // Height after spin is still 2 before the model's -0.25 shift.
+        assert p.y > 1.7499 && p.y < 1.7501
+
+        // Spin-only (no model) keeps the point's y in world space: compare with
+        // a CPU cloud rotated only in x/z.
+        let opts_spin = PointOpts.default()
+        opts_spin.cyl_spin = .Some(spin)
+        let s_only = pm_render(ctx, cloud, cam, opts_spin)?
+        let cpu_spin: [f32] = [
+            std.f32.cos(ang) * 1.0, 2.0, std.f32.sin(ang) * 1.0,
+        ]
+        let sc = pm_cloud(ctx, cpu_spin, 0.6, 0.7, 0.2, 5.0, 1.0)?
+        let s_ref = pm_render(ctx, sc, cam, PointOpts.default())?
+        assert pm_same(s_only, s_ref, 1u64)
+
+        // Order guard: model-then-spin would spin the translated point around
+        // the local origin, landing elsewhere (model puts it at (1.5,1.75,0.1),
+        // whose xz radius is ~1.5, not 1).
+        let model_first = pm_transformed(pos, model)
+        let cpu_wrong = Vec.with_capacity<f32>(3u64)
+        let rw = std.f32.sqrt(model_first[0] * model_first[0] + model_first[2] * model_first[2])
+        let wrw = 5.0 * rw / std.f32.sqrt(rw * rw + 1.0) / (if rw > 0.08 { rw } else { 0.08 })
+        let ww = 1.0 + (wrw - 1.0) * 0.3
+        let angw = 0.5 * ww
+        cpu_wrong.push(std.f32.cos(angw) * model_first[0] - std.f32.sin(angw) * model_first[2])
+        cpu_wrong.push(model_first[1])
+        cpu_wrong.push(std.f32.sin(angw) * model_first[0] + std.f32.cos(angw) * model_first[2])
+        let wc = pm_cloud(ctx, cpu_wrong.view_of(), 0.6, 0.7, 0.2, 5.0, 1.0)?
+        let w_img = pm_render(ctx, wc, cam, PointOpts.default())?
+        assert pm_maxdiff(a, w_img) > 2u64
+        ctx.drop()
+    }
+}
+
+test "draw_points rejects non-finite model entries and invalid CylSpin settings" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(8u64, 8u64)?
+        let cam = pm_cam_z(5.0)
+        let origin: [f32] = [0.0, 0.0, 0.0]
+        let cloud = pm_cloud(ctx, origin, 1.0, 1.0, 1.0, 4.0, 1.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+
+        // model NaN / +inf / -inf -> BadInput
+        let m_nan = PointOpts.default()
+        m_nan.model = geom.Mat4.identity()
+        m_nan.model.m[0] = std.f32.NAN
+        let r1 = try {
+            rt.draw_points(cloud, cam, m_nan)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r1 == 1u64
+
+        let m_inf = PointOpts.default()
+        m_inf.model = geom.Mat4.identity()
+        m_inf.model.m[12] = std.f32.INFINITY
+        let r2 = try {
+            rt.draw_points(cloud, cam, m_inf)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r2 == 1u64
+
+        let m_ninf = PointOpts.default()
+        m_ninf.model = geom.Mat4.identity()
+        m_ninf.model.m[15] = std.f32.NEG_INFINITY
+        let r3 = try {
+            rt.draw_points(cloud, cam, m_ninf)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r3 == 1u64
+
+        // invalid CylSpin -> BadInput (r_core 0, r_floor 0, diff out of range,
+        // NaN/Inf fields).
+        let bad1 = PointOpts.default()
+        bad1.cyl_spin = .Some(CylSpin.new(0.1, 1.0, 1.0, 0.0, 0.08, 0.5))
+        let r4 = try {
+            rt.draw_points(cloud, cam, bad1)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r4 == 1u64
+
+        let bad2 = PointOpts.default()
+        bad2.cyl_spin = .Some(CylSpin.new(0.1, 1.0, 1.0, 1.0, 0.0, 0.5))
+        let r5 = try {
+            rt.draw_points(cloud, cam, bad2)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r5 == 1u64
+
+        let bad3 = PointOpts.default()
+        bad3.cyl_spin = .Some(CylSpin.new(0.1, 1.0, 1.0, 1.0, 0.08, -0.001))
+        let r6 = try {
+            rt.draw_points(cloud, cam, bad3)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r6 == 1u64
+
+        let bad4 = PointOpts.default()
+        bad4.cyl_spin = .Some(CylSpin.new(0.1, 1.0, 1.0, 1.0, 0.08, 1.001))
+        let r7 = try {
+            rt.draw_points(cloud, cam, bad4)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r7 == 1u64
+
+        let bad5 = PointOpts.default()
+        bad5.cyl_spin = .Some(CylSpin.new(std.f32.NAN, 1.0, 1.0, 1.0, 0.08, 0.5))
+        let r8 = try {
+            rt.draw_points(cloud, cam, bad5)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r8 == 1u64
+
+        let bad6 = PointOpts.default()
+        bad6.cyl_spin = .Some(CylSpin.new(0.1, 1.0, 1.0, std.f32.INFINITY, 0.08, 0.5))
+        let r9 = try {
+            rt.draw_points(cloud, cam, bad6)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert r9 == 1u64
+
+        // Boundary-valid settings still draw.
+        let ok0 = PointOpts.default()
+        ok0.cyl_spin = .Some(CylSpin.new(0.0, 1.0, 1.0, 1.0, 0.08, 0.0))
+        rt.draw_points(cloud, cam, ok0)?
+        let ok1 = PointOpts.default()
+        ok1.cyl_spin = .Some(CylSpin.new(0.1, 1.0, 1.0, 0.0001, 0.0001, 1.0))
+        rt.draw_points(cloud, cam, ok1)?
+        let ok2 = PointOpts.default()
+        ok2.model = geom.Mat4.rotation_y(0.3)
+        rt.draw_points(cloud, cam, ok2)?
+
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        assert pm_covered(img) > 0u64
+        rt.release()?
+
+        // Stale cloud with valid options is still a typed BadHandle.
+        cloud.release(ctx)?
+        let rt2 = ctx.target(8u64, 8u64)?
+        rt2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let stale = try {
+            rt2.draw_points(cloud, cam, PointOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale == 1u64
+        rt2.end_frame()?
+        rt2.release()?
+        ctx.drop()
+    }
+}
+
+test "v0.9.0 point model and spin draws are deterministic across targets and contexts" {
+    provide { gpu3d.GpuMetal } {
+        let cam = pm_cam_z(5.0)
+        let positions = pm_asym()
+        let spin = CylSpin.new(0.15, 2.0, 8.0, 1.2, 0.08, 0.4)
+        let model = geom.Mat4.mul(
+            geom.Mat4.translation(geom.Vec3.new(0.1, -0.1, 0.0)),
+            geom.Mat4.rotation_y(0.35),
+        )
+        let opts = PointOpts.default()
+        opts.cyl_spin = .Some(spin)
+        opts.model = model
+
+        let ctx_a = GpuContext.new()?
+        let cloud_a = pm_rich_cloud(ctx_a, positions.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+        let img_a = pm_render(ctx_a, cloud_a, cam, opts)?
+        // Same context, second target: byte-identical.
+        let img_b = pm_render(ctx_a, cloud_a, cam, opts)?
+        assert pm_covered(img_a) > 0u64
+        assert pm_same(img_a, img_b, 0u64)
+        ctx_a.drop()
+
+        // Fresh context: byte-identical.
+        let ctx_b = GpuContext.new()?
+        let cloud_b = pm_rich_cloud(ctx_b, positions.view_of(), pm_asym_colours().view_of(), pm_sizes(6u64).view_of())?
+        let img_c = pm_render(ctx_b, cloud_b, cam, opts)?
+        assert pm_same(img_a, img_c, 0u64)
+        ctx_b.drop()
+    }
+}

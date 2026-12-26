@@ -22,12 +22,38 @@ pub struct PointOpts {
     pub attenuate: bool
     /// Reference distance in world units for `attenuate`.
     pub ref_dist: f32
+    /// Per-draw model matrix (column-major f32; v0.9.0, identity default) with
+    /// the same semantics as `MeshOpts.model`: the point vertex shader
+    /// computes `clip = view_proj * (model * float4(local, 1))`, where
+    /// `local` is the packed position after the optional `cyl_spin` (when
+    /// absent it is the packed position itself). Default identity takes the
+    /// v0.8 arithmetic path unchanged. Every entry must be finite (`.BadInput`
+    /// otherwise). A rigid rotation of the cloud is
+    /// `geom.Mat4.rotation_y(rad)` (rotation about +Y; the cloud's local XZ
+    /// plane is the galactic plane).
+    pub model: geom.Mat4
+    /// Optional cylindrical differential spin evaluated per point in the
+    /// vertex shader (v0.9.0; `.None` default). Applied to the local `(x, z)`
+    /// coordinates about the local +Y axis **before** `model`; see `CylSpin`
+    /// for the exact formula (`diff = 0` is a rigid rotation,
+    /// `diff` mixes toward `omega_r(r)`). Invalid settings fail `.BadInput`
+    /// before any GPU work.
+    pub cyl_spin: Option<CylSpin>
 }
 
 /// Default point options: additive, `size_scale` 1, `fade` 1, no attenuation,
-/// `ref_dist` 1.
+/// `ref_dist` 1, identity `model`, `cyl_spin = .None` (byte-identical to
+/// v0.8).
 pub fn PointOpts.default() -> PointOpts {
-    PointOpts { additive: true, size_scale: 1.0, fade: 1.0, attenuate: false, ref_dist: 1.0 }
+    PointOpts {
+        additive: true,
+        size_scale: 1.0,
+        fade: 1.0,
+        attenuate: false,
+        ref_dist: 1.0,
+        model: geom.Mat4.identity(),
+        cyl_spin: .None,
+    }
 }
 
 /// Options for `rt.draw_mesh(...)`.
@@ -239,9 +265,14 @@ pub fn QuadOpts.default() -> QuadOpts {
 /// blending chosen by `opts.additive`; no depth test or write.
 ///
 /// The camera is projected for the target's aspect ratio (`rt.w / rt.h`) with
-/// `Camera.view_projection`. Points behind the eye are clipped by hardware
-/// (`w <= 0`); fragments outside the target are clipped by Metal. Fails
-/// `.FrameState` when no frame is open, `.BadHandle` for a stale cloud.
+/// `Camera.view_projection`. Each point's local position is optionally spun
+/// by `opts.cyl_spin` (local XZ plane, see `CylSpin`), then transformed by
+/// `opts.model` and view-projection (v0.9.0); the default identity model and
+/// `.None` spin keep the v0.8 path byte-identical. Points behind the eye are
+/// clipped by hardware (`w <= 0`); fragments outside the target are clipped
+/// by Metal. Fails `.FrameState` when no frame is open, `.BadHandle` for a
+/// stale cloud, `.BadInput` when `opts.model` has a non-finite entry or
+/// `opts.cyl_spin` is invalid (`cyl_spin_valid`).
 pub fn RenderTarget.draw_points(
     rt: RenderTarget,
     cloud: PointCloud,
@@ -250,20 +281,38 @@ pub fn RenderTarget.draw_points(
 ) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
     let aspect = rt.w.to_f32() / rt.h.to_f32()
     let vp = cam.view_projection(aspect)
-    let atten: u64 = if opts.attenuate { 1u64 } else { 0u64 }
+    for i in 0..16u64 {
+        let v = opts.model.m[i]
+        if v - v != 0.0 {
+            fail .BadInput
+        }
+    }
+    match opts.cyl_spin {
+        .Some(s) => {
+            if !cyl_spin_valid(s) {
+                fail .BadInput
+            }
+        }
+        .None => {}
+    }
+    let uniforms = point_uniform_floats(
+        rt.w.to_f32(),
+        rt.h.to_f32(),
+        opts.size_scale,
+        opts.fade,
+        opts.attenuate,
+        opts.ref_dist,
+        opts.model,
+        opts.cyl_spin,
+    )
     let additive: u64 = if opts.additive { 1u64 } else { 0u64 }
     let rc = GpuMetal.gpu3d_draw_points(
         rt.ctx.handle,
         rt.id,
         cloud.id,
         vp.m,
-        rt.w.to_f32(),
-        rt.h.to_f32(),
-        opts.size_scale,
-        opts.fade,
-        atten,
-        opts.ref_dist,
         additive,
+        uniforms.view_of(),
     )
     if rc < 0i64 {
         fail map_error(rc)

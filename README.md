@@ -2,19 +2,45 @@
 
 Use when a Blood program on macOS wants **Metal-backed 3D rendering without a
 window framework**: offscreen render targets (RGBA8 sRGB or HDR RGBA16F, 1× or
-4× MSAA with resolve and optional readable depth), additive/lit point clouds,
-lit textured meshes, affine textured quads (normal or screen blend), HDR
-post-processing (UnrealBloom pyramid + exposure + three-r160 ACES into an
-Srgba8 output), screen-space ambient occlusion from a depth pre-pass (half-res
-hemisphere AO + bilateral blur, sampled by lit meshes for ambient/hemisphere
-only), runtime-compiled custom fullscreen MSL shaders, pixel readback to PNG,
-and an optional bridge that presents a target's texture inside a `pkg/ui`
-window.
+4× MSAA with resolve and optional readable depth), additive/lit point clouds
+(per-draw model transform and optional cylindrical differential spin for
+animated point patterns without re-uploading), lit textured meshes, affine
+textured quads (normal or screen blend), HDR post-processing (UnrealBloom
+pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
+ambient occlusion from a depth pre-pass (half-res hemisphere AO + bilateral
+blur, sampled by lit meshes for ambient/hemisphere only), runtime-compiled
+custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
+that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.8.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.9.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.9.0 adds **point-cloud motion** (per-frame animation of static point clouds
+without rebuilding buffers): `PointOpts.model: geom.Mat4` (identity default,
+same semantics as `MeshOpts.model`: `clip = view_proj * model * float4(pos,1)`)
+and `PointOpts.cyl_spin: Option<CylSpin>` — a cylindrical differential spin
+evaluated in the point vertex shader on the local XZ plane: `r = sqrt(x²+z²)`,
+`omega_r = v_flat*r/sqrt(r²+r_core²)/max(r, r_floor)`,
+`ang = theta_scale_rad * mix(omega_p, omega_r, diff)`,
+`(x', z') = (cos·x − sin·z, sin·x + cos·z)`, `y' = y`; the spin applies to
+local coordinates **before** `model`. `diff = 0` is a rigid Y rotation (same
+point map as `geom.Mat4.rotation_y(-ang)` on the positions); `diff` mixes
+rigid → differential. So a rotating baked galaxy/pattern and the Milky Way
+DIFFERENTIAL toggle both need only uniform updates, never a point re-upload.
+`CylSpin { theta_scale_rad, omega_p, v_flat, r_core, r_floor, diff }`
+(`@derive(Copy)`), `CylSpin.new(...)`, `CylSpin.default()` (theta 0, omega_p 1,
+v_flat 1, r_core 1, r_floor 0.08, diff 0), `cyl_spin_valid`, `cyl_spin_omega_of`,
+`cyl_spin_angle`, `cyl_spin_apply`, and `point_uniform_floats` (the 32-float /
+128-byte point uniform block at buffer 2: v0.1 slots 0..8 unchanged, model
+8..24, spin 24..30, flags `spin_on` 30 / `model_identity` 31). Draw validation
+rejects non-finite model entries and invalid `CylSpin` settings (`r_core > 0`,
+`r_floor > 0`, `diff` in `[0, 1]`, all fields finite) with `.BadInput` before
+any GPU work. Defaults take the v0.8 arithmetic path literally unchanged
+(`PointOpts.default()` renders byte-identical to v0.8; existing tests pass
+unmodified) and the mesh 124-float uniform block is untouched. Bench unchanged
+(see BENCH.md).
 
 v0.8.0 adds **SSAO** (generic; no post multiply on the lit colour): a depth
 pre-pass (`RenderTarget.draw_mesh_depth`: mesh depth-only draw with colour
@@ -153,7 +179,10 @@ centres keep their exact v0.1 colour.
   frame (0.37–0.42 ms GPU), forward AO mesh pass 0.39–0.43 ms frame
   (0.08–0.10 ms GPU), combined pre-pass + AO + forward 1.38–1.72 ms frame
   (0.46–0.58 ms GPU, ~580–726 fps wall; AO changed 13,177 pixels at
-  1280×880). Gate: ≥ 30 fps.
+  1280×880). Gate: ≥ 30 fps. v0.9.0 point model + cylindrical spin (identity
+  default skips both blocks) leaves the bench unchanged: fresh-copy release
+  200k points 2.34 ms (427 fps), 280k points 3.23 ms (309 fps), mesh 0.33 ms,
+  AO combined 1.52 ms — gate PASS.
 - Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
 
 ## Consumer requirements (FFI + providers)
@@ -258,7 +287,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 
 | Signature | Meaning |
 | --- | --- |
-| `PointOpts { additive, size_scale, fade, attenuate, ref_dist }`, `PointOpts.default()` | Defaults: additive true, size_scale 1, fade 1, attenuate false, ref_dist 1. |
+| `PointOpts { additive, size_scale, fade, attenuate, ref_dist, model, cyl_spin }`, `PointOpts.default()` | Defaults: additive true, size_scale 1, fade 1, attenuate false, ref_dist 1, **model identity** (v0.9.0), **cyl_spin `.None`** (v0.9.0). `model` is the per-draw column-major `geom.Mat4` applied before view-projection (`clip = view_proj * model * float4(local, 1)`; same semantics as `MeshOpts.model`; every entry must be finite or `.BadInput`). `cyl_spin` is an optional `CylSpin` evaluated in the point vertex shader on local `(x, z)` **before** `model` (see Point motion). |
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
@@ -268,6 +297,77 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
 | `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
 | `RenderTarget.draw_textured_quad_corners(rt, tex, corners: [f32; 8], opts: QuadOpts) fails { GpuError }` (v0.3) | One textured quad from four explicit viewport-pixel corners `TL, TR, BL, BR` (`[TLx,TLy,TRx,TRy,BLx,BLy,BRx,BRy]`). UV corners `(u0,v0)`, `(u1,v0)`, `(u0,v1)`, `(u1,v1)` from `opts.uv` are interpolated across the two triangles; same alpha/blend/clip semantics as `draw_textured_quad`. The fourth corner is exact, so adjacent quads sharing corners (a projected cell grid) tile with no affine parallelogram gaps. |
+| `CylSpin { theta_scale_rad, omega_p, v_flat, r_core, r_floor, diff }` (`@derive(Copy)`), `CylSpin.new(...)`, `CylSpin.default()` (v0.9.0) | Cylindrical differential spin for `PointOpts.cyl_spin`. Defaults: theta 0, omega_p 1, v_flat 1, r_core 1, r_floor 0.08, diff 0 (rigid, zero angle → identity). See Point motion for the formula and validation. |
+| `cyl_spin_valid(s) -> bool`, `cyl_spin_omega_of(s, r) -> f32`, `cyl_spin_angle(s, x, z) -> f32`, `cyl_spin_apply(s, x, z) -> (f32, f32)` (v0.9.0, pure) | CPU mirror of the point-spin math: validation (finite fields, `r_core > 0`, `r_floor > 0`, `diff` in `[0,1]`), `omega_r(r)`, the mixed angle at local `(x, z)`, and the `(x', z')` rotation. |
+| `point_uniform_floats(w, h, size_scale, fade, attenuate, ref_dist, model, spin) -> Vec<f32>` (v0.9.0, pure) | Packs the 32-float (128-byte) point uniform block consumed by `g3d_points_vs` at vertex buffer 2: `[w, h, size_scale, fade]` (0..4), `[attenuate, ref_dist, 0, 0]` (4..8), `model` columns (8..24), `theta_scale_rad, omega_p, v_flat, r_core` (24..28), `r_floor, diff, spin_on` (28..31), `model_identity` (31). `POINT_UNIFORM_FLOATS = 32`. Shader skips the spin block when `spin_on <= 0.5` and the model multiply when `model_identity > 0.5` (default `PointOpts` takes the v0.8 arithmetic path). |
+
+### Point motion: model and cylindrical spin (v0.9.0; `src/pack.blood`, `src/draw.blood`)
+
+Static point clouds can be animated per frame **without re-uploading their
+buffer**: one per-draw model matrix and/or one cylindrical differential spin
+evaluated per point in `g3d_points_vs`.
+
+Order in the vertex shader for a packed local point `p = (x, y, z)`:
+
+```text
+1. optional cylindrical spin (local XZ plane, about local +Y):
+     r       = sqrt(x*x + z*z)
+     omega_r = v_flat * r / sqrt(r*r + r_core*r_core) / max(r, r_floor)
+     ang     = theta_scale_rad * mix(omega_p, omega_r, diff)
+     (x, z)  = (cos(ang)*x - sin(ang)*z, sin(ang)*x + cos(ang)*z)
+     y       = y
+2. clip = view_proj * (model * float4(local, 1))
+```
+
+- **`diff = 0`** collapses `mix` to `omega_p`: `ang = theta_scale_rad *
+  omega_p`, a rigid rotation of the local XZ plane. `geom.Mat4.rotation_y`
+  maps `+Z` toward `+X` (θ → θ − α), so the same point map is
+  `PointOpts.model = geom.Mat4.rotation_y(-ang)` — verified by a Metal
+  readback parity test. `diff = 1` is the pure differential profile
+  `omega_r(r)` (inner points rotate faster, bounded by `r_floor`). Intermediate
+  `diff` mixes the two.
+- **`theta_scale_rad`** folds time and units into one factor (for a Milky Way
+  web-style shader `time_myr * K_ROT`, `K_ROT = 0.0010227` rad/Myr per
+  km/s/kpc; `omega_p`, `v_flat` in km/s/kpc; `r_core`, `r_floor` and the point
+  coordinates in kpc). `omega_r(0) = 0` and the `max(r, r_floor)` denominator
+  keeps the rate finite at the centre.
+- **Order:** `cyl_spin` acts on the cloud's **local** coordinates and `model`
+  is applied after it (rotate the pattern, then place the cloud). The default
+  `model = identity` / `cyl_spin = .None` skips both blocks, taking the
+  v0.8 arithmetic path unchanged.
+- **Validation (before any GPU work):** every `model.m[i]` finite; `CylSpin`
+  all six fields finite, `r_core > 0`, `r_floor > 0`, `diff` in `[0, 1]`.
+  Otherwise `.BadInput`. (No invertibility requirement on `model`: points
+  carry no normals.)
+
+```blood
+// Rigid pattern rotation by alpha about +Y (theta -> theta + alpha):
+let opts = PointOpts.default()
+opts.model = geom.Mat4.rotation_y(-alpha)          // or use rotation_y for the
+rt.draw_points(cloud, cam, opts)?                   // opposite handedness
+
+// Milky Way-style differential toggle with NO point re-upload:
+let spin = CylSpin.new(time_myr * 0.0010227, 25.0, 229.0, 1.5, 0.08, diff_mix)
+let o2 = PointOpts.default()
+o2.cyl_spin = .Some(spin)                           // diff_mix 0 -> rigid omega_p,
+rt.draw_points(cloud, cam, o2)?                     // 1 -> omega_r(r) profile
+
+// Both together: spin locally, then translate/rotate the whole cloud.
+let o3 = PointOpts.default()
+o3.cyl_spin = .Some(spin)
+o3.model = geom.Mat4.translation(geom.Vec3.new(0.5, -0.25, 0.1))
+rt.draw_points(cloud, cam, o3)?
+```
+
+Uniform/FFI plumbing: the point vertex shader keeps its v0.1 buffer 0
+(packed points) and buffer 1 (`vp`, 64 bytes), and buffer 2 grows from 32 to
+128 bytes (8 float4s, `point_uniform_floats`): `up[0] = [w, h, size_scale,
+fade]`, `up[1] = [attenuate, ref_dist, 0, 0]`, `up[2..5]` = `model` columns,
+`up[6] = [theta_scale_rad, omega_p, v_flat, r_core]`, `up[7] = [r_floor, diff,
+spin_on, model_identity]`. The point pipeline cache key is unchanged
+(`points:<fmt>:<additive>:<samples>`); spin/model are uniform-branch flags, so
+there is no extra pipeline variant. The lit-mesh 124-float uniform block and
+`gpu3d_draw_points`'s additive flag are untouched.
 
 ### Directional shadows (v0.6.0; `src/shadow.blood`)
 
@@ -793,11 +893,20 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   test/write and no blending; geometry shading stays on the mesh/point/quad
   pipelines. Compile is ~39 ms cold / ~0.2–1.1 ms warm per shader (compile
   once per context, never per frame).
-- `draw_points` has no per-point texture, no rotation and no per-point softness:
-  v0.2 round soft sprites use the fixed radial falloff
+- `draw_points` has no per-point texture and no per-point softness: v0.2 round
+  soft sprites use the fixed radial falloff
   `1 - smoothstep(0.55, 1.0, r)` (corners discarded at `r > 1`), and there is
   no fade-by-distance; `attenuate` is a single `ref_dist` factor. Additive
   points accumulate alpha with factor one (opaque clears keep alpha 1).
+- Point motion (v0.9.0) is one per-draw `model: geom.Mat4` plus one optional
+  `cyl_spin: Option<CylSpin>` per cloud: the spin's rotation plane is the
+  cloud's local **XZ** plane with `y` as height (no arbitrary axis, no
+  per-point spin parameters, no per-point model), `cyl_spin` applies to local
+  coordinates **before** `model`, and both are evaluated in f32 in the vertex
+  shader (fast-math MSL; CPU mirror `cyl_spin_*` matches the formula within
+  ±1 LSB pixels, not bit-exact). `theta_scale_rad` is unclamped (no angle
+  wrap). `PointOpts` gained two fields (v0.9.0) — struct-literal consumers
+  must add them (`PointOpts.default()` callers are unaffected).
 - The per-point alpha composited is `colors[3]`; `point_cloud`'s `alphas` array
   is length-validated only and its values are ignored (see the Alpha contract).
 - `draw_textured_quad` is a single quad per call; `Screen` is src*(1-dst)+dst
@@ -857,13 +966,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 66 tests: 66 passed (dev)
+blood test .                                                # 76 tests: 76 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-66 tests, all headless (no window except the bridge tests' headless pkg/ui
+76 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -978,6 +1087,30 @@ window):
   bridge identically to its readback (captures to `tests/out/bridge_post.png`),
   while the `Rgba16f` source remains rejected.
 - `tests/bench_tests.blood` (1, runs the bench in release): gate ≥ 30 fps.
+- `tests/point_motion_tests.blood` (10, v0.9.0; 2 pure + 8 headless Metal):
+  `v0.9.0 point uniform block layout and PointOpts/CylSpin defaults`
+  (32-float block offsets, default identity/None, explicit model+spin slots,
+  `CylSpin.new`/default), `CylSpin formula: omega_of, angle, apply, r_floor
+  clamp and validation` (analytic ω/angle/apply values at r=2/5, rigid vs
+  diff=0.5 mix, `r_floor=0.08` clamp at r=0.04 = half the unclamped rate, r=0
+  → 0, valid/invalid fields); `v0.9.0 PointOpts defaults are byte-identical to
+  explicit identity options` (default vs explicit identity literal vs
+  theta=0 CylSpin, plus the v0.8 single-point reference bytes);
+  `PointOpts.model translation and rotation match CPU-transformed positions`
+  (combined t·R, rotation-only and translation-only vs CPU-transformed cloud
+  ±1 LSB, differs from unspun); `cyl_spin diff=0 matches a rigid
+  rotation_y(-alpha) model` (vs model and CPU-rotated cloud ±1 LSB);
+  `cyl_spin differential rotates points by theta_scale * mix(omega_p, omega_r,
+  diff)` (two radii r=2/r=5, analytic landing pixels ±1 LSB and CPU cloud
+  parity); `cyl_spin r_floor clamp bounds the inner rotation rate` (r=0.04
+  matches clamped CPU prediction, differs from unclamped prediction, r=0
+  stays at origin); `cyl_spin applies to local xz before the model matrix (y
+  is height)` (y=2 point, spin-then-translate parity, model-first order guard);
+  `draw_points rejects non-finite model entries and invalid CylSpin settings`
+  (NaN/±Inf model, r_core/r_floor 0, diff −0.001/1.001, NaN/Inf spin fields →
+  `.BadInput`; boundary-valid spin/model draws; stale cloud `.BadHandle`);
+  `v0.9.0 point model and spin draws are deterministic across targets and
+  contexts` (byte-identical across two targets and fresh contexts).
 
 Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 `tests/fixtures/NOTES.md`; `tests/out/` is written by the bridge test
@@ -987,7 +1120,7 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.8.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.9.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -1001,8 +1134,8 @@ gpu3d/
     context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, ShaderStage, GpuError, frame lifecycle
     buffers.blood          PointCloud, Mesh, Texture upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
-    pack.blood             pack_points/mesh, mesh_uniform_floats, ortho_projection, QuadTransform, sRGB helpers (pure)
-    draw.blood             PointOpts, MeshOpts, QuadOpts, QuadBlend, draw_points/mesh/textured_quad
+    pack.blood             pack_points/mesh, mesh_uniform_floats, point_uniform_floats, CylSpin + cyl_spin_* , ortho_projection, QuadTransform, sRGB helpers (pure)
+    draw.blood             PointOpts (model, cyl_spin), MeshOpts, QuadOpts, QuadBlend, draw_points/mesh/textured_quad
     shadow.blood           ShadowConfig, Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7)
     post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7)
     ao.blood               Ao, AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8)
@@ -1017,6 +1150,7 @@ gpu3d/
     metal_tests.blood      16 headless Metal tests
     post_tests.blood       19 headless Metal tests (v0.7 HDR/post/MSAA/custom shader/PCF.Wide)
     ao_tests.blood         12 SSAO tests (2 pure + 10 headless Metal, v0.8)
+    point_motion_tests.blood 10 point model + CylSpin tests (2 pure + 8 headless Metal, v0.9)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

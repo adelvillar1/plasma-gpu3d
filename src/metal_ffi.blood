@@ -31,7 +31,7 @@ pub extern service GpuMetal {
     fn gpu3d_tex_new_wrapped(ctx: u64, rgba: [u8], w: u64, h: u64, srgb: u64) -> i64 = "gpu3d_tex_new_wrapped"
     fn gpu3d_tex_free(ctx: u64, id: u64) -> i64 = "gpu3d_tex_free"
 
-    fn gpu3d_draw_points(ctx: u64, target: u64, cloud: u64, vp: [f32], w: f32, h: f32, size_scale: f32, fade: f32, attenuate: u64, ref_dist: f32, additive: u64) -> i64 = "gpu3d_draw_points"
+    fn gpu3d_draw_points(ctx: u64, target: u64, cloud: u64, vp: [f32], additive: u64, up: [f32]) -> i64 = "gpu3d_draw_points"
     fn gpu3d_draw_mesh(ctx: u64, target: u64, mesh: u64, albedo: u64, emissive: u64, uniforms: [f32], flags: u64) -> i64 = "gpu3d_draw_mesh"
     fn gpu3d_draw_mesh_depth(ctx: u64, target: u64, mesh: u64, model: [f32], vp: [f32], cull: u64, depth_test: u64) -> i64 = "gpu3d_draw_mesh_depth"
     fn gpu3d_draw_quad(ctx: u64, target: u64, tex: u64, transform: [f32], w: f32, h: f32, alpha: f32, screen: u64, clip: [f32], use_clip: u64, u0: f32, v0: f32, u1: f32, v1: f32) -> i64 = "gpu3d_draw_quad"

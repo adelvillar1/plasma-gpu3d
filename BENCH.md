@@ -65,6 +65,49 @@ blood run --release gpu3d.main -- --bench
 blood test . --release -k "release bench" --show-output
 ```
 
+## v0.9.0 results — point model + cylindrical spin (bench unchanged)
+
+v0.9.0 adds `PointOpts.model` and `PointOpts.cyl_spin` to the point vertex
+shader (point uniform block buffer 2 grows 32 → 128 bytes). The bench scenes
+draw with `PointOpts.default()` (identity model, `.None` spin → both shader
+blocks skipped), so the harness, scenes and gate are unchanged. Measured
+2026-12-26 on a fresh workspace copy, release build, 30 frames + 3 warm-up,
+Apple M4 / macOS 27.2.1 / Blood 0.0.19:
+
+| Scene | wall ms avg | GPU ms avg | fps (wall) | Gate ≥ 30 fps |
+| --- | --- | --- | --- | --- |
+| clear | 0.33 | 0.01 | 3060 | PASS |
+| points 200k | 2.34 | 1.82 | 427 | PASS |
+| points 280k | 3.23 | 2.62 | 309 | PASS |
+| mesh (51,200 tris) | 0.33 | 0.07 | 3064 | PASS |
+| hdr_post post_only (4× MSAA) | 1.08 | 0.60 | 929 | PASS |
+| hdr_post scene+post | 1.40 | 0.69 | 712 | PASS |
+| ao_prepass | 0.33 | 0.06 | 3017 | PASS |
+| ao_pass | 0.77 | 0.38 | 1296 | PASS |
+| ao_forward | 0.43 | 0.11 | 2302 | PASS |
+| ao_scene prepass+ao+forward | 1.52 | 0.52 | 656 | PASS |
+
+In-place run the same day was 200k 4.40 ms avg (one 12.5 ms outlier; min
+2.92) / 280k 3.10 ms avg, gate PASS as well — point ~2–4 ms spread is the
+usual machine noise (see "Reading and limits of these numbers").
+
+### Raw output (v0.9.0, fresh workspace copy)
+
+```text
+gpu3d bench (release) — offscreen headless Metal, target 1280x880
+clear target=1280x880 frames=30 wall_ms avg=0.32681663333333333 gpu_ms avg=0.01018750675333043 fps=3059.8197827344366
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.343136133333333 min=1.925333 max=4.826875 gpu_ms avg=1.8150527806331713 fps=426.77844696006 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=3.2312527333333336 min=2.650458 max=5.195917 gpu_ms avg=2.6187638907382884 fps=309.47749449743856 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.3264166 min=0.251458 max=0.8795 gpu_ms avg=0.0714180467184633 fps=3063.5696836496672 gate_30fps=true
+hdr_post post_only hdr=1280x880 msaa=4 bloom=0.55/0.8/0.85 frames=30 wall_ms avg=1.0761263333333335 gpu_ms avg=0.6026152851215253 fps=929.2589252996626 gate_30fps=true
+hdr_post scene+post hdr=1280x880 msaa=4 tris=32768 points=1024 frames=30 wall_ms avg=1.4036527666666667 gpu_ms avg=0.6859097222331911 fps=712.4269076708739 gate_30fps=true
+ao_prepass target=1280x880 meshes=2 frames=30 wall_ms avg=0.3314806 gpu_ms avg=0.05891110631637275 fps=3016.7677987791744 gate_30fps=true
+ao_pass target=1280x880 ao=640x440 samples=12 frames=30 wall_ms avg=0.7713777333333333 gpu_ms avg=0.37884999765083194 fps=1296.3817294527387 gate_30fps=true
+ao_forward target=1280x880 meshes=2 frames=30 wall_ms avg=0.43446799999999997 gpu_ms avg=0.10555278471050163 fps=2301.665485145051 gate_30fps=true
+ao_scene prepass+ao+forward target=1280x880 frames=30 ao_diff_px=13177 wall_ms avg=1.5246610666666667 gpu_ms avg=0.5156027715808401 fps=655.8834759165709 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
 ## v0.7.0 results — HDR post chain + 4× MSAA at 1280×880
 
 v0.7.0 adds two scenes to the same bench harness: `hdr_post post_only` and

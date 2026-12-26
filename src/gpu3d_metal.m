@@ -264,7 +264,26 @@ static NSString *const kG3DMslSource =
     "    float3 p = float3(pts[b], pts[b + 1u], pts[b + 2u]);\n"
     "    float4 col = float4(pts[b + 3u], pts[b + 4u], pts[b + 5u], pts[b + 6u]);\n"
     "    float size = pts[b + 7u];\n"
-    "    float4 clip = vp * float4(p, 1.0);\n"
+    "    // v0.9.0 cylindrical differential spin on local (x, z): one Y rotation per\n"
+    "    // point; y (height above the XZ plane) is unchanged. up[6] = theta_scale,\n"
+    "    // omega_p, v_flat, r_core; up[7] = r_floor, diff, spin_on, model_identity.\n"
+    "    if (up[7].z > 0.5) {\n"
+    "        float r = sqrt(p.x * p.x + p.z * p.z);\n"
+    "        float omega_r = up[6].z * r / sqrt(r * r + up[6].w * up[6].w) / max(r, up[7].x);\n"
+    "        float ang = up[6].x * mix(up[6].y, omega_r, up[7].y);\n"
+    "        float c = cos(ang);\n"
+    "        float s = sin(ang);\n"
+    "        p = float3(c * p.x - s * p.z, p.y, s * p.x + c * p.z);\n"
+    "    }\n"
+    "    // v0.9.0 per-draw model matrix (up[2..5] = 4 columns); the identity flag\n"
+    "    // keeps the v0.8 arithmetic path literally unchanged by default.\n"
+    "    float4 clip;\n"
+    "    if (up[7].w > 0.5) {\n"
+    "        clip = vp * float4(p, 1.0);\n"
+    "    } else {\n"
+    "        float4x4 model = float4x4(up[2], up[3], up[4], up[5]);\n"
+    "        clip = vp * (model * float4(p, 1.0));\n"
+    "    }\n"
     "    float2 vp_px = up[0].xy;\n"
     "    float size_px = size * up[0].z;\n"
     "    if (up[1].x > 0.5) {\n"
@@ -1589,8 +1608,7 @@ int64_t gpu3d_tex_free(uint64_t ch, uint64_t texid) {
 // --- draws -------------------------------------------------------------------------------------
 
 int64_t gpu3d_draw_points(uint64_t ch, uint64_t tid, uint64_t pid, const float *vp, size_t vp_n,
-                          float w, float h, float size_scale, float fade,
-                          uint64_t attenuate, float ref_dist, uint64_t additive) {
+                          uint64_t additive, const float *up, size_t up_n) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     int64_t err = G3D_OK;
@@ -1599,7 +1617,8 @@ int64_t gpu3d_draw_points(uint64_t ch, uint64_t tid, uint64_t pid, const float *
     id o = g3d_obj_get(c, pid);
     if (![o isKindOfClass:[G3DPointsObj class]]) return G3D_E_HANDLE;
     G3DPointsObj *p = (G3DPointsObj *)o;
-    if (!vp || vp_n < 16u || !(w > 0.0f) || !(h > 0.0f)) return G3D_E_INPUT;
+    if (!vp || vp_n < 16u || !up || up_n < 32u) return G3D_E_INPUT;
+    if (!(up[0] > 0.0f) || !(up[1] > 0.0f)) return G3D_E_INPUT;
     id<MTLRenderPipelineState> pso = g3d_points_pso(c, t->fmt_kind, additive != 0, t->samples);
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
@@ -1607,9 +1626,9 @@ int64_t gpu3d_draw_points(uint64_t ch, uint64_t tid, uint64_t pid, const float *
     [t->enc setCullMode:MTLCullModeNone];
     [t->enc setVertexBuffer:p->buf offset:0 atIndex:0];
     [t->enc setVertexBytes:vp length:64 atIndex:1];
-    float up[8] = { w, h, size_scale, fade,
-                    attenuate != 0 ? 1.0f : 0.0f, ref_dist, 0.0f, 0.0f };
-    [t->enc setVertexBytes:up length:32 atIndex:2];
+    // v0.9.0: 128-byte point uniform block (8 float4s): [w,h,size_scale,fade],
+    // [attenuate,ref_dist,0,0], model columns (4), spin params + flags (2).
+    [t->enc setVertexBytes:up length:128 atIndex:2];
     [t->enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:p->count];
     return G3D_OK;
 }
