@@ -338,6 +338,19 @@ pub struct MeshOpts {
     /// `true` (default): sample the detail overlay with world-space XZ UV
     /// (terrain). `false`: mesh UV × `detail_scale`.
     pub detail_world_uv: bool
+    /// v0.13.1 detail-texture mode (default `false`): when `detail_texture` is
+    /// `.Some`, `true` decodes slot-9 RGB as a **tangent-space normal**
+    /// (`n = rgb*2 - 1`, neutral `(0.5, 0.5, 1)`) instead of a luma overlay:
+    /// `nm.xy += detail_strength * n.xy` is blended onto the base tangent
+    /// normal (flat `(0,0,1)`, or the `normal_texture` result when that is
+    /// bound) and renormalized, then transformed by the derivative cotangent
+    /// frame of the detail UVs (`mesh.uv * detail_scale`, or
+    /// `(world.x, world.z) * detail_scale` when `detail_world_uv`). The luma
+    /// albedo modulation is **not** applied in this mode. `detail_strength`
+    /// `[0, 1]` scales the perturbed slope (`0` = flat, byte-identical to no
+    /// detail); `false` keeps the v0.13.0 luma overlay and is byte-identical
+    /// to v0.13.0. KI-53.
+    pub detail_normal: bool
     /// Optional per-mesh aerial perspective (v0.13.0; `.None` default). See
     /// `Aerial` for the in-scatter formula; `Fog` stays eye-distance only and
     /// can be used together. Strength 0 / `.None` is byte-identical v0.12.
@@ -454,6 +467,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         detail_scale: 1.0,
         detail_strength: 0.25,
         detail_world_uv: true,
+        detail_normal: false,
         aerial: .None,
         wind: .None,
         backlight_floor: 0.0,

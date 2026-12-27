@@ -281,14 +281,20 @@ priv fn b3_mat(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } 
     od.detail_scale = 8.0
     od.detail_strength = 0.2
     let (w2, g2) = b3_time_quad(rt, mesh, cam, od, draws)?
+    // v0.13.1 + detail normal mode (same tile decoded as a tangent normal).
+    let odn = od.clone()
+    odn.detail_normal = true
+    odn.detail_strength = 0.6
+    let (w3, g3) = b3_time_quad(rt, mesh, cam, odn, draws)?
     ctx.clear_env_faces()?
 
     let f0 = 1000.0 / w0
     let f1 = 1000.0 / w1
     let f2 = 1000.0 / w2
-    let ok = f0 >= B3_GATE_FPS && f1 >= B3_GATE_FPS && f2 >= B3_GATE_FPS
+    let f3 = 1000.0 / w3
+    let ok = f0 >= B3_GATE_FPS && f1 >= B3_GATE_FPS && f2 >= B3_GATE_FPS && f3 >= B3_GATE_FPS
     let dn = draws.to_f64()
-    b3_out("mat3_orm_env target=${B3_W}x${B3_H} frames=${B3_FRAMES} draws_per_frame=${draws} v012_wall_ms=${w0} v012_gpu_ms=${g0} ormenv_wall_ms=${w1} ormenv_gpu_ms=${g1} detail_wall_ms=${w2} detail_gpu_ms=${g2} delta_ormenv_gpu_ms_per_draw=${(g1 - g0) / dn} delta_detail_gpu_ms_per_draw=${(g2 - g1) / dn} fps=${f0} gate_30fps=${ok}\n")
+    b3_out("mat3_orm_env target=${B3_W}x${B3_H} frames=${B3_FRAMES} draws_per_frame=${draws} v012_wall_ms=${w0} v012_gpu_ms=${g0} ormenv_wall_ms=${w1} ormenv_gpu_ms=${g1} detail_wall_ms=${w2} detail_gpu_ms=${g2} detail_norm_wall_ms=${w3} detail_norm_gpu_ms=${g3} delta_ormenv_gpu_ms_per_draw=${(g1 - g0) / dn} delta_detail_gpu_ms_per_draw=${(g2 - g1) / dn} delta_detail_norm_gpu_ms_per_draw=${(g3 - g2) / dn} fps=${f0} gate_30fps=${ok}\n")
     set.sharp.release(ctx)?
     set.rough.release(ctx)?
     t_det.release(ctx)?

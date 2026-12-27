@@ -226,6 +226,28 @@ priv fn m3_detail_split_tex() -> Vec<u8> {
     v
 }
 
+/// 2x2 side-by-side tangent-space normal tile (8x8, linear): left half RGB
+/// (0,128,255) -> n ~= (-1, 0, +1), right half (255,128,255) -> (+1, 0, +1).
+priv fn m3_detail_normal_split_tex() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    for _y in 0..8u64 {
+        for x in 0..8u64 {
+            if x < 4u64 {
+                v.push(0u8)
+                v.push(128u8)
+                v.push(255u8)
+                v.push(255u8)
+            } else {
+                v.push(255u8)
+                v.push(128u8)
+                v.push(255u8)
+                v.push(255u8)
+            }
+        }
+    }
+    v
+}
+
 priv fn m3_dummy_tex() -> Texture {
     Texture { id: 7u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None }
 }
@@ -356,6 +378,30 @@ test "v0.13.0 uniform 160 floats: wind/backlight/flags/aerial/detail lanes and v
     )
     assert u2[155] == 2.0
     assert u2[75] == 0.0 && u2[87] == 0.0 && u2[95] == 0.0 && u2[156] == 0.0 && u2[159] == 0.0
+
+    // v0.13.1 detail normal flag (bit 5): texture + mesh UV + normal -> 2|32 = 34.
+    assert MeshOpts.default().detail_normal == false
+    let o3 = MeshOpts.default()
+    o3.detail_texture = .Some(m3_dummy_tex())
+    o3.detail_world_uv = false
+    o3.detail_normal = true
+    let u3 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None,
+        EnvSky.off(), o3, [0.0, 0.0, 0.0], false, 0.0,
+    )
+    assert u3[155] == 34.0
+    // detail_normal without a detail texture sets no flag bits.
+    let o4 = MeshOpts.default()
+    o4.detail_normal = true
+    let u4 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None,
+        EnvSky.off(), o4, [0.0, 0.0, 0.0], false, 0.0,
+    )
+    assert u4[155] == 0.0 && u4[79] == 0.0 && u4[103] == 0.0
 
     // Validation: defaults valid; invalid v0.13 fields rejected.
     assert mat_params_valid(MeshOpts.default())
@@ -1248,6 +1294,126 @@ test "detail overlay: world-UV and mesh-UV modulation, +-strength range, off byt
     }
 }
 
+test "detail normal: tangent-space perturb under raking light, strength blend, luma skipped, off identical" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = m3_plane(ctx, 2.0)?
+        let rt = ctx.target(32u64, 32u64)?
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let cam = m3_cam_z(2.0)
+        let td = ctx.texture_mip(m3_detail_normal_split_tex().view_of(), 8u64, 8u64, false, true)?
+        let tn = ctx.texture_mip(m3_solid_rgba(8u64, 128u8, 128u8, 255u8, 255u8).view_of(), 8u64, 8u64, false, true)?
+        let base = MeshOpts.default()
+        // Raking sun from +X so a +X tangent tilt brightens and a -X tilt darkens.
+        base.sun_dir = geom.Vec3.new(0.9, 0.25, 0.35)
+        base.sun_color = [1.0, 1.0, 1.0]
+        base.ambient = [0.05, 0.05, 0.05]
+        base.receive_shadow = false
+
+        // No detail (v0.13.0 default path).
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, base)?
+        rt.end_frame()?
+        let off = rt.readback_rgba8()?
+
+        // v0.13.0 luma overlay (detail_normal = false): left luma 0.43 (<0.5)
+        // darkens albedo, right luma 0.64 (>0.5) brightens it.
+        let ol = base.clone()
+        ol.detail_texture = .Some(td)
+        ol.detail_scale = 1.0
+        ol.detail_strength = 0.25
+        ol.detail_world_uv = false
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ol)?
+        rt.end_frame()?
+        let il = rt.readback_rgba8()?
+        assert m3_luma(il, 7u64, 15u64) < m3_luma(off, 7u64, 15u64) - 1.0
+        assert m3_luma(il, 24u64, 15u64) > m3_luma(off, 24u64, 15u64) + 1.0
+
+        // Normal mode at strength 0 is flat: matches no-detail within 1 LSB
+        // (mat2 path vs v0.11 rounding).
+        let on0 = ol.clone()
+        on0.detail_normal = true
+        on0.detail_strength = 0.0
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, on0)?
+        rt.end_frame()?
+        let in0 = rt.readback_rgba8()?
+        assert m3_max_diff(in0, off) <= 1u64
+
+        // Normal mode strength 0.8: derivative cotangent frame on this +Z face
+        // with v-down UVs has T = -X (the documented fixed handedness), so the
+        // left tile (n.x = -1) tilts toward the raking +X sun and brightens;
+        // the right tile (+X) tilts away and darkens.
+        let on = ol.clone()
+        on.detail_normal = true
+        on.detail_strength = 0.8
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, on)?
+        rt.end_frame()?
+        let inn = rt.readback_rgba8()?
+        assert m3_luma(inn, 7u64, 15u64) > m3_luma(off, 7u64, 15u64) + 8.0
+        assert m3_luma(inn, 24u64, 15u64) < m3_luma(off, 24u64, 15u64) - 4.0
+        // Normal mode is not the luma overlay: the A/B images differ strongly.
+        assert m3_max_diff(inn, il) > 10u64
+
+        // Straight-on sun: ±X tilts are symmetric (equal luma on both halves);
+        // luma mode would keep them unequal. Both are darker than flat-on.
+        let s1 = base.clone()
+        s1.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        s1.ambient = [0.0, 0.0, 0.0]
+        s1.detail_texture = .Some(td)
+        s1.detail_scale = 1.0
+        s1.detail_strength = 0.8
+        s1.detail_world_uv = false
+        s1.detail_normal = true
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, s1)?
+        rt.end_frame()?
+        let isn = rt.readback_rgba8()?
+        assert m3_close(m3_luma(isn, 7u64, 15u64), m3_luma(isn, 24u64, 15u64), 2.0)
+        let s0 = s1.clone()
+        s0.detail_texture = .None
+        s0.detail_normal = false
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, s0)?
+        rt.end_frame()?
+        let is0 = rt.readback_rgba8()?
+        assert m3_luma(isn, 24u64, 15u64) < m3_luma(is0, 24u64, 15u64) - 3.0
+
+        // Neutral normal tile (128,128,255) at strength 1 is identity (±2 LSB).
+        let oid = base.clone()
+        oid.detail_texture = .Some(tn)
+        oid.detail_scale = 1.0
+        oid.detail_strength = 1.0
+        oid.detail_world_uv = false
+        oid.detail_normal = true
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, oid)?
+        rt.end_frame()?
+        let iid = rt.readback_rgba8()?
+        assert m3_max_diff(iid, off) <= 2u64
+
+        // World-UV mode also perturbs normals from the world XZ frame and
+        // samples the detail tile at (world.x, world.z) * detail_scale.
+        let ow = on.clone()
+        ow.detail_world_uv = true
+        ow.detail_scale = 0.25
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ow)?
+        rt.end_frame()?
+        let iw = rt.readback_rgba8()?
+        assert m3_max_diff(iw, off) > 4u64
+        assert m3_max_diff(iw, inn) > 4u64
+
+        tn.release(ctx)?
+        td.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
 priv fn m3_box_face(
     mut pos: Vec<f32>,
     mut nrm: Vec<f32>,
@@ -1503,6 +1669,10 @@ test "v0.13 validation: invalid wind/aerial/detail/backlight/time fail typed err
         badd.detail_scale = 0.0
         let badds = MeshOpts.default()
         badds.detail_strength = 1.2
+        let baddn = MeshOpts.default()
+        baddn.detail_texture = .Some(m3_dummy_tex())
+        baddn.detail_normal = true
+        baddn.detail_strength = 1.5
         let bada = MeshOpts.default()
         bada.aerial = .Some(Aerial.new([0.5, 0.5, 0.5], 1.2, 0.01, 10.0, 0.0, 0.0))
         let badc = MeshOpts.default()
@@ -1513,6 +1683,7 @@ test "v0.13 validation: invalid wind/aerial/detail/backlight/time fail typed err
         m3_assert_bad_opts(rt, mesh, cam, batch, badb)?
         m3_assert_bad_opts(rt, mesh, cam, batch, badd)?
         m3_assert_bad_opts(rt, mesh, cam, batch, badds)?
+        m3_assert_bad_opts(rt, mesh, cam, batch, baddn)?
         m3_assert_bad_opts(rt, mesh, cam, batch, bada)?
         m3_assert_bad_opts(rt, mesh, cam, batch, badc)?
 

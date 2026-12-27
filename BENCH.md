@@ -619,3 +619,28 @@ gate: PASS (all scenes >= 30 fps wall at 1280x880)
 - Synthetic caveat: these micro-scenes isolate shader/compute cost; the app's
   day/dusk/night wall times are dominated by scene geometry, CPU sky/terrain
   build and sync overhead (Wave 10 spike 0e), not by these deltas.
+
+## v0.13.1 results — detail-texture normal-perturbation mode
+
+v0.13.1 extends the `mat3_orm_env` scene (`src/bench_v13.blood`) with a fifth
+timed draw group: the same 64² detail tile bound with `detail_normal = true`,
+`detail_scale = 8`, `detail_strength = 0.6` (8 full-screen draws/frame,
+1280×880, 120 frames + 30 warm-ups, Apple M4 / macOS 27.2.1 / Blood 0.0.19,
+2026-12-27). Release bench gate PASS.
+
+Raw output (canonical gpu3d, release, 120 frames):
+
+```
+mat3_orm_env target=1280x880 frames=120 draws_per_frame=8 v012_wall_ms=0.7030705166666666 v012_gpu_ms=0.3968006979751711 ormenv_wall_ms=0.6578844 ormenv_gpu_ms=0.35191736921357614 detail_wall_ms=0.7091312583333333 detail_gpu_ms=0.3944590241493036 detail_norm_wall_ms=0.72810735 detail_norm_gpu_ms=0.4363020814101522 delta_ormenv_gpu_ms_per_draw=-0.005610416095199369 delta_detail_gpu_ms_per_draw=0.005317706866965935 delta_detail_norm_gpu_ms_per_draw=0.005230382157606073 fps=1422.3324350750877 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Reading: the detail-normal draw costs **≈ +0.005 ms GPU per draw** over the
+luma-overlay draw in this run (`delta_detail_norm_gpu_ms_per_draw=+0.0052`;
+the luma-overlay delta vs ORM+env was `+0.0053`), i.e. within the same
+shader-cost band as the luma overlay and far below the 30 fps gate (~1,420 fps
+for 8 full-screen draws). The extra work is one `dfdx/dfdy` pair (world XZ
+frame only in world-UV mode) and a normalize; the material-v2 branch is
+already taken with ORM/normal/env enabled in this scene. Repeated runs are
+timer-noise-bound; direction and magnitude match the luma overlay. Defaults
+(`detail_normal = false`) take the exact v0.13.0 path (pinned hashes intact).

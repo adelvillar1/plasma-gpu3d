@@ -341,7 +341,9 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 ///   the shader), the translucency back-light floor, and a float-encoded bit
 ///   mask: bit 0 `orm_on`, bit 1 `detail_on`, bit 2 `detail_world_uv`,
 ///   bit 3 `aerial_on`, bit 4 `ao_sun` (contact shadows; staged by the bridge
-///   from `Ao.full_res`). All zeros when the features are off.
+///   from `Ao.full_res`), bit 5 `detail_normal` (v0.13.1: decode slot-9 RGB
+///   as a tangent-space normal instead of a luma overlay). All zeros when the
+///   features are off.
 /// - `156..160` (v0.13): `mat_params6` = (`aerial_colour.r`, `.g`, `.b`,
 ///   `aerial_density_eff`): horizon in-scatter colour and
 ///   `density * strength` (0 when no aerial). Aerial height scale lives at
@@ -415,6 +417,7 @@ pub fn mesh_uniform_floats(
         + (if detail_on { 2u64 } else { 0u64 })
         + (if detail_on && mat.detail_world_uv { 4u64 } else { 0u64 })
         + (if aerial_on { 8u64 } else { 0u64 })
+        + (if detail_on && mat.detail_normal { 32u64 } else { 0u64 })
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
     for i in 0..16u64 {
         out.push(model.m[i])
