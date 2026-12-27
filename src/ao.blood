@@ -276,3 +276,55 @@ pub fn RenderTarget.draw_mesh_depth(
         fail map_error(rc)
     }
 }
+
+/// Instanced depth pre-pass draw (v0.12.0): writes the depth of every instance
+/// in `batch` into the open frame's depth buffer with colour writes masked,
+/// matching `RenderTarget.draw_mesh_depth` (same `opts.model` parent
+/// transform, `cull_back`/`depth_test`, `alpha_test`/`alpha_cutoff`,
+/// `double_sided` cutout rules and per-instance `uv_flip`). Include every
+/// instanced mesh drawn in the forward pass so the AO depth buffer matches the
+/// visible surfaces; use `RenderTarget.draw_mesh_instanced` with the same
+/// `batch`/`opts` for the forward draw.
+///
+/// Fails `.BadInput` for a singular `opts.model` or invalid `alpha_cutoff`,
+/// `.FrameState` without an open frame, `.BadHandle` for a stale
+/// mesh/batch/target/albedo texture.
+pub fn RenderTarget.draw_mesh_depth_instanced(
+    rt: RenderTarget,
+    mesh: Mesh,
+    cam: Camera,
+    batch: InstanceBatch,
+    opts: MeshOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if geom.Mat4.normal_matrix(opts.model) is .None {
+        fail .BadInput
+    }
+    if !alpha_cutoff_valid(opts.alpha_cutoff) {
+        fail .BadInput
+    }
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let albedo_id: u64 = match opts.albedo {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let flags: u64 =
+        (if opts.cull_back { 1u64 } else { 0u64 })
+        + (if opts.depth_test { 2u64 } else { 0u64 })
+        + (if opts.alpha_test { 16u64 } else { 0u64 })
+        + (if opts.double_sided { 32u64 } else { 0u64 })
+    let rc = GpuMetal.gpu3d_draw_mesh_depth_inst(
+        rt.ctx.handle,
+        rt.id,
+        mesh.id,
+        batch.id,
+        albedo_id,
+        opts.model.m,
+        vp.m,
+        flags,
+        opts.alpha_cutoff,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

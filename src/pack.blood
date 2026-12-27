@@ -6,8 +6,12 @@ namespace gpu3d
 pub const POINT_FLOATS: u64 = 8
 /// Floats per packed mesh vertex in the GPU vertex buffer.
 pub const MESH_VERTEX_FLOATS: u64 = 8
-/// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`).
-pub const MESH_UNIFORM_FLOATS: u64 = 124
+/// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`, v0.12.0):
+/// 124-float v0.11 prefix + 7 appended float4s = 152 floats / 608 bytes.
+pub const MESH_UNIFORM_FLOATS: u64 = 152
+/// Floats per instance record in an `InstanceBatch` (v0.12.0): 16-float
+/// column-major model matrix + tint RGB + uv_flip.
+pub const INSTANCE_FLOATS: u64 = 20
 /// Floats in the packed point-draw uniform block (`point_uniform_floats`,
 /// v0.9.0): 8 float4s = 128 bytes.
 pub const POINT_UNIFORM_FLOATS: u64 = 32
@@ -279,8 +283,9 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
     .Some(out)
 }
 
-/// Packs the 124-float lit-mesh uniform block (column-major matrices, 16-byte
-/// float4 slots) consumed by the Metal shaders (v0.6.0):
+/// Packs the 152-float lit-mesh uniform block (column-major matrices, 16-byte
+/// float4 slots) consumed by the Metal shaders (v0.12.0; the 124-float v0.11
+/// prefix is unchanged):
 ///
 /// - floats `0..16`: `model`
 /// - `16..32`: `view` (world → view; used for the eye distance behind `fog`)
@@ -291,8 +296,10 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 /// - `68..72`: `sun_color.rgb`, `0`
 /// - `72..76`: `ambient.rgb`, `0`
 /// - `76..80`: `emissive.rgb`, `0`
-/// - `80..84`: `emissive_map_strength`, `alpha`, `0`, `pcf_wide` (1.0 when
-///   `shadow` is `.Some` with `pcf = .Wide`, v0.7.0; 0.0 otherwise)
+/// - `80..84`: `emissive_map_strength`, `alpha`, **`ao_strength` (slot 82,
+///   overwritten per target by the bridge when `MeshOpts.ao` is active; keep
+///   `0.0` here)**, `pcf_wide` (1.0 when `shadow` is `.Some` with
+///   `pcf = .Wide`, v0.7.0; 0.0 otherwise)
 /// - `84..88`: `tint.rgb`, `0` (linear albedo multiplier; `[1,1,1]` = none)
 /// - `88..92`: `fog_colour.rgb`, `fog.near` (0 when no fog)
 /// - `92..96`: `fog.far`, `fog_enabled` (1.0 with a `Fog`, else 0.0),
@@ -306,6 +313,30 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 ///   `.Some`, else 0.0), y = `bias` (depth units), z = `normal_bias` (world
 ///   units), w = `slope_bias` (depth units per unit slope; the shader adds
 ///   `-slope_bias * slope` to the comparison bias)
+///
+/// **v0.12.0 material v2 / environment tail (floats 124..152, 7 float4s):**
+///
+/// - `124..128`: `env.zenith.rgb`, `env.sun_dir.x`
+/// - `128..132`: `env.horizon.rgb`, `env.sun_dir.y`
+/// - `132..136`: `env.ground.rgb`, `env.sun_dir.z`
+/// - `136..140`: `mat_params` = (`roughness`, `specular`, `metallic`,
+///   `translucency`)
+/// - `140..144`: `mat_params2` = (`normal_strength`, `env_reflect`, `flags`,
+///   `instanced_tint`): `flags` is `1.0` when `env.enabled` else `0.0` (higher
+///   bits reserved 0); `instanced_tint` is `1.0` only for
+///   `draw_mesh_instanced` (`instanced = true`) so per-instance tint applies;
+///   `0.0` keeps the v0.11 arithmetic path free of the extra multiply.
+/// - `144..148`: `cam_pos` = (`cam_x`, `cam_y`, `cam_z`, `has_normal_map`):
+///   world-space eye position used by the view vector / env reflection, and
+///   `1.0` when `mat.normal_texture` is `.Some` else `0.0`
+/// - `148..152`: spare zeros (reserved for future material terms).
+///
+/// `env` is the context sky state (`GpuContext.env()`; `EnvSky.off()` zeroes
+/// the tail), `mat` supplies the material v2 fields of `MeshOpts` (defaults
+/// `normal_strength 0`, `roughness 1`, `specular/metallic/env_reflect/
+/// translucency 0` leave every v2 term inactive so the shader takes the exact
+/// v0.11 path), and `cam_pos` is the eye world position. `instanced` is true
+/// only for instanced draws.
 pub fn mesh_uniform_floats(
     model: geom.Mat4,
     view: geom.Mat4,
@@ -321,6 +352,10 @@ pub fn mesh_uniform_floats(
     emissive_map_strength: f32,
     alpha: f32,
     shadow: Option<ShadowConfig>,
+    env: EnvSky,
+    mat: MeshOpts,
+    cam_pos: [f32; 3],
+    instanced: bool,
 ) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
     for i in 0..16u64 {
@@ -426,7 +461,117 @@ pub fn mesh_uniform_floats(
             }
         }
     }
+    // ---- v0.12.0 material v2 / environment tail (floats 124..152) ----
+    out.push(env.zenith[0])
+    out.push(env.zenith[1])
+    out.push(env.zenith[2])
+    out.push(env.sun_dir[0])
+    out.push(env.horizon[0])
+    out.push(env.horizon[1])
+    out.push(env.horizon[2])
+    out.push(env.sun_dir[1])
+    out.push(env.ground[0])
+    out.push(env.ground[1])
+    out.push(env.ground[2])
+    out.push(env.sun_dir[2])
+    // mat_params: roughness, specular, metallic, translucency
+    out.push(mat.roughness)
+    out.push(mat.specular)
+    out.push(mat.metallic)
+    out.push(mat.translucency)
+    // mat_params2: normal_strength, env_reflect, flags, instanced_tint
+    let has_normal: f32 = match mat.normal_texture {
+        .Some(_) => 1.0,
+        .None => 0.0
+    }
+    out.push(mat.normal_strength)
+    out.push(mat.env_reflect)
+    out.push(if env.enabled { 1.0 } else { 0.0 })
+    out.push(if instanced { 1.0 } else { 0.0 })
+    // cam_pos: eye xyz, has_normal_map
+    out.push(cam_pos[0])
+    out.push(cam_pos[1])
+    out.push(cam_pos[2])
+    out.push(has_normal)
+    // spare
+    for _ in 0..4u64 {
+        out.push(0.0)
+    }
     out
+}
+
+/// Empty CPU builder for an `InstanceBatch` (v0.12.0): a `Vec<f32>` of
+/// 20-float instance records (see `instance_batch_add`), uploaded with
+/// `GpuContext.instance_batch`.
+pub fn instance_batch_new() -> Vec<f32> {
+    Vec.with_capacity<f32>(0u64)
+}
+
+/// Appends one instance record to the builder: the column-major model matrix
+/// (`model.m[0..16]`), linear tint RGB `tint` (multiplied into the albedo on
+/// top of `MeshOpts.tint`; `[1,1,1]` = none) and `uv_flip` (`true` samples
+/// `1 - u` in the vertex shader, e.g. mirrored leaf cards).
+pub fn instance_batch_add(mut b: Vec<f32>, model: geom.Mat4, tint: [f32; 3], uv_flip: bool) -> () {
+    for i in 0..16u64 {
+        b.push(model.m[i])
+    }
+    b.push(tint[0])
+    b.push(tint[1])
+    b.push(tint[2])
+    b.push(if uv_flip { 1.0 } else { 0.0 })
+}
+
+/// Determinant of the upper-left 3x3 of a column-major `geom.Mat4`, computed
+/// in f64 for the instance validation check.
+pub fn mat4_upper_det3(m: geom.Mat4) -> f64 {
+    let a = m.m[0].to_f64()
+    let b = m.m[1].to_f64()
+    let c = m.m[2].to_f64()
+    let d = m.m[4].to_f64()
+    let e = m.m[5].to_f64()
+    let f = m.m[6].to_f64()
+    let g = m.m[8].to_f64()
+    let h = m.m[9].to_f64()
+    let i = m.m[10].to_f64()
+    a * (e * i - f * h) - d * (b * i - c * h) + g * (b * f - c * e)
+}
+
+/// True when raw instance-builder data is acceptable for
+/// `GpuContext.instance_batch`: non-empty, length a multiple of `INSTANCE_FLOATS`
+/// (20), at most 1,000,000 instances, every float finite, every instance's
+/// upper-left 3x3 invertible (`|det| > 1e-12`). Invalid data fails `.BadInput`
+/// at upload.
+pub fn instance_data_valid(data: [f32]) -> bool {
+    if data.len() == 0u64 || data.len() % INSTANCE_FLOATS != 0u64 {
+        return false
+    }
+    if data.len() / INSTANCE_FLOATS > 1_000_000u64 {
+        return false
+    }
+    for i in 0..data.len() {
+        let v = data[i]
+        if v - v != 0.0 {
+            return false
+        }
+    }
+    let count = data.len() / INSTANCE_FLOATS
+    let k = 0u64
+    while k < count {
+        let base = k * INSTANCE_FLOATS
+        let m = geom.Mat4 { m: [
+            data[base], data[base + 1u64], data[base + 2u64], data[base + 3u64],
+            data[base + 4u64], data[base + 5u64], data[base + 6u64], data[base + 7u64],
+            data[base + 8u64], data[base + 9u64], data[base + 10u64], data[base + 11u64],
+            data[base + 12u64], data[base + 13u64], data[base + 14u64], data[base + 15u64],
+        ] }
+        let det = mat4_upper_det3(m)
+        let adet = if det < 0.0 { -det } else { det }
+        if det - det != 0.0 || adet <= 1.0e-12 {
+            return false
+        }
+        k += 1u64
+    }
+    true
 }
 
 /// Right-handed orthographic projection for a view space looking down **-Z**

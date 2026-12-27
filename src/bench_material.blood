@@ -1,0 +1,732 @@
+/// v0.12.0 bench scenes: material model v2 cost vs the v0.11 Lambert baseline
+/// (studio scene) and 200 instanced trees vs per-tree draws. Called from
+/// `bench_run` (src/bench.blood); both scenes run at 1280x880 and gate at
+/// >= 30 fps wall.
+namespace gpu3d
+
+const BMAT_W: u64 = 1280
+const BMAT_H: u64 = 880
+const BMAT_FRAMES: u64 = 30
+const BMAT_WARMUP: u64 = 3
+const BMAT_GATE_FPS: f64 = 30.0
+
+priv fn bmat_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+// Park-Miller LCG step on exact integers (< 2^53) held in f64.
+priv fn bmat_lcg(s: f64) -> f64 {
+    (s * 16807.0) % 2147483647.0
+}
+
+/// Real-world-ish brick wall albedo + tangent-space normal (256x256 sRGB albedo,
+/// 256x256 linear normal): rows of bricks with mortar grooves and beveled edges.
+priv fn bmat_brick_tex(side: u64) -> (Vec<u8>, Vec<u8>) {
+    let alb = Vec.with_capacity<u8>(side * side * 4u64)
+    let nrm = Vec.with_capacity<u8>(side * side * 4u64)
+    let fside = side.to_f64()
+    let y = 0u64
+    while y < side {
+        let x = 0u64
+        while x < side {
+            let (h, mortar, shade) = bmat_brick_info(x.to_f64(), y.to_f64(), fside)
+            let hv = bmat_brick_h(x.to_f64() + 1.0, y.to_f64(), fside)
+            let hh = bmat_brick_h(x.to_f64(), y.to_f64() + 1.0, fside)
+            let dhx = hv - h
+            let dhy = hh - h
+            let nx = -dhx * 5.0
+            let ny = -dhy * 5.0
+            let len = std.f32.sqrt(nx * nx + ny * ny + 1.0)
+            let nxn = nx / len
+            let nyn = ny / len
+            let nzn = 1.0 / len
+            nrm.push(((nxn * 0.5 + 0.5) * 255.0 + 0.5).to_u8())
+            nrm.push(((nyn * 0.5 + 0.5) * 255.0 + 0.5).to_u8())
+            nrm.push(((nzn * 0.5 + 0.5) * 255.0 + 0.5).to_u8())
+            nrm.push(255u8)
+            let noise = ((x * 37u64 + y * 17u64 + (x * y) % 23u64) % 19u64).to_f64() / 19.0
+            if mortar {
+                let g = (74.0 + 18.0 * noise).to_u8()
+                alb.push(g)
+                alb.push(g)
+                alb.push((g.to_u64() - 4u64).to_u8())
+            } else {
+                let r = (132.0 * shade + 34.0 * noise + 18.0).to_u8()
+                let g = (58.0 * shade + 14.0 * noise + 12.0).to_u8()
+                let b = (44.0 * shade + 10.0 * noise + 8.0).to_u8()
+                alb.push(r)
+                alb.push(g)
+                alb.push(b)
+            }
+            alb.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (alb, nrm)
+}
+
+priv fn bmat_brick_h(x: f64, y: f64, side: f64) -> f32 {
+    let row_h = side / 8.0
+    let col_w = side / 4.0
+    let row = std.f64.floor(y / row_h)
+    let off = if (row.to_u64() % 2u64) == 0u64 { 0.0 } else { col_w * 0.5 }
+    let xx = x + off
+    let lx = xx - std.f64.floor(xx / col_w) * col_w
+    let ly = y - std.f64.floor(y / row_h) * row_h
+    let dx = if lx < col_w - lx { lx } else { col_w - lx }
+    let dy = if ly < row_h - ly { ly } else { row_h - ly }
+    let d = if dx < dy { dx } else { dy }
+    if d < 3.0 {
+        -0.7
+    } else if d < 7.0 {
+        ((d - 3.0) / 4.0 * 0.7 - 0.7).to_f32()
+    } else {
+        0.0
+    }
+}
+
+priv fn bmat_brick_info(x: f64, y: f64, side: f64) -> (f32, bool, f64) {
+    let row_h = side / 8.0
+    let col_w = side / 4.0
+    let row = y / row_h
+    let r = row.to_u64()
+    let off = if (r % 2u64) == 0u64 { 0.0 } else { col_w * 0.5 }
+    let xx = x + off
+    let c = std.f64.floor(xx / col_w).to_u64()
+    let lx = xx - std.f64.floor(xx / col_w) * col_w
+    let ly = y - std.f64.floor(y / row_h) * row_h
+    let dx = if lx < col_w - lx { lx } else { col_w - lx }
+    let dy = if ly < row_h - ly { ly } else { row_h - ly }
+    let d = if dx < dy { dx } else { dy }
+    let h = bmat_brick_h(x, y, side)
+    let shade = 0.72 + 0.28 * (((r * 7u64 + c * 13u64) % 5u64).to_f64() / 4.0)
+    (h, d < 3.0, shade)
+}
+
+/// 128x128 leaf-cluster atlas (alpha cutout blobs, green RGB).
+priv fn bmat_leaf_tex(side: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    let y = 0u64
+    while y < side {
+        let x = 0u64
+        while x < side {
+            let fx = x.to_f64()
+            let fy = y.to_f64()
+            let s = std.f64.sin(fx * 0.33) + std.f64.cos(fy * 0.37) + 0.45 * std.f64.sin((fx + fy) * 0.21)
+            let a: u8 = if s > 0.35 { 255u8 } else { 0u8 }
+            let g = 90.0 + 55.0 * (0.5 + 0.5 * std.f64.sin(fx * 0.5 + fy * 0.2))
+            v.push((34.0 + 20.0 * (0.5 + 0.5 * std.f64.sin(fy * 0.4))).to_u8())
+            v.push(g.to_u8())
+            v.push((22.0 + 16.0 * (0.5 + 0.5 * std.f64.cos(fx * 0.31))).to_u8())
+            v.push(a)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    v
+}
+
+/// 64x128 bark texture (vertical brown ridges).
+priv fn bmat_bark_tex(w: u64, h: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(w * h * 4u64)
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let fx = x.to_f64()
+            let fy = y.to_f64()
+            let ridge = 0.5 + 0.5 * std.f64.sin(fx * 0.55 + std.f64.sin(fy * 0.12) * 2.2)
+            let n = (0.5 + 0.5 * std.f64.sin(fy * 0.7 + fx * 0.29))
+            v.push((62.0 + 42.0 * ridge + 10.0 * n).to_u8())
+            v.push((44.0 + 32.0 * ridge + 8.0 * n).to_u8())
+            v.push((30.0 + 22.0 * ridge + 6.0 * n).to_u8())
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    v
+}
+
+/// Adds one quad (p0..p3 CCW order) with shared normal and uv 0..1.
+priv fn bmat_add_quad(
+    mut pos: Vec<f32>,
+    mut nrm: Vec<f32>,
+    mut uv: Vec<f32>,
+    mut idx: Vec<u32>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    n: [f32; 3],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+) -> () {
+    let base = pos.len() / 3u64
+    let ps: [[f32; 3]; 4] = [p0, p1, p2, p3]
+    let us: [[f32; 2]; 4] = [uv0, [uv1[0], uv0[1]], [uv1[0], uv1[1]], [uv0[0], uv1[1]]]
+    for i in 0..4u64 {
+        pos.push(ps[i][0])
+        pos.push(ps[i][1])
+        pos.push(ps[i][2])
+        nrm.push(n[0])
+        nrm.push(n[1])
+        nrm.push(n[2])
+        uv.push(us[i][0])
+        uv.push(us[i][1])
+    }
+    idx.push(base.to_u32())
+    idx.push((base + 1u64).to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push(base.to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push((base + 3u64).to_u32())
+}
+
+priv fn bmat_wall_mesh(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    bmat_add_quad(
+        mut pos, mut nrm, mut uv, mut idx,
+        [-4.0, 0.0, -2.5], [4.0, 0.0, -2.5], [4.0, 5.0, -2.5], [-4.0, 5.0, -2.5],
+        [0.0, 0.0, 1.0], [0.0, 3.0], [3.0, 0.0],
+    )
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn bmat_ground_mesh(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    bmat_add_quad(
+        mut pos, mut nrm, mut uv, mut idx,
+        [-9.0, 0.0, -9.0], [-9.0, 0.0, 9.0], [9.0, 0.0, 9.0], [9.0, 0.0, -9.0],
+        [0.0, 1.0, 0.0], [0.0, 1.0], [1.0, 0.0],
+    )
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn bmat_leaves_mesh(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(240u64)
+    let nrm = Vec.with_capacity<f32>(240u64)
+    let uv = Vec.with_capacity<f32>(160u64)
+    let idx = Vec.with_capacity<u32>(120u64)
+    let xs: [f32; 5] = [-3.1, -2.4, -3.0, -2.2, -1.6]
+    let zs: [f32; 5] = [0.2, 0.7, -0.3, 0.4, 0.1]
+    for k in 0..5u64 {
+        let x = xs[k]
+        let z = zs[k]
+        let y0 = 1.0 + 0.1 * k.to_f32()
+        let y1 = y0 + 1.2
+        bmat_add_quad(
+            mut pos, mut nrm, mut uv, mut idx,
+            [x, y0, z], [x, y1, z], [x + 1.0, y1, z + 0.1], [x + 1.0, y0, z + 0.1],
+            [0.0, 0.0, 1.0], [0.0, 0.0], [1.0, 0.0],
+        )
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+struct BMatStudio {
+    wall: Mesh
+    ground: Mesh
+    sphere: Mesh
+    glass: Mesh
+    leaves: Mesh
+    brick_a: Texture
+    brick_n: Texture
+    leaf: Texture
+}
+
+priv fn bmat_studio_build(ctx: GpuContext) -> BMatStudio needs { gpu3d.GpuMetal } fails { GpuError } {
+    let wall = bmat_wall_mesh(ctx)?
+    let ground = bmat_ground_mesh(ctx)?
+    let (sp, sn, su, si) = sphere_mesh(16u64, 24u64, 0.45)
+    let sphere = ctx.mesh(sp.view_of(), sn.view_of(), su.view_of(), si.view_of())?
+    let (gp, gn, gu, gi) = sphere_mesh(14u64, 20u64, 0.75)
+    let glass = ctx.mesh(gp.view_of(), gn.view_of(), gu.view_of(), gi.view_of())?
+    let leaves = bmat_leaves_mesh(ctx)?
+    let (ba, bn) = bmat_brick_tex(256u64)
+    let brick_a = ctx.texture_mip(ba.view_of(), 256u64, 256u64, true, true)?
+    let brick_n = ctx.texture_mip(bn.view_of(), 256u64, 256u64, false, true)?
+    let lt = bmat_leaf_tex(128u64)
+    let leaf = ctx.texture_mip(lt.view_of(), 128u64, 128u64, true, false)?
+    BMatStudio {
+        wall: wall,
+        ground: ground,
+        sphere: sphere,
+        glass: glass,
+        leaves: leaves,
+        brick_a: brick_a,
+        brick_n: brick_n,
+        leaf: leaf,
+    }
+}
+
+priv fn bmat_studio_release(ctx: GpuContext, st: BMatStudio) needs { gpu3d.GpuMetal } fails { GpuError } {
+    st.wall.release(ctx)?
+    st.ground.release(ctx)?
+    st.sphere.release(ctx)?
+    st.glass.release(ctx)?
+    st.leaves.release(ctx)?
+    st.brick_a.release(ctx)?
+    st.brick_n.release(ctx)?
+    st.leaf.release(ctx)?
+}
+
+priv fn bmat_base_opts() -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_dir = geom.Vec3.new(0.45, 0.78, 0.62)
+    o.sun_color = [2.5, 2.4, 2.2]
+    o.ambient = [0.05, 0.06, 0.08]
+    o.hemi = .Some(Hemi.new([0.32, 0.42, 0.58], [0.12, 0.11, 0.09]))
+    o.receive_shadow = false
+    o
+}
+
+priv fn bmat_studio_draw(
+    rt: RenderTarget,
+    ctx: GpuContext,
+    st: BMatStudio,
+    cam: Camera,
+    v2: bool,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !v2 {
+        // v0.11 baseline: Lambert + hemi + fog/emissive-capable path only.
+        let ow = bmat_base_opts()
+        ow.albedo = .Some(st.brick_a)
+        rt.draw_mesh(st.wall, cam, ow)?
+        let og = bmat_base_opts()
+        og.tint = [0.32, 0.32, 0.32]
+        rt.draw_mesh(st.ground, cam, og)?
+        let k = 0u64
+        while k < 4u64 {
+            let os = bmat_base_opts()
+            os.tint = [0.16, 0.16, 0.18]
+            os.model = geom.Mat4.translation(geom.Vec3.new((-2.9 + k.to_f64() * 1.1), 0.45, -1.5))
+            rt.draw_mesh(st.sphere, cam, os)?
+            k += 1u64
+        }
+        let og2 = bmat_base_opts()
+        og2.tint = [0.05, 0.06, 0.07]
+        og2.model = geom.Mat4.mul(
+            geom.Mat4.translation(geom.Vec3.new(2.35, 1.0, -1.0)),
+            geom.Mat4.scale(geom.Vec3.new(0.75, 1.15, 0.75)),
+        )
+        rt.draw_mesh(st.glass, cam, og2)?
+        let ol = bmat_base_opts()
+        ol.albedo = .Some(st.leaf)
+        ol.alpha_test = true
+        ol.alpha_cutoff = 0.5
+        ol.double_sided = true
+        ol.cull_back = false
+        rt.draw_mesh(st.leaves, cam, ol)?
+    } else {
+        // Material v2: normal + GGX + env + translucency across the studio.
+        let ow = bmat_base_opts()
+        ow.albedo = .Some(st.brick_a)
+        ow.normal_texture = .Some(st.brick_n)
+        ow.normal_strength = 1.6
+        ow.roughness = 0.82
+        ow.specular = 0.55
+        ow.env_reflect = 0.12
+        rt.draw_mesh(st.wall, cam, ow)?
+        let og = bmat_base_opts()
+        og.tint = [0.30, 0.30, 0.30]
+        og.roughness = 0.9
+        og.specular = 0.25
+        og.env_reflect = 0.25
+        rt.draw_mesh(st.ground, cam, og)?
+        let rs: [f32; 4] = [0.08, 0.25, 0.5, 0.85]
+        let k = 0u64
+        while k < 4u64 {
+            let os = bmat_base_opts()
+            os.tint = [0.13, 0.13, 0.15]
+            os.model = geom.Mat4.translation(geom.Vec3.new((-2.9 + k.to_f64() * 1.1), 0.45, -1.5))
+            os.roughness = rs[k]
+            os.specular = 1.0
+            os.env_reflect = 0.75
+            rt.draw_mesh(st.sphere, cam, os)?
+            k += 1u64
+        }
+        let og2 = bmat_base_opts()
+        og2.tint = [0.035, 0.045, 0.055]
+        og2.model = geom.Mat4.mul(
+            geom.Mat4.translation(geom.Vec3.new(2.35, 1.0, -1.0)),
+            geom.Mat4.scale(geom.Vec3.new(0.75, 1.15, 0.75)),
+        )
+        og2.roughness = 0.035
+        og2.specular = 1.0
+        og2.env_reflect = 1.0
+        rt.draw_mesh(st.glass, cam, og2)?
+        let ol = bmat_base_opts()
+        ol.albedo = .Some(st.leaf)
+        ol.alpha_test = true
+        ol.alpha_cutoff = 0.5
+        ol.double_sided = true
+        ol.cull_back = false
+        ol.roughness = 0.55
+        ol.specular = 0.6
+        ol.env_reflect = 0.25
+        ol.translucency = 0.7
+        rt.draw_mesh(st.leaves, cam, ol)?
+    }
+}
+
+priv fn bmat_studio_frames(
+    rt: RenderTarget,
+    ctx: GpuContext,
+    st: BMatStudio,
+    cam: Camera,
+    v2: bool,
+    clear: [f32; 4],
+) -> (f64, f64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    for _ in 0..BMAT_WARMUP {
+        rt.begin_frame(clear, 1.0)?
+        bmat_studio_draw(rt, ctx, st, cam, v2)?
+        rt.end_frame()?
+    }
+    let wall_sum: u64 = 0
+    let gpu_sum: f64 = 0.0
+    for _ in 0..BMAT_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame(clear, 1.0)?
+        bmat_studio_draw(rt, ctx, st, cam, v2)?
+        rt.end_frame()?
+        let t1 = std.perf.now_ns()
+        wall_sum += t1 - t0
+        gpu_sum += rt.gpu_ms_last()
+    }
+    (wall_sum.to_f64() / 1000000.0 / BMAT_FRAMES.to_f64(), gpu_sum / BMAT_FRAMES.to_f64())
+}
+
+/// Material v2 cost vs the v0.11 Lambert baseline on a 10-draw studio (brick
+/// wall with normal map, ground, 4 roughness spheres, glass sphere, 5 leaf
+/// cards) at 1280x880. Reports wall + GPU ms for both and gates both >= 30 fps.
+pub fn bench_material(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(BMAT_W, BMAT_H)?
+    ctx.set_env([0.18, 0.32, 0.62], [0.72, 0.78, 0.86], [0.18, 0.16, 0.13], [0.45, 0.78, 0.62])?
+    let st = bmat_studio_build(ctx)?
+    let cam = Camera.new(
+        geom.Vec3.new(0.0, 2.2, 6.2),
+        geom.Vec3.new(0.0, 1.7, -1.5),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.62,
+        0.1,
+        60.0,
+    )
+    let clear: [f32; 4] = [0.07, 0.10, 0.16, 1.0]
+    let (lw, lg) = bmat_studio_frames(rt, ctx, st, cam, false, clear)?
+    let (vw, vg) = bmat_studio_frames(rt, ctx, st, cam, true, clear)?
+    let lfps = 1000.0 / lw
+    let vfps = 1000.0 / vw
+    let ok = lfps >= BMAT_GATE_FPS && vfps >= BMAT_GATE_FPS
+    bmat_out("material studio draws=10 target=${BMAT_W}x${BMAT_H} frames=${BMAT_FRAMES} v0.11_lambert_wall_ms=${lw} v0.11_lambert_gpu_ms=${lg} material_v2_wall_ms=${vw} material_v2_gpu_ms=${vg} delta_wall_ms=${vw - lw} delta_gpu_ms=${vg - lg} lambert_fps=${lfps} v2_fps=${vfps} gate_30fps=${ok}\n")
+    bmat_studio_release(ctx, st)?
+    ctx.clear_env()?
+    rt.release()?
+    ok
+}
+
+// ---- instancing bench: 200 procedural tree cards/bark, 4 variants ----
+
+priv fn bmat_cross_card(
+    mut pos: Vec<f32>,
+    mut nrm: Vec<f32>,
+    mut uv: Vec<f32>,
+    mut idx: Vec<u32>,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    size: f32,
+    yaw: f32,
+) -> () {
+    let c = std.f32.cos(yaw)
+    let s = std.f32.sin(yaw)
+    let n: [f32; 3] = [s, 0.35, c]
+    // Quad 1 in the plane spanned by dir1=(c,0,s) and +Y.
+    let dx1 = c * size
+    let dz1 = s * size
+    bmat_add_quad(
+        mut pos, mut nrm, mut uv, mut idx,
+        [cx - dx1, cy - size, cz - dz1],
+        [cx - dx1, cy + size, cz - dz1],
+        [cx + dx1, cy + size, cz + dz1],
+        [cx + dx1, cy - size, cz + dz1],
+        n, [0.0, 0.0], [1.0, 0.0],
+    )
+    // Quad 2 crossed 90 degrees: dir2=(-s,0,c).
+    let dx2 = -s * size
+    let dz2 = c * size
+    bmat_add_quad(
+        mut pos, mut nrm, mut uv, mut idx,
+        [cx - dx2, cy - size, cz - dz2],
+        [cx - dx2, cy + size, cz - dz2],
+        [cx + dx2, cy + size, cz + dz2],
+        [cx + dx2, cy - size, cz + dz2],
+        [c, 0.35, -s], [0.0, 0.0], [1.0, 0.0],
+    )
+}
+
+/// Procedural tree trunk variant: 8-sided tapered cylinder, 4 rings (48 tris).
+priv fn bmat_bark_mesh(ctx: GpuContext, variant: u64) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(160u64)
+    let nrm = Vec.with_capacity<f32>(160u64)
+    let uv = Vec.with_capacity<f32>(120u64)
+    let idx = Vec.with_capacity<u32>(160u64)
+    let segs = 8u64
+    let rings = 4u64
+    let trunk_h = 2.2
+    for r in 0..rings {
+        let t = r.to_f64() / (rings - 1u64).to_f64()
+        let y = (t * trunk_h).to_f32()
+        let rad = (0.14 - 0.08 * t).to_f32()
+        for i in 0..segs {
+            let a = 2.0 * std.f64.PI * (i.to_f64() + variant.to_f64() * 0.37) / segs.to_f64()
+            let nx = std.f64.cos(a).to_f32()
+            let nz = std.f64.sin(a).to_f32()
+            pos.push(nx * rad)
+            pos.push(y)
+            pos.push(nz * rad)
+            nrm.push(nx)
+            nrm.push(0.15)
+            nrm.push(nz)
+            uv.push((i.to_f64() / segs.to_f64()).to_f32())
+            uv.push(t.to_f32())
+        }
+    }
+    for r in 0..(rings - 1u64) {
+        for i in 0..segs {
+            let a = r * segs + i
+            let b = r * segs + (i + 1u64) % segs
+            let c = (r + 1u64) * segs + i
+            let d = (r + 1u64) * segs + (i + 1u64) % segs
+            idx.push(a.to_u32())
+            idx.push(c.to_u32())
+            idx.push(b.to_u32())
+            idx.push(b.to_u32())
+            idx.push(c.to_u32())
+            idx.push(d.to_u32())
+        }
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Procedural leaf-card variant: 240 crossed card clusters (960 tris).
+priv fn bmat_cards_mesh(ctx: GpuContext, variant: u64) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(5800u64)
+    let nrm = Vec.with_capacity<f32>(5800u64)
+    let uv = Vec.with_capacity<f32>(3900u64)
+    let idx = Vec.with_capacity<u32>(2900u64)
+    let state = 1000.0 + variant.to_f64() * 7919.0
+    for _ in 0..240u64 {
+        state = bmat_lcg(state)
+        let r1 = state / 2147483647.0
+        state = bmat_lcg(state)
+        let r2 = state / 2147483647.0
+        state = bmat_lcg(state)
+        let r3 = state / 2147483647.0
+        state = bmat_lcg(state)
+        let r4 = state / 2147483647.0
+        state = bmat_lcg(state)
+        let r5 = state / 2147483647.0
+        let cx = ((r1 - 0.5) * 2.6).to_f32()
+        let cz = ((r2 - 0.5) * 2.6).to_f32()
+        let cy = (2.0 + r3 * 3.3).to_f32()
+        let size = (0.30 + 0.20 * r4).to_f32()
+        bmat_cross_card(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz, size, (r5 * 3.14159).to_f32())
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn bmat_tree_xform(x: f64, z: f64, yaw: f32, sc: f64) -> geom.Mat4 {
+    let t = geom.Mat4.translation(geom.Vec3.new(x, 0.0, z))
+    let r = geom.Mat4.rotation_y(yaw)
+    let s = geom.Mat4.scale(geom.Vec3.new(sc, sc, sc))
+    geom.Mat4.mul(geom.Mat4.mul(t, r), s)
+}
+
+priv fn bmat_tree_opts(look: MeshOpts, bark_tex: Texture, atlas_tex: Texture, cards: bool) -> MeshOpts {
+    let o = look.clone()
+    o.albedo = if cards { .Some(atlas_tex) } else { .Some(bark_tex) }
+    if cards {
+        o.alpha_test = true
+        o.alpha_cutoff = 0.45
+        o.double_sided = true
+        o.cull_back = false
+        o.roughness = 0.62
+        o.specular = 0.2
+        o.env_reflect = 0.12
+        o.translucency = 0.55
+    } else {
+        o.roughness = 0.85
+        o.specular = 0.15
+        o.env_reflect = 0.08
+    }
+    o
+}
+
+priv fn bmat_tree_draw_mode(
+    rt: RenderTarget,
+    ctx: GpuContext,
+    bark: Vec<Mesh>,
+    cards: Vec<Mesh>,
+    batches: Vec<InstanceBatch>,
+    trees: Vec<geom.Mat4>,
+    ground: Mesh,
+    cam: Camera,
+    bark_tex: Texture,
+    atlas_tex: Texture,
+    instanced: bool,
+    clear: [f32; 4],
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let look = MeshOpts.default()
+    look.sun_dir = geom.Vec3.new(0.45, 0.78, 0.62)
+    look.sun_color = [2.5, 2.4, 2.2]
+    look.ambient = [0.05, 0.06, 0.08]
+    look.hemi = .Some(Hemi.new([0.32, 0.42, 0.58], [0.12, 0.11, 0.09]))
+    look.receive_shadow = false
+    let go = MeshOpts.default()
+    go.tint = [0.30, 0.34, 0.24]
+    go.sun_dir = look.sun_dir
+    go.sun_color = look.sun_color
+    go.ambient = look.ambient
+    go.hemi = look.hemi
+    go.receive_shadow = false
+    go.roughness = 0.95
+    if instanced {
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, cam, go)?
+        for v in 0..4u64 {
+            let bo = bmat_tree_opts(look, bark_tex, atlas_tex, false)
+            rt.draw_mesh_instanced(bark[v], cam, batches[v], bo)?
+            let co = bmat_tree_opts(look, bark_tex, atlas_tex, true)
+            rt.draw_mesh_instanced(cards[v], cam, batches[v], co)?
+        }
+        rt.end_frame()?
+    } else {
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, cam, go)?
+        for t in 0..trees.len() {
+            let vi = t % 4u64
+            let m = trees[t]
+            let bo = bmat_tree_opts(look, bark_tex, atlas_tex, false)
+            bo.model = m
+            rt.draw_mesh(bark[vi], cam, bo)?
+            let co = bmat_tree_opts(look, bark_tex, atlas_tex, true)
+            co.model = m
+            rt.draw_mesh(cards[vi], cam, co)?
+        }
+        rt.end_frame()?
+    }
+}
+
+priv fn bmat_tree_frames(
+    rt: RenderTarget,
+    ctx: GpuContext,
+    bark: Vec<Mesh>,
+    cards: Vec<Mesh>,
+    batches: Vec<InstanceBatch>,
+    trees: Vec<geom.Mat4>,
+    ground: Mesh,
+    cam: Camera,
+    bark_tex: Texture,
+    atlas_tex: Texture,
+    instanced: bool,
+    clear: [f32; 4],
+) -> (f64, f64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    for _ in 0..BMAT_WARMUP {
+        bmat_tree_draw_mode(rt, ctx, bark, cards, batches, trees, ground, cam, bark_tex, atlas_tex, instanced, clear)?
+    }
+    let wall_sum: u64 = 0
+    let gpu_sum: f64 = 0.0
+    for _ in 0..BMAT_FRAMES {
+        let t0 = std.perf.now_ns()
+        bmat_tree_draw_mode(rt, ctx, bark, cards, batches, trees, ground, cam, bark_tex, atlas_tex, instanced, clear)?
+        let t1 = std.perf.now_ns()
+        wall_sum += t1 - t0
+        gpu_sum += rt.gpu_ms_last()
+    }
+    (wall_sum.to_f64() / 1000000.0 / BMAT_FRAMES.to_f64(), gpu_sum / BMAT_FRAMES.to_f64())
+}
+
+/// 200 procedural trees (4 variants x 50 instances, ~1008 tris each) drawn
+/// per-tree (400 draw calls) vs instanced (8 draw calls) at 1280x880, with the
+/// same material v2 bark/card options. Gates both modes >= 30 fps wall.
+pub fn bench_instancing(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(BMAT_W, BMAT_H)?
+    ctx.set_env([0.18, 0.32, 0.62], [0.72, 0.78, 0.86], [0.18, 0.16, 0.13], [0.45, 0.78, 0.62])?
+    let bark_tex = ctx.texture_mip(bmat_bark_tex(64u64, 128u64).view_of(), 64u64, 128u64, true, true)?
+    let atlas_tex = ctx.texture_mip(bmat_leaf_tex(128u64).view_of(), 128u64, 128u64, true, false)?
+    let bark = Vec.with_capacity<Mesh>(4u64)
+    let cards = Vec.with_capacity<Mesh>(4u64)
+    for v in 0..4u64 {
+        bark.push(bmat_bark_mesh(ctx, v)?)
+        cards.push(bmat_cards_mesh(ctx, v)?)
+    }
+    let vdata = Vec.with_capacity<Vec<f32>>(4u64)
+    for _ in 0..4u64 {
+        vdata.push(instance_batch_new())
+    }
+    let trees = Vec.with_capacity<geom.Mat4>(200u64)
+    let state = 777.0
+    for t in 0..200u64 {
+        state = bmat_lcg(state)
+        let r1 = state / 2147483647.0
+        state = bmat_lcg(state)
+        let r2 = state / 2147483647.0
+        state = bmat_lcg(state)
+        let r3 = state / 2147483647.0
+        state = bmat_lcg(state)
+        let r4 = state / 2147483647.0
+        let x = (r1 - 0.5) * 60.0
+        let z = -3.0 - r2 * 58.0
+        let yaw = (r3 * 6.2831853).to_f32()
+        let sc = 0.85 + r4 * 0.45
+        let m = bmat_tree_xform(x, z, yaw, sc)
+        let vi = t % 4u64
+        instance_batch_add(mut vdata[vi], m, [1.0, 1.0, 1.0], false)
+        trees.push(m)
+    }
+    let batches = Vec.with_capacity<InstanceBatch>(4u64)
+    for v in 0..4u64 {
+        batches.push(ctx.instance_batch(vdata[v].view_of())?)
+    }
+    let ground = bmat_ground_mesh(ctx)?
+    let cam = Camera.new(
+        geom.Vec3.new(0.0, 3.2, 9.0),
+        geom.Vec3.new(0.0, 3.4, -22.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.72,
+        0.1,
+        400.0,
+    )
+    let clear: [f32; 4] = [0.07, 0.10, 0.16, 1.0]
+    let (trees_wall, trees_gpu) = bmat_tree_frames(
+        rt, ctx, bark, cards, batches, trees, ground, cam, bark_tex, atlas_tex, false, clear,
+    )?
+    let (inst_wall, inst_gpu) = bmat_tree_frames(
+        rt, ctx, bark, cards, batches, trees, ground, cam, bark_tex, atlas_tex, true, clear,
+    )?
+    let tris_per = bark[0].index_count / 3u64 + cards[0].index_count / 3u64
+    let speed_gpu = trees_gpu / (if inst_gpu < 0.0001 { 0.0001 } else { inst_gpu })
+    let trees_fps = 1000.0 / trees_wall
+    let inst_fps = 1000.0 / inst_wall
+    let ok = trees_fps >= BMAT_GATE_FPS && inst_fps >= BMAT_GATE_FPS
+    bmat_out("instancing trees=200 variants=4 tris_per_tree=${tris_per} total_tris=${tris_per * 200u64} per_tree_draws=400 instanced_draws=8 target=${BMAT_W}x${BMAT_H} frames=${BMAT_FRAMES} per_tree_wall_ms=${trees_wall} per_tree_gpu_ms=${trees_gpu} instanced_wall_ms=${inst_wall} instanced_gpu_ms=${inst_gpu} speedup_gpu=${speed_gpu} per_tree_fps=${trees_fps} instanced_fps=${inst_fps} gate_30fps=${ok}\n")
+    for v in 0..4u64 {
+        bark[v].release(ctx)?
+        cards[v].release(ctx)?
+        batches[v].release(ctx)?
+    }
+    ground.release(ctx)?
+    bark_tex.release(ctx)?
+    atlas_tex.release(ctx)?
+    ctx.clear_env()?
+    rt.release()?
+    ok
+}

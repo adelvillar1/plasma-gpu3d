@@ -4,9 +4,10 @@ Use when a Blood program on macOS wants **Metal-backed 3D rendering without a
 window framework**: offscreen render targets (RGBA8 sRGB or HDR RGBA16F, 1× or
 4× MSAA with resolve and optional readable depth), additive/lit point clouds
 (per-draw model transform and optional cylindrical differential spin for
-animated point patterns without re-uploading), lit textured meshes (with
-alpha-tested cutout + alpha-to-coverage and double-sided material for
-foliage/cards, and mipmapped + anisotropic textures), affine
+animated point patterns without re-uploading), lit textured meshes (with alpha-tested cutout + alpha-to-coverage and double-sided material for
+foliage/cards, mipmapped + anisotropic textures, and the v0.12.0 material model v2: normal maps,
+GGX specular, analytic sky environment reflection, metallic and foliage translucency), instanced
+mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
 ambient occlusion from a depth pre-pass (half-res hemisphere AO + bilateral
@@ -14,10 +15,65 @@ blur, sampled by lit meshes for ambient/hemisphere only), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.11.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.12.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.12.0 adds **material model v2 + instanced draws** (Wave 9 Phase 1b), with
+every default path byte-identical to v0.11.0 (three v0.10 hashes plus the
+cutout and mip scene hashes re-pinned in `tests/material_tests.blood`):
+- **MeshOpts material v2 fields** appended with neutral defaults:
+  `normal_texture: Option<Texture>` (`.None`), `normal_strength: f32` (0),
+  `roughness: f32` (1.0), `specular: f32` (0.0), `metallic: f32` (0.0),
+  `env_reflect: f32` (0.0), `translucency: f32` (0.0). Validation
+  (`mat_params_valid`) rejects non-finite/out-of-range values with `.BadInput`
+  before GPU work on all lit draws.
+- **Derivative cotangent normal maps:** the fragment shader builds a
+  per-fragment TBN from `dfdx`/`dfdy` of world position and UV (Mikkelsen), no
+  vertex tangents or mesh changes. `normal_texture` (RGB = `n*0.5+0.5` linear,
+  sampled with its own mip/wrap sampler at `sampler(3)`, texture slot 4) is
+  decoded to a tangent-space normal, XY scaled by `normal_strength`, and the
+  shading normal is `normalize(geometric_normal + T*n.x + B*n.y)`.
+- **GGX sun specular + metallic:** Trowbridge–Reitz NDF `D`, Smith/GGX
+  geometry `G`, Schlick `F`, with `F0 = mix(0.04 * specular, albedo, metallic)`;
+  diffuse is energy-conserving-ish `albedo * (1 - metallic) * Lambert`. Shadow
+  visibility scales both the sun diffuse and sun specular.
+- **Analytic sky environment reflection:** `GpuContext.set_env(zenith, horizon,
+  ground, sun_dir)` stores linear-HDR sky bands + sun lobe context-wide;
+  `R = reflect(-V, N)` samples `zenith→horizon→ground` plus a soft sun lobe,
+  multiplied by `env_reflect` and Schlick Fresnel (grazing boost). Roughness
+  blends toward the band average. `GpuContext.clear_env()` / `env()` round-trip
+  the state; default is off (no cubemap/SSR/bounce).
+- **Foliage translucency:** wrapped sun diffuse `max((N·L + 0.5*t)/(1 + 0.5*t),
+  0)` plus back-lit transmission `albedo * sun * max(dot(-N, L), 0) * t`
+  (`double_sided` keeps the back-face normal flip consistent).
+- **Mesh uniform block 124 → 152 floats (608 bytes):** 7 appended float4s —
+  `env_zenith+sun.x`, `env_horizon+sun.y`, `env_ground+sun.z`, `mat_params`
+  (roughness, specular, metallic, translucency), `mat_params2` (normal_strength,
+  env_reflect, env-enabled flag, instanced flag), `mat_params3` (camera xyz,
+  has_normal_map), spare. **AO stays slot 82** (scales ambient+hemi only).
+  `MESH_UNIFORM_FLOATS = 152`; `mesh_uniform_floats` gained `env`, `mat`,
+  `cam_pos` (xyz), `instanced` parameters.
+- **Instanced draws:** `InstanceBatch { id, count }` + `instance_batch_new()` /
+  `instance_batch_add(mut b, model, tint, uv_flip)` builders (20 floats per
+  instance: column-major Mat4 + linear tint RGB + uv_flip), `GpuContext.
+  instance_batch(data)`, `InstanceBatch.release`. `RenderTarget.
+  draw_mesh_instanced` (vertex shader `g3d_mesh_inst_vs` reads buffer(3),
+  inverse-transpose cofactor normal transform for non-uniform scale, per-
+  instance tint on top of `MeshOpts.tint`, `uv_flip` mirrors U before cutout
+  sampling). Instanced shadow depth pass `ShadowMap.draw_mesh_instanced` and
+  instanced AO pre-pass `RenderTarget.draw_mesh_depth_instanced` (depth
+  passes ignore tint/material v2 and keep binary cutout). Pipeline cache keys
+  gained an `instanced` variant so instanced and per-draw draws share one
+  frame. Parity is byte-identical in the test scenes (0 differing pixels in
+  all parity probes).
+- 14 new tests: `tests/material_tests.blood` (10, 1 pure + 9 headless Metal)
+  and `tests/instancing_tests.blood` (4 headless Metal); bench adds a material
+  v2 studio comparison and a 200-tree instanced vs per-tree scene (both gated
+  ≥ 30 fps; see BENCH.md). Probe sheet (scratch staged render, not in repo):
+  backlit/ front-lit leaves, raking brick flat vs normal, sky-gradient glass
+  tower + roughness spheres, day/dusk flat vs v2.
 
 v0.11.0 adds **texture quality** (mipmaps + anisotropic filtering + 4× MSAA
 alpha-to-coverage):
@@ -251,6 +307,14 @@ centres keep their exact v0.1 colour.
   workspace copy): no-mip cutoff 0.88 ms wall / 0.37 ms GPU (1,139 fps),
   mip+Aniso8 cutoff 0.90 ms / 0.37 ms GPU (1,115 fps), mip+Aniso8+A2C 1.00 ms
   / 0.48 ms GPU (1,000 fps) — gate PASS (see BENCH.md for the full run).
+  v0.12.0 material v2 studio (10 draws: brick wall + normal, ground, 4
+  roughness spheres, glass sphere, 5 leaf cards; 1280×880, 30 frames): Lambert
+  baseline 0.405 ms wall / 0.120 ms GPU (2,470 fps) vs material v2 0.630 ms
+  wall / 0.310 ms GPU (1,588 fps), delta +0.225 ms wall / +0.190 ms GPU;
+  200-tree instanced bench (4 variants × 50, 1008 tris/tree, 201,600 tris,
+  400 per-tree draws vs 8 instanced draws): per-tree 2.389 ms wall / 1.485 ms
+  GPU (419 fps), instanced 1.482 ms wall / 1.156 ms GPU (675 fps), speedup
+  1.61× wall / 1.28× GPU — both ≥ 30 fps (fresh workspace copy; see BENCH.md).
 - Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
 
 ## Consumer requirements (FFI + providers)
@@ -364,7 +428,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×). |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage, normal_texture, normal_strength, roughness, specular, metallic, env_reflect, translucency }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×), **material v2 (v0.12.0): normal_texture `.None`, normal_strength 0, roughness 1.0, specular 0.0, metallic 0.0, env_reflect 0.0, translucency 0.0** (all-neutral defaults keep the v0.11 Lambert path byte-identical; see the v0.12.0 API section). |
 | `alpha_cutoff_valid(cutoff: f32) -> bool` (v0.10.0, pure) | True when `cutoff` is finite and in `[0, 1]` (NaN/±Inf/out-of-range false). `draw_mesh`, `ShadowMap.draw_mesh` and `draw_mesh_depth` fail `.BadInput` for an invalid `alpha_cutoff` before any GPU work. |
 | `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. **v0.10.0:** when `alpha_test` is true the fragment is discarded if sampled texture alpha `< alpha_cutoff` (raw straight alpha; before lighting); when `double_sided` is true back-face culling is disabled and back-facing fragments negate the shading normal (`[[front_facing]]`). `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces unless `double_sided`; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write (stored alpha is `albedo.a * alpha`, so an alpha-0 texel with `alpha_test = false` writes RGB with alpha 0). |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
@@ -810,6 +874,30 @@ sh.release(ctx)?;
 | --- | --- |
 | `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere + HDR post (4× MSAA `Rgba16f` 1280×880, UnrealBloom 0.55/0.8/0.85 + ACES: post-only, and scene [32768 tris + 1024 additive points] + post) + SSAO scene + v0.11.0 card field (576 overlapping leaf cutout cards 4× MSAA `Rgba16f` + PostChain ACES-only, no-mip cutoff vs mip+Aniso8 cutoff vs mip+Aniso8+A2C) for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
 
+### Material model v2 and instancing (v0.12.0; `src/draw.blood`, `src/context.blood`, `src/buffers.blood`, `src/pack.blood`, `src/gpu3d_metal.m`)
+
+| Signature / type | Meaning |
+| --- | --- |
+| `EnvSky { zenith, horizon, ground, sun_dir: [f32; 3], enabled: bool }` (`@derive(Copy)`), `EnvSky.new(...)`, `EnvSky.off()` | Context sky state (linear HDR radiance RGB bands; `sun_dir` = direction toward the sun, zero = no lobe; default `off()`). |
+| `GpuContext.set_env(ctx, zenith, horizon, ground, sun_dir) fails { GpuError }` | Sets the context-wide analytic sky. Validation: all values finite, colour components `>= 0`, else `.BadInput` before GPU work; `sun_dir` normalized when `|d|² > 1e-12` else stored zero; stale context `.BadHandle`. Applies to every later lit-mesh draw on every target of the context (including instanced). |
+| `GpuContext.clear_env(ctx)`, `GpuContext.env(ctx) -> EnvSky` | Clear to `EnvSky.off()` / read back the stored state. |
+| `MeshOpts.normal_texture: Option<Texture>`, `normal_strength`, `roughness`, `specular`, `metallic`, `env_reflect`, `translucency` | Material v2 fields, defaults neutral (`.None`, 0, 1.0, 0, 0, 0, 0). `mat_params_valid(opts)` requires finite `normal_strength >= 0`, `roughness/specular/metallic/translucency` finite in `[0,1]`, `env_reflect` finite `>= 0`; invalid values fail `.BadInput` in `draw_mesh`, `draw_mesh_instanced`, `ShadowMap.draw_mesh_instanced`, `draw_mesh_depth_instanced`. |
+| `INSTANCE_FLOATS = 20`, `instance_batch_new() -> Vec<f32>`, `instance_batch_add(mut b, model: geom.Mat4, tint: [f32; 3], uv_flip: bool)`, `instance_data_valid(data) -> bool` | CPU instance-builder and pure validation (non-empty, multiple of 20, ≤ 1,000,000 instances, finite floats, upper-left 3×3 `|det| > 1e-12`). Record layout: column-major Mat4 (16) + linear tint RGB (3) + `uv_flip` (1). |
+| `InstanceBatch { id: u64, count: u64 }` (`@derive(Copy, Eq, Show)`), `GpuContext.instance_batch(data) fails { GpuError }`, `InstanceBatch.release(ctx)` | Upload/release one shared instance buffer (`.BadInput` from `instance_data_valid`, `.OutOfMemory`, `.BadHandle`). |
+| `RenderTarget.draw_mesh_instanced(rt, mesh, cam, batch, opts: MeshOpts)` | Forward instanced draw; vertex shader `g3d_mesh_inst_vs` on `buffer(3)` computes `model = opts.model * instMat`, transformed position and inverse-transpose normal (cofactor determinant, works for non-uniform scale), `clamp(u + flip*(1 - 2u), 0, 1)`, `albedo *= opts.tint * inst.tint`. All v0.12 material, cutout, A2C, fog, shadow, AO and emissive options apply per instance. |
+| `ShadowMap.draw_mesh_instanced(ctx, mesh, batch, opts)` | Instanced shadow depth pass; same `cast_shadow` gate, per-instance matrix + `uv_flip` cutout alpha (tint and material v2 ignored). Casts from both faces when `double_sided`. |
+| `RenderTarget.draw_mesh_depth_instanced(rt, mesh, cam, batch, opts)` | Instanced AO depth pre-pass (same cutout/`uv_flip`/double-sided rules); use with `draw_mesh_instanced` + `AoPass.compute` for matching AO. |
+
+Shading contract (linear light; `albedo` = sampled texture RGB × `tint` × instance tint in linear space):
+
+- **Normal map:** RGB `n*0.5+0.5` → `n = normalize(rgb*2-1)`, `n.xy *= normal_strength`; derivative cotangent frame (Mikkelsen) from `dfdx`/`dfdy` of world position + UV: `dp2perp = cross(dpdy, N)`, `dp1perp = cross(N, dpdx)`, `T = dp2perp*duvdx.x + dp1perp*duvdx.y`, `B = dp2perp*duvdy.x + dp1perp*duvdy.y`, normalize; final normal `normalize(N + T*n.x + B*n.y)`. On a front-facing `+Z` quad with image-style (v-down) UVs this yields `T = -X`, `B = +Y`; author normal maps for that handedness (tests pin left/right lit delta).
+- **Diffuse + translucency:** `ndl_raw = dot(N, L)`, `ndl = max((ndl_raw + 0.5*t)/(1 + 0.5*t), 0)` with `t = translucency`; `diffuse = albedo * (1 - metallic) * (ambient*ao + hemi*ao + sun_color * ndl * shadow_vis)`, `back = albedo * sun_color * max(dot(-N, L), 0) * t * shadow_vis` (back-lit transmission; `double_sided` flips `N` on back faces as in v0.10). AO scales ambient + hemisphere only; shadow scales sun diffuse, sun specular, and the back-lit term (documented limitation: no unshadowed translucency).
+- **GGX specular:** `F0 = mix(0.04 * specular, albedo, metallic)`; `H = normalize(L + V)`, `a = max(roughness², 0.002)`; `D = a² / (π * ((N·H)²*(a²-1)+1)²)`; `G = G1(N·L) * G1(N·V)` with `G1(x) = 2x / (x + sqrt(a² + (1-a²)x²))` (or equivalent Schlick-GGX `k = (r+1)²/8`); `F = F0 + (1-F0)*(1 - V·H)^5`; `spec = sun_color * F * D * G / (4 * max(N·L,1e-4) * max(N·V,1e-4)) * shadow_vis`.
+- **Sky environment:** `R = reflect(-V, N)`, `sky = g3d_env_gradient(R)`: `t = R.y`; `t>=0 → mix(horizon, zenith, pow(t,0.5))`, `t<0 → mix(horizon, ground, pow(-t,0.6))`; plus sun lobe `zenith*0.5*pow(max(dot(R, sun_dir),0),64)`. Roughness mixes `mix(sky, env_avg, roughness)` with `env_avg = (zenith + 2*horizon + ground)*0.25`. `Fenv = F0 + (max(1 - roughness, F0) - F0)*(1 - N·V)^5`; `env = sky * Fenv * env_reflect` (skipped when `EnvSky.enabled` false or `env_reflect <= 0`). No cubemap, SSR, occlusion, or inter-object reflection.
+- **Final colour:** `diffuse + back + spec + env + emissive + emissive_map*emissive_strength`, then fog as v0.11. When all v2 fields are at defaults (and env disabled) the fragment shader takes the exact v0.11 Lambert branch (byte-identical output).
+
+Uniform block tail (floats 124..152, 7 float4s): `124..127` env_zenith.rgb + sun.x; `128..131` env_horizon.rgb + sun.y; `132..135` env_ground.rgb + sun.z; `136..139` mat_params (roughness, specular, metallic, translucency); `140..143` mat_params2 (normal_strength, env_reflect, env_enabled flag, instanced flag); `144..147` mat_params3 (camera eye xyz, has_normal_map); `148..151` spare zeros. `MESH_UNIFORM_FLOATS = 152` (608 bytes); the v0.11 prefix 0..124 including AO at slot 82 and shadow params at 120..124 is unchanged.
+
 ## Colour-space and format contract (verified end to end)
 
 - **Pipeline is linear.** Shader math, clear values, point colours, `sun_color`,
@@ -1203,6 +1291,29 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   points). `MeshOpts` gained `alpha_to_coverage` and `Texture` gained
   `mip_levels`/`mip_mode` — struct-literal consumers must add them (defaults
   keep v0.1–v0.10 output byte-identical; KI-38..KI-41).
+- **Material v2 and instancing (v0.12.0):** sky environment is an analytic
+  gradient (zenith/horizon/ground bands + soft sun lobe) — **no cubemap, SSR,
+  planar reflection, analytic occlusion or light bounce**; glass is reflection
+  only, no refraction/transmission. Translucency is a wrap-diffuse + back-lit
+  albedo transmission approximation (no real thin-surface scattering, no
+  thickness, shadowed by the single shadow map; foliage self-shadowing can
+  suppress back-light — disable `receive_shadow` on cards when authoring a
+  backlit hero look). Instanced normal transform uses a per-instance
+  inverse-transpose cofactor (non-uniform scale supported; mirrored/negative-
+  determinant instances are allowed by validation but flip winding and should
+  be avoided or paired with `cull_back = false`). Instanced shadow depth pass
+  applies cast shadows per instance with cutout/`uv_flip`; instanced AO depth
+  pre-pass exists and must be called explicitly (`draw_mesh_depth_instanced`)
+  to match instanced forward geometry. `MeshOpts` gained seven fields and
+  `mesh_uniform_floats`/`MESH_UNIFORM_FLOATS` changed (124 → 152) — struct-
+  literal consumers and direct `mesh_uniform_floats` callers must update
+  (`MeshOpts.default()` is unaffected; defaults are byte-identical to v0.11).
+  Normal maps use the Mikkelsen derivative frame with a fixed handedness
+  (`+Z` face, v-down UVs → `T = -X`, `B = +Y`); one normal sampler at
+  `sampler(3)`; normal maps only on the lit-mesh pipeline (ignored by shadow/
+  AO depth passes). `alpha_to_coverage` and cutout still interact as v0.11.
+  Instance tint is multiplied into albedo before lighting; depth passes ignore
+  tint and material v2.
 - No BGRA upload (use `draw_textured_quad` presentation through the bridge for
   UI composition; `readback_rgba8` is RGBA).
 - No cross-machine golden bit-exactness guarantee: same device + same input is
@@ -1402,6 +1513,44 @@ window):
   `texture_opts` `.None` clamp/wrap); `per-draw mip sampler selection within
   one frame is order independent` (left no-mip HF > 8, right mip Aniso8 HF < 3,
   reversed draw order identical hash).
+- `tests/material_tests.blood` (10, v0.12.0; 1 pure + 9 headless Metal):
+  `v0.12.0 material v2 uniform tail packing, material validation and instance
+  builder` (tail slots 124..152, `mat_params_valid` rules, `instance_batch_*`,
+  `instance_data_valid`, singular-det rejection); `v0.12.0 default mesh draws
+  keep the v0.11 pinned hashes including cutout and mip scenes` (FNV-1a
+  9517241556650670885 / 12066949743100275125 / 2795121053291852358 /
+  7868928273931660430 cutout / 11370451671007380261 mip); `normal map bends
+  shading left vs right of a tilted ramp and strength 0 is neutral` (ramp
+  left/right luma delta > 100, swapped ramp reverses, strength 0 byte-equal to
+  flat, determinism); `GGX roughness sweep spreads the sun specular lobe and
+  lowers its peak` (counts above luma 120 strictly increase 11→69→273→627 over
+  roughness 0.1/0.25/0.5/0.85, peak non-increasing and ≥15 % lower at 0.85;
+  metallic 1 removes diffuse); `Schlick Fresnel boosts grazing env reflection
+  over normal incidence` (rim/centre luma ratio > 1.8, max > 2.5; clear_env
+  kills the term); `analytic sky env gradient shows zenith on an up-facing
+  mirror and warm horizon on a wall` (floor vs wall luma ratio > 1.25, blue vs
+  warm channel checks; env_reflect 0 equals env-off hash); `translucency adds
+  back-lit transmission and wraps the diffuse lobe` (back-lit luma ratio 3.76×
+  vs translucency 0; side-lit wrap > 1.5×); `GpuContext.set_env validation,
+  normalization, defaults and env() round-trip` (BadInput on negative/NaN,
+  (3,0,4)→(0.6,0,0.8), zero sun allowed, clear_env); `invalid material v2
+  settings fail BadInput before GPU work on mesh and instanced draws` (6 bad
+  field values × both paths, empty/singular batch upload); `material v2
+  combined scene (cutout + normal + spec + env + translucency) is
+  deterministic` (repeat hash equal, roughness change differs).
+- `tests/instancing_tests.blood` (4, v0.12.0; headless Metal): `instanced
+  draws match per-instance draws (default, material v2 combined, non-uniform
+  scale)` (64×64: default 4 instances, cutout+normal+spec+env+translucency with
+  per-instance tints, non-uniform scale normal transform, `uv_flip` equals a
+  CPU u-mirrored mesh, tint equals per-draw `opts.tint`; all diffs 0 pixels,
+  thresholds ≤ 2 LSB); `instanced shadow depth pass matches per-instance
+  shadow casters and cast_shadow gates both` (shadow map parity 0 diff,
+  shadows under both casters, `cast_shadow = false` keeps shadow map clear for
+  both paths); `instanced AO depth pre-pass matches per-instance depth
+  pre-pass` (depth arrays max abs diff < 5e-3, ≤ 4 px > 1e-4; AO compute +
+  instanced forward works); `instanced draw validation, handle lifecycle and
+  error typing` (singular model and invalid cutoff BadInput on forward/depth/
+  shadow, double release and stale batch BadHandle).
 - `tests/bridge_tests.blood` (2, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
@@ -1477,13 +1626,15 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.11.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.12.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
                            MSL (points, mesh with shadows/Pcf.Wide/SSAO/cutout
-                           + double-sided + A2C, shadow depth pass with cutout,
-                           depth pre-pass with cutout, AO raw/blur/apply,
+                           + double-sided + A2C + material v2 normal/GGX/env/
+                           translucency + instanced vertex shader, shadow depth
+                           pass with cutout/instancing, depth pre-pass with
+                           cutout/instancing, AO raw/blur/apply,
                            quad, post bright/blur/composite, custom MSL library),
                            MSAA targets + resolve, pipelines (sample-count +
                            A2C cache keys), depth states, samplers (mipanis),
@@ -1491,11 +1642,11 @@ gpu3d/
                            buffers, textures, draws, depth readback, custom
                            shader compile, post chain, AO pass, readback
     metal_ffi.blood        extern service GpuMetal (gpu3d_* C entry points)
-    context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, ShaderStage, GpuError, frame lifecycle
-    buffers.blood          PointCloud, Mesh, Texture, MipMode, TextureOpts upload/release
+    context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, EnvSky/set_env, ShaderStage, GpuError, frame lifecycle
+    buffers.blood          PointCloud, Mesh, Texture, InstanceBatch, MipMode, TextureOpts upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
-    pack.blood             pack_points/mesh, mesh_uniform_floats, point_uniform_floats, CylSpin + cyl_spin_* , ortho_projection, QuadTransform, sRGB helpers (pure)
-    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage), QuadOpts, QuadBlend, draw_points/mesh/textured_quad
+    pack.blood             pack_points/mesh, mesh_uniform_floats (152), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_* , ortho_projection, QuadTransform, sRGB helpers (pure)
+    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2), QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
     shadow.blood           ShadowConfig, Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7)
     post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7)
     ao.blood               Ao, AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8)
@@ -1503,6 +1654,7 @@ gpu3d/
     readback.blood         readback_rgba8, readback_depth_f32, readback_png, readback_image
     ui_bridge.blood        image_id, present_to_window, unbind_window
     bench.blood            bench() + 1280x880 scenes (incl. HDR post+MSAA, SSAO) and 30 fps gate
+    bench_material.blood   v0.12.0 material v2 studio vs Lambert and 200-tree instanced vs per-tree scenes
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
@@ -1513,6 +1665,8 @@ gpu3d/
     point_motion_tests.blood 10 point model + CylSpin tests (2 pure + 8 headless Metal, v0.9)
     cutout_tests.blood     9 cutout/double-sided tests (1 pure + 8 headless Metal, v0.10)
     mip_tests.blood        10 mip/aniso/A2C tests (1 pure + 9 headless Metal, v0.11)
+    material_tests.blood   10 material v2 tests (1 pure + 9 headless Metal, v0.12)
+    instancing_tests.blood 4 instanced draw/shadow/AO parity tests (headless Metal, v0.12)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

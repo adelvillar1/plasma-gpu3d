@@ -803,8 +803,10 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuErr
     let okhdr = bench_hdr_post(ctx)?
     let okao = bench_ao(ctx)?
     let okcards = bench_cards(ctx)?
+    let okmat = bench_material(ctx)?
+    let okinst = bench_instancing(ctx)?
     ctx.drop()
-    if ok200 && ok280 && okmesh && okhdr && okao && okcards {
+    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst {
         out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
         0u8
     } else {

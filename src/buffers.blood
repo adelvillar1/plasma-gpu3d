@@ -203,6 +203,53 @@ pub fn Mesh.release(mesh: Mesh, ctx: GpuContext) needs { gpu3d.GpuMetal } fails 
     }
 }
 
+/// An uploaded instance batch (v0.12.0): `count` records of 20 floats each
+/// (column-major model matrix, linear tint RGB, uv_flip) in one shared GPU
+/// buffer, drawn with `RenderTarget.draw_mesh_instanced`,
+/// `ShadowMap.draw_mesh_instanced` or `RenderTarget.draw_mesh_depth_instanced`.
+@derive(Copy, Eq, Show)
+pub struct InstanceBatch {
+    /// Context-local handle.
+    pub id: u64
+    /// Number of instances (`data.len() / 20`).
+    pub count: u64
+}
+
+/// Uploads instance data (`count * 20` floats; build it with
+/// `instance_batch_new` / `instance_batch_add`) as one shared GPU buffer.
+///
+/// Validation (fails `.BadInput` before any GPU work, via
+/// `instance_data_valid`): non-empty, length a multiple of `INSTANCE_FLOATS`
+/// (20), at most 1,000,000 instances, every float finite, and every
+/// instance's upper-left 3x3 invertible (`|det3| > 1e-12`) so the vertex
+/// shader's inverse-transpose normal transform is well defined. Mirrored
+/// instances (negative determinant) are allowed by the validation but flip
+/// triangle winding; prefer proper rotations with positive scale. Fails
+/// `.BadHandle` on a stale context, `.OutOfMemory` when allocation fails.
+pub fn GpuContext.instance_batch(
+    ctx: GpuContext,
+    data: [f32],
+) -> InstanceBatch needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !instance_data_valid(data) {
+        fail .BadInput
+    }
+    let count = data.len() / INSTANCE_FLOATS
+    let rc = GpuMetal.gpu3d_inst_new(ctx.handle, data, count)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    InstanceBatch { id: rc.to_u64(), count: count }
+}
+
+/// Releases an instance batch's GPU buffer. Fails `.BadHandle` on a stale
+/// handle (including a second release).
+pub fn InstanceBatch.release(batch: InstanceBatch, ctx: GpuContext) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_inst_free(ctx.handle, batch.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
 /// Uploads RGBA8 pixels as a 2D texture, row-major top-to-bottom, `w * h * 4`
 /// bytes. `srgb = true` uploads `RGBA8Unorm_sRGB` (sampling yields linear
 /// light; use for albedo/emissive/UI art); `srgb = false` uploads raw

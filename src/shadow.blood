@@ -157,6 +157,10 @@ pub fn ShadowMap.begin(sm: ShadowMap, ctx: GpuContext) -> () needs { gpu3d.GpuMe
 /// v0.11.0: the shadow pass ignores `opts.alpha_to_coverage` — it always uses
 /// the binary `alpha_test`/`alpha_cutoff` cutoff (documented limit), and a
 /// mipmapped albedo is sampled with its trilinear/anisotropic sampler.
+///
+/// v0.12.0: instanced casters use `ShadowMap.draw_mesh_instanced` (same cutout
+/// and double-sided rules, per-instance model matrices from an
+/// `InstanceBatch`); this non-instanced variant still applies `opts.model`.
 pub fn ShadowMap.draw_mesh(
     sm: ShadowMap,
     ctx: GpuContext,
@@ -194,12 +198,81 @@ pub fn ShadowMap.draw_mesh(
         0.0,
         1.0,
         .Some(sm.cfg),
+        EnvSky.off(),
+        opts,
+        zero3,
+        false,
     )
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.alpha_test { 16u64 } else { 0u64 })
         + (if opts.double_sided { 32u64 } else { 0u64 })
     let rc = GpuMetal.gpu3d_shadow_draw(ctx.handle, sm.id, mesh.id, albedo_id, uniforms.view_of(), flags, opts.alpha_cutoff)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Instanced shadow caster draw (v0.12.0): draws every instance of `batch`
+/// into the open shadow depth pass in one instanced draw call, with the same
+/// `opts.cast_shadow` gate, `opts.model`/`opts.cull_back`, cutout
+/// (`alpha_test`/`alpha_cutoff`) and `double_sided` rules as
+/// `ShadowMap.draw_mesh`. Per-instance model matrices, tint and `uv_flip` come
+/// from the `InstanceBatch`; `uv_flip` is applied before the cutout alpha
+/// sample so mirrored leaf cards cast matching cutout shadows. Tint and
+/// material v2 fields are ignored in the depth pass (depth-only).
+///
+/// Fails `.FrameState` without an open shadow pass, `.BadInput` for a
+/// singular `opts.model` or invalid `alpha_cutoff`, `.BadHandle` for a stale
+/// mesh/batch/shadow map/albedo texture.
+pub fn ShadowMap.draw_mesh_instanced(
+    sm: ShadowMap,
+    ctx: GpuContext,
+    mesh: Mesh,
+    batch: InstanceBatch,
+    opts: MeshOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !opts.cast_shadow {
+        return
+    }
+    if !alpha_cutoff_valid(opts.alpha_cutoff) {
+        fail .BadInput
+    }
+    let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
+        .Some(nm) => nm
+        .None => fail .BadInput
+    }
+    let albedo_id: u64 = match opts.albedo {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let zero3: [f32; 3] = [0.0, 0.0, 0.0]
+    let one3: [f32; 3] = [1.0, 1.0, 1.0]
+    let uniforms = mesh_uniform_floats(
+        opts.model,
+        geom.Mat4.identity(),
+        geom.Mat4.identity(),
+        normal_mat,
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        zero3,
+        zero3,
+        zero3,
+        one3,
+        .None,
+        .None,
+        0.0,
+        1.0,
+        .Some(sm.cfg),
+        EnvSky.off(),
+        opts,
+        zero3,
+        false,
+    )
+    let flags: u64 =
+        (if opts.cull_back { 1u64 } else { 0u64 })
+        + (if opts.alpha_test { 16u64 } else { 0u64 })
+        + (if opts.double_sided { 32u64 } else { 0u64 })
+    let rc = GpuMetal.gpu3d_shadow_draw_inst(ctx.handle, sm.id, mesh.id, batch.id, albedo_id, uniforms.view_of(), flags, opts.alpha_cutoff)
     if rc < 0i64 {
         fail map_error(rc)
     }

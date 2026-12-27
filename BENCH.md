@@ -501,3 +501,54 @@ gate: PASS (all scenes >= 30 fps wall at 1280x880)
 Example render `blood run --release gpu3d.main` is byte-identical (4,591 bytes,
 FNV-1a `11055441112470911195`). The consumer-side shadow-pass cost (2048² map,
 ~500 caster triangles) is measured in the app's `BENCH-VIEWS.md` (Wave 6b.2).
+
+## v0.12.0 results — material v2 + instancing (fresh workspace copy)
+
+v0.12.0 adds the material model v2 (derivative-TBN normal maps, GGX sun
+specular + metallic, analytic sky environment + Fresnel, foliage translucency)
+and instanced draws (`InstanceBatch`, `draw_mesh_instanced`, instanced shadow
+and AO depth passes). Two new gated scenes were added; all earlier scenes are
+unchanged in code and still pass.
+
+- **material studio** — 10 draws at 1280×880 `Srgba8` (brick wall with
+  generated normal map, ground, 4 roughness spheres 0.08/0.25/0.5/0.85, one
+  mirror-ish glass sphere, 5 cutout leaf cards; sun + hemi + analytic sky env).
+  The same geometry/albedo/look is drawn twice: **v0.11 Lambert baseline**
+  (`MeshOpts.default()` + albedo/tint only) and **material v2** (normal map,
+  GGX specular, env reflection, translucency). 30 frames + 3 warm-up.
+- **instancing** — 4 procedural tree variants × 50 instances = 200 trees,
+  1,008 tris per tree (201,600 tris total; 8-sided trunk 48 tris + 240 crossed
+  leaf-card clusters 960 tris), 1280×880, material v2 bark + leaf-card
+  materials, camera eye `(0,3.2,9)` → target `(0,3.4,-22)`. **per-tree mode**
+  issues 400 draw calls (2 per tree: bark + cards) with `opts.model`; **instanced
+  mode** uploads one 20-float record per tree into 4 `InstanceBatch`es and
+  issues 8 draw calls (4 bark + 4 cards). 30 frames + 3 warm-up; GPU ms from
+  `rt.gpu_ms_last()`, wall from `std.perf.now_ns()` around the frame.
+
+Fresh workspace copy (`rsync` of plasma excl. `.git`/`.blood`, fresh `gpu3d/`),
+release build, Apple M4 / macOS 27.2.1 / Blood 0.0.19, 2026-12-26:
+
+### Raw output (v0.12.0, fresh workspace copy)
+
+```
+material studio draws=10 target=1280x880 frames=30 v0.11_lambert_wall_ms=0.4048986 v0.11_lambert_gpu_ms=0.12030416401103139 material_v2_wall_ms=0.6298388666666667 material_v2_gpu_ms=0.3101291658822447 delta_wall_ms=0.22494026666666667 delta_gpu_ms=0.18982500187121332 lambert_fps=2469.75415573183 v2_fps=1587.7076708402562 gate_30fps=true
+instancing trees=200 variants=4 tris_per_tree=1008 total_tris=201600 per_tree_draws=400 instanced_draws=8 target=1280x880 frames=30 per_tree_wall_ms=2.3890472666666667 per_tree_gpu_ms=1.4846777737451096 instanced_wall_ms=1.4816751 instanced_gpu_ms=1.1555000014292698 speedup_gpu=1.2848790756457558 per_tree_fps=418.57690048772304 instanced_fps=674.9117940903509 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+### Reading (v0.12.0)
+
+- Material v2 costs **+0.190 ms GPU / +0.225 ms wall** over the v0.11 Lambert
+  baseline on this 10-draw studio (0.120 → 0.310 ms GPU; 2,470 → 1,588 fps), all
+  far above the 30 fps gate. The extra cost is the normal-map sample, GGX
+  specular, env gradient/Fresnel and translucency terms; draws with neutral
+  defaults stay on the exact v0.11 Lambert branch (byte-identical hashes).
+- Instancing 200 trees (201,600 tris) cuts 400 draws → 8 draws: **1.28× GPU
+  (1.485 → 1.156 ms) and 1.61× wall (2.389 → 1.482 ms; 419 → 675 fps)**. The
+  per-tree mode is draw-call bound; at 4 variants × 50 instances the CPU-side
+  submission overhead is ~0.9 ms/frame. Both modes are well above 30 fps.
+- Parity (tests, 64×64): instanced vs per-instance draws are **0 pixels
+  different** for default Lambert, combined material v2 + per-instance tint,
+  non-uniform scale, `uv_flip`, and instanced vs per-draw shadow map frames;
+  AO depth arrays max abs diff 0.0 (< 1e-4). Thresholds assert ≤ 2 LSB / ≤ 4 px
+  headroom for driver rounding.

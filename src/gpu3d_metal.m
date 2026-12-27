@@ -74,6 +74,12 @@ enum {
     NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *pipelines;
     uint64_t next_id;
     double gpu_ms_last;
+    // v0.12.0 sky environment state (GpuContext.set_env / clear_env / env).
+    float env_zenith[3];
+    float env_horizon[3];
+    float env_ground[3];
+    float env_sun[3];
+    uint32_t env_enabled;
 }
 @end
 
@@ -144,6 +150,17 @@ enum {
 @end
 
 @implementation G3DTextureObj
+@end
+
+// v0.12.0 instance batch: count * 20 floats (mat4 + tint rgb + uv_flip).
+@interface G3DInstObj : NSObject {
+@public
+    id<MTLBuffer> buf;
+    uint32_t count;
+}
+@end
+
+@implementation G3DInstObj
 @end
 
 @interface G3DShadowObj : NSObject {
@@ -320,7 +337,7 @@ static NSString *const kG3DMslSource =
     "    float4 sun_color; // rgb = sun colour * intensity\n"
     "    float4 ambient;   // rgb = ambient colour\n"
     "    float4 emissive;  // rgb = constant additive emissive colour\n"
-    "    float4 params;    // x = emissive map strength, y = alpha (opacity), z/w unused\n"
+    "    float4 params;    // x = emissive map strength, y = alpha (opacity), z = ao strength (slot 82 stamped by bridge), w = pcf_wide\n"
     "    float4 tint;      // rgb = linear albedo multiplier (v0.4.0)\n"
     "    float4 fog_color; // rgb = linear fog colour, a = fog near (v0.4.0)\n"
     "    float4 fog_params;// x = fog far, y = 1 when fog enabled, z = 1 when pre-light (v0.5.0)\n"
@@ -328,6 +345,14 @@ static NSString *const kG3DMslSource =
     "    float4 hemi_ground;// rgb = hemisphere ground irradiance (linear) (v0.5.0)\n"
     "    float4x4 light_view_proj; // world -> light clip (orthographic shadow camera, v0.6.0)\n"
     "    float4 shadow_params;     // x = shadow enabled, y = bias (depth units), z = normal_bias (world), w = slope_bias (depth per unit slope)\n"
+    "    // ---- v0.12.0 material v2 / environment tail (7 float4s, floats 124..152) ----\n"
+    "    float4 env_zenith;   // rgb = zenith radiance, w = env sun_dir.x\n"
+    "    float4 env_horizon;  // rgb = horizon radiance, w = env sun_dir.y\n"
+    "    float4 env_ground;   // rgb = ground radiance, w = env sun_dir.z\n"
+    "    float4 mat_params;   // x = roughness, y = specular, z = metallic, w = translucency\n"
+    "    float4 mat_params2;  // x = normal_strength, y = env_reflect, z = env flags (1 = enabled), w = instanced_tint (1 = apply instance tint)\n"
+    "    float4 mat_params3;  // xyz = world-space camera eye, w = has_normal_map\n"
+    "    float4 mat_params4;  // spare (0)\n"
     "};\n"
     "struct G3DMeshOut {\n"
     "    float4 pos [[position]];\n"
@@ -335,6 +360,7 @@ static NSString *const kG3DMslSource =
     "    float3 wpos;\n"
     "    float2 uv;\n"
     "    float vdist;\n"
+    "    float3 inst_tint; // per-instance linear tint (1,1,1 when not instanced)\n"
     "};\n"
     "vertex G3DMeshOut g3d_mesh_vs(uint vid [[vertex_id]],\n"
     "                              device const float *verts [[buffer(0)]],\n"
@@ -351,7 +377,67 @@ static NSString *const kG3DMslSource =
     "    o.wpos = world.xyz;\n"
     "    o.uv = uv;\n"
     "    o.vdist = length((u.view * world).xyz);\n"
+    "    o.inst_tint = float3(1.0, 1.0, 1.0);\n"
     "    return o;\n"
+    "}\n"
+    "// v0.12.0 instanced path: buffer(3) = count * 20 floats:\n"
+    "// 16-float column-major instance model matrix + tint rgb + uv_flip.\n"
+    "// Normals use the inverse-transpose of the instance 3x3 (cofactor columns\n"
+    "// cross(c1,c2)/det, cross(c2,c0)/det, cross(c0,c1)/det) so non-uniform\n"
+    "// scale/shear are handled; the draw model's normal_mat is applied on top.\n"
+    "vertex G3DMeshOut g3d_mesh_inst_vs(uint vid [[vertex_id]],\n"
+    "                                   uint iid [[instance_id]],\n"
+    "                                   device const float *verts [[buffer(0)]],\n"
+    "                                   constant G3DMeshUniforms &u [[buffer(1)]],\n"
+    "                                   device const float *inst [[buffer(3)]]) {\n"
+    "    uint b = vid * 8u;\n"
+    "    uint ib = iid * 20u;\n"
+    "    float4 ic0 = float4(inst[ib + 0u], inst[ib + 1u], inst[ib + 2u], inst[ib + 3u]);\n"
+    "    float4 ic1 = float4(inst[ib + 4u], inst[ib + 5u], inst[ib + 6u], inst[ib + 7u]);\n"
+    "    float4 ic2 = float4(inst[ib + 8u], inst[ib + 9u], inst[ib + 10u], inst[ib + 11u]);\n"
+    "    float4 ic3 = float4(inst[ib + 12u], inst[ib + 13u], inst[ib + 14u], inst[ib + 15u]);\n"
+    "    float4x4 im = float4x4(ic0, ic1, ic2, ic3);\n"
+    "    float3 c0 = ic0.xyz;\n"
+    "    float3 c1 = ic1.xyz;\n"
+    "    float3 c2 = ic2.xyz;\n"
+    "    float3 r0 = cross(c1, c2);\n"
+    "    float3 r1 = cross(c2, c0);\n"
+    "    float3 r2 = cross(c0, c1);\n"
+    "    float det = dot(c0, r0);\n"
+    "    float inv_det = 1.0 / det;\n"
+    "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
+    "    float3 n = float3(verts[b + 3u], verts[b + 4u], verts[b + 5u]);\n"
+    "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
+    "    float4x4 m = u.model * im;\n"
+    "    float4 world = m * float4(p, 1.0);\n"
+    "    float3 n_inst = (r0 * n.x + r1 * n.y + r2 * n.z) * inv_det;\n"
+    "    float flip = inst[ib + 19u];\n"
+    "    G3DMeshOut o;\n"
+    "    o.pos = u.view_proj * world;\n"
+    "    o.nrm = (u.normal_mat * float4(n_inst, 0.0)).xyz;\n"
+    "    o.wpos = world.xyz;\n"
+    "    o.uv = (flip > 0.5) ? float2(1.0 - uv.x, uv.y) : uv;\n"
+    "    o.vdist = length((u.view * world).xyz);\n"
+    "    o.inst_tint = float3(inst[ib + 16u], inst[ib + 17u], inst[ib + 18u]);\n"
+    "    return o;\n"
+    "}\n"
+    "// v0.12.0 analytic sky gradient: smooth zenith/horizon/ground blend along R.y\n"
+    "// plus a soft sun lobe along the env sun direction (w components).\n"
+    "static inline float3 g3d_env_gradient(float3 d, constant G3DMeshUniforms &u) {\n"
+    "    float t = clamp(d.y, -1.0, 1.0);\n"
+    "    float3 c;\n"
+    "    if (t >= 0.0) {\n"
+    "        c = mix(u.env_horizon.rgb, u.env_zenith.rgb, pow(t, 0.5));\n"
+    "    } else {\n"
+    "        c = mix(u.env_horizon.rgb, u.env_ground.rgb, pow(-t, 0.6));\n"
+    "    }\n"
+    "    float3 sun_e = float3(u.env_zenith.w, u.env_horizon.w, u.env_ground.w);\n"
+    "    float sl = dot(sun_e, sun_e);\n"
+    "    if (sl > 1e-12) {\n"
+    "        float sd = max(dot(d, sun_e * rsqrt(sl)), 0.0);\n"
+    "        c += u.env_zenith.rgb * (pow(sd, 64.0) * 0.5);\n"
+    "    }\n"
+    "    return c;\n"
     "}\n"
     "float g3d_shadow_visibility(float3 wpos, float3 n, constant G3DMeshUniforms &u,\n"
     "                            texture2d<float> shadow_tex, sampler shadow_samp) {\n"
@@ -395,10 +481,9 @@ static NSString *const kG3DMslSource =
     "    }\n"
     "    return lit / 9.0;\n"
     "}\n"
-    "// v0.10.0 alpha-cutout + double-sided mesh material: buffer(2) float4 mf =\n"
-    "// [alpha_test, alpha_cutoff, double_sided, 0]. alpha_test discards fragments\n"
-    "// whose sampled albedo texture alpha (linear/straight) is below alpha_cutoff;\n"
-    "// double_sided negates the shading normal on back-facing fragments.\n"
+    "// v0.12.0 material model v2 (defaults take the exact v0.11 arithmetic path):\n"
+    "// mf = [alpha_test, alpha_cutoff, double_sided, a2c].\n"
+    "// texture(4)/sampler(3) = normal map (linear; RGB = n*0.5+0.5).\n"
     "fragment float4 g3d_mesh_fs(G3DMeshOut in [[stage_in]],\n"
     "                            bool is_front [[front_facing]],\n"
     "                            constant G3DMeshUniforms &u [[buffer(1)]],\n"
@@ -407,12 +492,11 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> emissive_tex [[texture(1)]],\n"
     "                            texture2d<float> shadow_tex [[texture(2)]],\n"
     "                            texture2d<float> ao_tex [[texture(3)]],\n"
+    "                            texture2d<float> normal_tex [[texture(4)]],\n"
     "                            sampler samp [[sampler(0)]],\n"
     "                            sampler shadow_samp [[sampler(1)]],\n"
-    "                            sampler ao_samp [[sampler(2)]]) {\n"
-    "// v0.11.0 alpha-to-coverage: mf.w > 0.5 suppresses the alpha-test discard\n"
-    "// (the pipeline enables alphaToCoverageEnabled and the written alpha\n"
-    "// albedo.a * alpha becomes per-sample coverage).\n"
+    "                            sampler ao_samp [[sampler(2)]],\n"
+    "                            sampler normal_samp [[sampler(3)]]) {\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
     "    if (mf.w < 0.5 && mf.x > 0.5 && albedo.a < mf.y) { discard_fragment(); }\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
@@ -426,47 +510,126 @@ static NSString *const kG3DMslSource =
     "        float ft = clamp((in.vdist - near_d) / denom, 0.0, 1.0);\n"
     "        fogf = smoothstep(0.0, 1.0, ft);\n"
     "    }\n"
-    "    // v0.5.0 pre-light aerial fade (Three.js applyAerialFade order): the\n"
-    "    // haze mixes the sampled albedo before tint/lighting and attenuates\n"
-    "    // emissive by (1 - factor); v0.4.0 post-light mixes the lit colour.\n"
     "    if (has_fog && pre_light) {\n"
     "        albedo.rgb = mix(albedo.rgb, u.fog_color.rgb, fogf);\n"
     "        em *= (1.0 - fogf);\n"
     "    }\n"
     "    albedo.rgb *= u.tint.rgb;\n"
+    "    if (u.mat_params2.w > 0.5) { albedo.rgb *= in.inst_tint; }\n"
     "    float nl2 = dot(in.nrm, in.nrm);\n"
     "    float3 n = in.nrm * rsqrt(max(nl2, 1e-12));\n"
     "    if (mf.z > 0.5 && !is_front) { n = -n; }\n"
     "    float sl2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);\n"
     "    float3 l = u.sun_dir.xyz * rsqrt(max(sl2, 1e-12));\n"
-    "    float ndl = max(dot(n, l), 0.0);\n"
-    "    // v0.6.0: shadow visibility scales ONLY the directional sun term\n"
-    "    // (ambient, hemisphere ambient and emissive are unaffected).\n"
-    "    float sun_vis = 1.0;\n"
-    "    if (u.shadow_params.x > 0.5) {\n"
-    "        sun_vis = g3d_shadow_visibility(in.wpos, n, u, shadow_tex, shadow_samp);\n"
-    "    }\n"
-    "    float3 light = u.ambient.rgb + u.sun_color.rgb * ndl * sun_vis;\n"
-    "    if (u.hemi_sky.a > 0.5) {\n"
-    "        light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
-    "    }\n"
-    "    // v0.8.0 SSAO: scales ONLY the ambient + hemisphere terms (sun and\n"
-    "    // emissive untouched); params.z = strength (0 = off, v0.7 path exact).\n"
-    "    if (u.params.z > 0.0) {\n"
-    "        float2 full = float2(ao_tex.get_width(), ao_tex.get_height());\n"
-    "        float2 uv_ao = in.pos.xy / full;\n"
-    "        float ao = ao_tex.sample(ao_samp, uv_ao).r;\n"
-    "        float aof = mix(1.0, ao, clamp(u.params.z, 0.0, 1.0));\n"
+    "    float alpha = albedo.a * u.params.y;\n"
+    "    float roughness = clamp(u.mat_params.x, 0.0, 1.0);\n"
+    "    float specular = clamp(u.mat_params.y, 0.0, 1.0);\n"
+    "    float metallic = clamp(u.mat_params.z, 0.0, 1.0);\n"
+    "    float translucency = max(u.mat_params.w, 0.0);\n"
+    "    float env_reflect = max(u.mat_params2.y, 0.0);\n"
+    "    bool env_on = u.mat_params2.z > 0.5;\n"
+    "    bool has_nmap = u.mat_params3.w > 0.5 && u.mat_params2.x != 0.0;\n"
+    "    bool mat2 = has_nmap || specular > 0.0 || metallic > 0.0 || (env_reflect > 0.0 && env_on) || translucency > 0.0;\n"
+    "    float3 outc;\n"
+    "    if (!mat2) {\n"
+    "        // exact v0.11 arithmetic path (byte-identical defaults)\n"
+    "        float ndl = max(dot(n, l), 0.0);\n"
+    "        float sun_vis = 1.0;\n"
+    "        if (u.shadow_params.x > 0.5) {\n"
+    "            sun_vis = g3d_shadow_visibility(in.wpos, n, u, shadow_tex, shadow_samp);\n"
+    "        }\n"
+    "        float3 light = u.ambient.rgb + u.sun_color.rgb * ndl * sun_vis;\n"
+    "        if (u.hemi_sky.a > 0.5) {\n"
+    "            light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    "        }\n"
+    "        if (u.params.z > 0.0) {\n"
+    "            float2 full = float2(ao_tex.get_width(), ao_tex.get_height());\n"
+    "            float2 uv_ao = in.pos.xy / full;\n"
+    "            float ao = ao_tex.sample(ao_samp, uv_ao).r;\n"
+    "            float aof = mix(1.0, ao, clamp(u.params.z, 0.0, 1.0));\n"
+    "            float3 amb_light = u.ambient.rgb;\n"
+    "            if (u.hemi_sky.a > 0.5) {\n"
+    "                amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    "            }\n"
+    "            float3 sun_light = u.sun_color.rgb * ndl * sun_vis;\n"
+    "            light = amb_light * aof + sun_light;\n"
+    "        }\n"
+    "        float3 lit = albedo.rgb * light;\n"
+    "        outc = lit + em;\n"
+    "    } else {\n"
+    "        // material v2\n"
+    "        float3 n_shade = n;\n"
+    "        if (has_nmap) {\n"
+    "            // Mikkelsen derivative cotangent frame from world pos + uv.\n"
+    "            float3 dpdx = dfdx(in.wpos);\n"
+    "            float3 dpdy = dfdy(in.wpos);\n"
+    "            float2 duvdx = dfdx(in.uv);\n"
+    "            float2 duvdy = dfdy(in.uv);\n"
+    "            float3 dp2perp = cross(dpdy, n);\n"
+    "            float3 dp1perp = cross(n, dpdx);\n"
+    "            float3 T = dp2perp * duvdx.x + dp1perp * duvdy.x;\n"
+    "            float3 B = dp2perp * duvdx.y + dp1perp * duvdy.y;\n"
+    "            float invmax = rsqrt(max(dot(T, T), dot(B, B)) + 1e-12);\n"
+    "            T *= invmax;\n"
+    "            B *= invmax;\n"
+    "            float3 nm = normal_tex.sample(normal_samp, in.uv).rgb * 2.0 - 1.0;\n"
+    "            nm.xy *= u.mat_params2.x;\n"
+    "            n_shade = normalize(T * nm.x + B * nm.y + n * nm.z);\n"
+    "        }\n"
+    "        float ndl_raw = dot(n_shade, l);\n"
+    "        float wrap = 0.5 * translucency;\n"
+    "        float ndl = max((ndl_raw + wrap) / (1.0 + wrap), 0.0);\n"
+    "        float sun_vis = 1.0;\n"
+    "        if (u.shadow_params.x > 0.5) {\n"
+    "            sun_vis = g3d_shadow_visibility(in.wpos, n_shade, u, shadow_tex, shadow_samp);\n"
+    "        }\n"
     "        float3 amb_light = u.ambient.rgb;\n"
     "        if (u.hemi_sky.a > 0.5) {\n"
-    "            amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    "            amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n_shade.y * 0.5 + 0.5);\n"
     "        }\n"
-    "        float3 sun_light = u.sun_color.rgb * ndl * sun_vis;\n"
-    "        light = amb_light * aof + sun_light;\n"
+    "        if (u.params.z > 0.0) {\n"
+    "            float2 full = float2(ao_tex.get_width(), ao_tex.get_height());\n"
+    "            float2 uv_ao = in.pos.xy / full;\n"
+    "            float ao = ao_tex.sample(ao_samp, uv_ao).r;\n"
+    "            float aof = mix(1.0, ao, clamp(u.params.z, 0.0, 1.0));\n"
+    "            amb_light *= aof;\n"
+    "        }\n"
+    "        float3 sun_term = u.sun_color.rgb * sun_vis;\n"
+    "        float3 diffuse = albedo.rgb * (1.0 - metallic) * (amb_light + sun_term * ndl);\n"
+    "        float3 spec_c = float3(0.0);\n"
+    "        float3 V = normalize(u.mat_params3.xyz - in.wpos);\n"
+    "        float3 F0 = mix(float3(0.04 * specular), albedo.rgb, metallic);\n"
+    "        if (specular > 0.0 && ndl_raw > 0.0) {\n"
+    "            float3 H = normalize(l + V);\n"
+    "            float ndh = max(dot(n_shade, H), 0.0);\n"
+    "            float ndv = max(dot(n_shade, V), 1e-4);\n"
+    "            float vdh = max(dot(V, H), 0.0);\n"
+    "            float a = max(roughness * roughness, 0.002);\n"
+    "            float a2 = a * a;\n"
+    "            float dd = ndh * ndh * (a2 - 1.0) + 1.0;\n"
+    "            float D = a2 / (3.14159265359 * dd * dd);\n"
+    "            float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;\n"
+    "            float G = (ndl_raw / (ndl_raw * (1.0 - k) + k + 1e-5)) * (ndv / (ndv * (1.0 - k) + k));\n"
+    "            float3 F = F0 + (float3(1.0) - F0) * pow(1.0 - vdh, 5.0);\n"
+    "            spec_c = (D * G) * F / (4.0 * ndl_raw * ndv + 1e-4) * ndl_raw * sun_term;\n"
+    "        }\n"
+    "        float3 trans_c = float3(0.0);\n"
+    "        if (translucency > 0.0) {\n"
+    "            float back = max(dot(-n_shade, l), 0.0);\n"
+    "            trans_c = albedo.rgb * sun_term * (back * translucency);\n"
+    "        }\n"
+    "        float3 env_c = float3(0.0);\n"
+    "        if (env_reflect > 0.0 && env_on) {\n"
+    "            float ndv = max(dot(n_shade, V), 0.0);\n"
+    "            float3 R = reflect(-V, n_shade);\n"
+    "            float3 sky = g3d_env_gradient(R, u);\n"
+    "            float3 env_avg = (u.env_zenith.rgb + u.env_horizon.rgb * 2.0 + u.env_ground.rgb) * 0.25;\n"
+    "            sky = mix(sky, env_avg, roughness);\n"
+    "            float3 Fenv = F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(1.0 - ndv, 5.0);\n"
+    "            env_c = sky * Fenv * env_reflect;\n"
+    "        }\n"
+    "        outc = diffuse + spec_c + trans_c + env_c + em;\n"
     "    }\n"
-    "    float3 lit = albedo.rgb * light;\n"
-    "    float alpha = albedo.a * u.params.y;\n"
-    "    float3 outc = lit + em;\n"
     "    if (has_fog && !pre_light) {\n"
     "        outc = mix(outc, u.fog_color.rgb, fogf);\n"
     "    }\n"
@@ -486,6 +649,28 @@ static NSString *const kG3DMslSource =
     "    G3DShadowOut o;\n"
     "    o.pos = u.light_view_proj * world;\n"
     "    o.uv = float2(verts[b + 6u], verts[b + 7u]);\n"
+    "    return o;\n"
+    "}\n"
+    "// v0.12.0 instanced shadow caster vertex: buffer(3) = count * 20 floats.\n"
+    "vertex G3DShadowOut g3d_shadow_inst_vs(uint vid [[vertex_id]],\n"
+    "                                       uint iid [[instance_id]],\n"
+    "                                       device const float *verts [[buffer(0)]],\n"
+    "                                       constant G3DMeshUniforms &u [[buffer(1)]],\n"
+    "                                       device const float *inst [[buffer(3)]]) {\n"
+    "    uint b = vid * 8u;\n"
+    "    uint ib = iid * 20u;\n"
+    "    float4x4 im = float4x4(\n"
+    "        float4(inst[ib + 0u], inst[ib + 1u], inst[ib + 2u], inst[ib + 3u]),\n"
+    "        float4(inst[ib + 4u], inst[ib + 5u], inst[ib + 6u], inst[ib + 7u]),\n"
+    "        float4(inst[ib + 8u], inst[ib + 9u], inst[ib + 10u], inst[ib + 11u]),\n"
+    "        float4(inst[ib + 12u], inst[ib + 13u], inst[ib + 14u], inst[ib + 15u]));\n"
+    "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
+    "    float4 world = (u.model * im) * float4(p, 1.0);\n"
+    "    float flip = inst[ib + 19u];\n"
+    "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
+    "    G3DShadowOut o;\n"
+    "    o.pos = u.light_view_proj * world;\n"
+    "    o.uv = (flip > 0.5) ? float2(1.0 - uv.x, uv.y) : uv;\n"
     "    return o;\n"
     "}\n"
     "// v0.10.0 cutout depth fragment: buffer(2) float4 mf = [alpha_test, cutoff, double_sided, 0].\n"
@@ -647,6 +832,28 @@ static NSString *const kG3DMslSource =
     "    G3DDepthOut o;\n"
     "    o.pos = u.view_proj * (u.model * float4(p, 1.0));\n"
     "    o.uv = float2(verts[b + 6u], verts[b + 7u]);\n"
+    "    return o;\n"
+    "}\n"
+    "// v0.12.0 instanced depth pre-pass vertex: buffer(3) = count * 20 floats.\n"
+    "vertex G3DDepthOut g3d_depth_inst_vs(uint vid [[vertex_id]],\n"
+    "                                     uint iid [[instance_id]],\n"
+    "                                     device const float *verts [[buffer(0)]],\n"
+    "                                     constant G3DDepthU &u [[buffer(1)]],\n"
+    "                                     device const float *inst [[buffer(3)]]) {\n"
+    "    uint b = vid * 8u;\n"
+    "    uint ib = iid * 20u;\n"
+    "    float4x4 im = float4x4(\n"
+    "        float4(inst[ib + 0u], inst[ib + 1u], inst[ib + 2u], inst[ib + 3u]),\n"
+    "        float4(inst[ib + 4u], inst[ib + 5u], inst[ib + 6u], inst[ib + 7u]),\n"
+    "        float4(inst[ib + 8u], inst[ib + 9u], inst[ib + 10u], inst[ib + 11u]),\n"
+    "        float4(inst[ib + 12u], inst[ib + 13u], inst[ib + 14u], inst[ib + 15u]));\n"
+    "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
+    "    float4 world = (u.model * im) * float4(p, 1.0);\n"
+    "    float flip = inst[ib + 19u];\n"
+    "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
+    "    G3DDepthOut o;\n"
+    "    o.pos = u.view_proj * world;\n"
+    "    o.uv = (flip > 0.5) ? float2(1.0 - uv.x, uv.y) : uv;\n"
     "    return o;\n"
     "}\n"
     "// v0.10.0: cutout depth fragment matching the forward alpha test (buffer(2)\n"
@@ -849,23 +1056,24 @@ static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_
 
 static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL blend_alpha,
                                              uint32_t samples, BOOL alpha_test, BOOL double_sided,
-                                             BOOL alpha_to_coverage) {
+                                             BOOL alpha_to_coverage, BOOL instanced) {
     // v0.10.0: the cutout/double-sided flags are part of the cache key so a
     // material never reuses a stale pipeline (the fragment shader also reads
     // them from float4 mf at buffer(2); cull mode is encoder state).
     // v0.11.0: alpha-to-coverage (effective only at samples > 1) joins the key
     // together with the sample count, so 1x/4x and cutoff/A2C variants stay
     // distinct.
+    // v0.12.0: instanced draws select g3d_mesh_inst_vs; the bit joins the key.
     BOOL a2c_eff = alpha_to_coverage && samples > 1u;
-    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u",
+    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u:%d",
                      fmt_kind, blend_alpha ? 1 : 0, alpha_test ? 1 : 0,
-                     double_sided ? 1 : 0, a2c_eff ? 1 : 0, samples];
+                     double_sided ? 1 : 0, a2c_eff ? 1 : 0, samples, instanced ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = g3d_library(c);
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-    pd.vertexFunction = [lib newFunctionWithName:@"g3d_mesh_vs"];
+    pd.vertexFunction = [lib newFunctionWithName:(instanced ? @"g3d_mesh_inst_vs" : @"g3d_mesh_vs")];
     pd.fragmentFunction = [lib newFunctionWithName:@"g3d_mesh_fs"];
     if (!pd.vertexFunction || !pd.fragmentFunction) {
         fprintf(stderr, "gpu3d: mesh shader functions missing\n");
@@ -958,15 +1166,16 @@ static id<MTLRenderPipelineState> g3d_quad4_pso(G3DContextObj *c, uint32_t fmt_k
     return g3d_finish_pso(c, key, pd);
 }
 
-static id<MTLRenderPipelineState> g3d_shadow_pso(G3DContextObj *c, BOOL alpha_test, BOOL double_sided) {
+static id<MTLRenderPipelineState> g3d_shadow_pso(G3DContextObj *c, BOOL alpha_test, BOOL double_sided, BOOL instanced) {
     // v0.10.0: cutout/double-sided shadow variants get their own cache entries.
-    NSString *key = [NSString stringWithFormat:@"shadow:%d:%d", alpha_test ? 1 : 0, double_sided ? 1 : 0];
+    // v0.12.0: instanced shadow casters get their own vertex shader + key.
+    NSString *key = [NSString stringWithFormat:@"shadow:%d:%d:%d", alpha_test ? 1 : 0, double_sided ? 1 : 0, instanced ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = g3d_library(c);
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-    pd.vertexFunction = [lib newFunctionWithName:@"g3d_shadow_vs"];
+    pd.vertexFunction = [lib newFunctionWithName:(instanced ? @"g3d_shadow_inst_vs" : @"g3d_shadow_vs")];
     pd.fragmentFunction = [lib newFunctionWithName:@"g3d_shadow_fs"];
     if (!pd.vertexFunction || !pd.fragmentFunction) {
         fprintf(stderr, "gpu3d: shadow shader functions missing\n");
@@ -1093,16 +1302,17 @@ static id<MTLRenderPipelineState> g3d_ao_apply_pso(G3DContextObj *c) {
 
 // v0.8.0 depth pre-pass pipeline: mesh vertex layout, depth-only, colour writes masked.
 static id<MTLRenderPipelineState> g3d_depth_pso(G3DContextObj *c, uint32_t fmt_kind, uint32_t samples,
-                                               BOOL alpha_test, BOOL double_sided) {
+                                               BOOL alpha_test, BOOL double_sided, BOOL instanced) {
     // v0.10.0: cutout/double-sided depth pre-pass variants join the cache key.
-    NSString *key = [NSString stringWithFormat:@"depth:%u:%u:%d:%d",
-                     fmt_kind, samples, alpha_test ? 1 : 0, double_sided ? 1 : 0];
+    // v0.12.0: instanced depth pre-pass variants join the cache key.
+    NSString *key = [NSString stringWithFormat:@"depth:%u:%u:%d:%d:%d",
+                     fmt_kind, samples, alpha_test ? 1 : 0, double_sided ? 1 : 0, instanced ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = g3d_library(c);
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-    pd.vertexFunction = [lib newFunctionWithName:@"g3d_depth_vs"];
+    pd.vertexFunction = [lib newFunctionWithName:(instanced ? @"g3d_depth_inst_vs" : @"g3d_depth_vs")];
     pd.fragmentFunction = [lib newFunctionWithName:@"g3d_depth_fs"];
     if (!pd.vertexFunction || !pd.fragmentFunction) {
         fprintf(stderr, "gpu3d: depth shader functions missing\n");
@@ -1321,6 +1531,63 @@ int64_t gpu3d_ctx_free(uint64_t ch) {
 double gpu3d_ctx_gpu_ms_last(uint64_t ch) {
     G3DContextObj *c = g3d_ctx_get(ch);
     return c ? c->gpu_ms_last : 0.0;
+}
+
+// v0.12.0: context sky environment state (blood validates too; bridge re-checks
+// finiteness/non-negative colours and normalizes the sun direction).
+int64_t gpu3d_ctx_set_env(uint64_t ch,
+                          float zx, float zy, float zz,
+                          float hx, float hy, float hz,
+                          float gx, float gy, float gz,
+                          float sx, float sy, float sz,
+                          uint64_t enabled) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (enabled == 0u) {
+        memset(c->env_zenith, 0, sizeof(c->env_zenith));
+        memset(c->env_horizon, 0, sizeof(c->env_horizon));
+        memset(c->env_ground, 0, sizeof(c->env_ground));
+        memset(c->env_sun, 0, sizeof(c->env_sun));
+        c->env_enabled = 0u;
+        return G3D_OK;
+    }
+    if (!isfinite(zx) || !isfinite(zy) || !isfinite(zz) ||
+        !isfinite(hx) || !isfinite(hy) || !isfinite(hz) ||
+        !isfinite(gx) || !isfinite(gy) || !isfinite(gz) ||
+        !isfinite(sx) || !isfinite(sy) || !isfinite(sz)) return G3D_E_INPUT;
+    if (zx < 0.0f || zy < 0.0f || zz < 0.0f ||
+        hx < 0.0f || hy < 0.0f || hz < 0.0f ||
+        gx < 0.0f || gy < 0.0f || gz < 0.0f) return G3D_E_INPUT;
+    double l2 = (double)sx * sx + (double)sy * sy + (double)sz * sz;
+    if (l2 > 1e-12) {
+        double inv = 1.0 / sqrt(l2);
+        sx = (float)(sx * inv);
+        sy = (float)(sy * inv);
+        sz = (float)(sz * inv);
+    } else {
+        sx = 0.0f;
+        sy = 0.0f;
+        sz = 0.0f;
+    }
+    c->env_zenith[0] = zx; c->env_zenith[1] = zy; c->env_zenith[2] = zz;
+    c->env_horizon[0] = hx; c->env_horizon[1] = hy; c->env_horizon[2] = hz;
+    c->env_ground[0] = gx; c->env_ground[1] = gy; c->env_ground[2] = gz;
+    c->env_sun[0] = sx; c->env_sun[1] = sy; c->env_sun[2] = sz;
+    c->env_enabled = 1u;
+    return G3D_OK;
+}
+
+// out[0..3] zenith, [3..6] horizon, [6..9] ground, [9..12] sun_dir, [12] enabled.
+int64_t gpu3d_ctx_env_info(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 13u) return G3D_E_INPUT;
+    memcpy(out + 0, c->env_zenith, 3u * sizeof(float));
+    memcpy(out + 3, c->env_horizon, 3u * sizeof(float));
+    memcpy(out + 6, c->env_ground, 3u * sizeof(float));
+    memcpy(out + 9, c->env_sun, 3u * sizeof(float));
+    out[12] = c->env_enabled ? 1.0f : 0.0f;
+    return G3D_OK;
 }
 
 // --- targets -----------------------------------------------------------------------------------
@@ -1767,8 +2034,36 @@ int64_t gpu3d_draw_points(uint64_t ch, uint64_t tid, uint64_t pid, const float *
     return G3D_OK;
 }
 
-int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id, uint64_t emissive_id,
-                        const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
+// v0.12.0 instance batch upload / free (count * 20 floats: mat4 + tint rgb + uv_flip).
+int64_t gpu3d_inst_new(uint64_t ch, const float *data, size_t n_floats, uint64_t count) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!data || count == 0u || count > 1000000u) return G3D_E_INPUT;
+    if ((uint64_t)n_floats != count * 20u) return G3D_E_INPUT;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [c->device newBufferWithBytes:data
+                                                   length:(NSUInteger)(n_floats * sizeof(float))
+                                                  options:MTLResourceStorageModeShared];
+        if (!buf) return G3D_E_ALLOC;
+        G3DInstObj *o = [[G3DInstObj alloc] init];
+        o->buf = buf;
+        o->count = (uint32_t)count;
+        return (int64_t)g3d_obj_put(c, o);
+    }
+}
+
+int64_t gpu3d_inst_free(uint64_t ch, uint64_t iid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, iid);
+    if (![o isKindOfClass:[G3DInstObj class]]) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:iid]];
+    return G3D_OK;
+}
+
+static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
+                                    uint64_t albedo_id, uint64_t emissive_id, uint64_t normal_id,
+                                    const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     int64_t err = G3D_OK;
@@ -1777,8 +2072,14 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 124u) return G3D_E_INPUT;
+    if (!u || u_n < 152u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
+    G3DInstObj *inst = nil;
+    if (inst_id != 0u) {
+        id io = g3d_obj_get(c, inst_id);
+        if (![io isKindOfClass:[G3DInstObj class]]) return G3D_E_HANDLE;
+        inst = (G3DInstObj *)io;
+    }
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
     uint32_t albedo_mip = 0u;
@@ -1821,6 +2122,31 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
         samp = (albedo_wrap || emissive_wrap) ? g3d_sampler_repeat(c) : g3d_sampler(c);
     }
     if (!samp) return G3D_E_ALLOC;
+    // v0.12.0 normal map at texture(4) + its own sampler at sampler(3); a 1x1
+    // white stand-in is bound when no map is given (shader skips the sample
+    // unless mat_params3.w > 0.5 && normal_strength != 0).
+    id<MTLTexture> normal_tex = nil;
+    BOOL normal_wrap = NO;
+    uint32_t normal_mip = 0u;
+    if (normal_id == 0) {
+        normal_tex = g3d_white_tex(c);
+    } else {
+        id no = g3d_obj_get(c, normal_id);
+        if ([no isKindOfClass:[G3DTextureObj class]]) {
+            G3DTextureObj *to = (G3DTextureObj *)no;
+            normal_tex = to->tex;
+            normal_wrap = to->wrap != 0u;
+            normal_mip = to->mip_mode;
+        }
+    }
+    if (!normal_tex) return G3D_E_HANDLE;
+    id<MTLSamplerState> nsamp = nil;
+    if (normal_mip >= 1u) {
+        nsamp = g3d_sampler_mip(c, normal_mip, normal_wrap);
+    } else {
+        nsamp = normal_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    }
+    if (!nsamp) return G3D_E_ALLOC;
     BOOL depth_test = (flags & 2u) != 0;
     BOOL blend_alpha = (flags & 4u) != 0;
     BOOL cull_back = (flags & 1u) != 0;
@@ -1836,11 +2162,13 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     BOOL use_ao = ao_flag && t->ao != nil && t->ao->ao_full != nil
         && t->ao->w == t->w && t->ao->h == t->h && t->ao->strength > 0.0f;
     // v0.8.0: fill the reserved mesh uniform slot params.z (index 82) with the
-    // bound AO strength when enabled; 0.0 keeps the v0.7 AO-off path exact.
-    float uu[124];
-    memcpy(uu, u, 124u * sizeof(float));
+    // bound AO strength when enabled; 0.0 keeps the AO-off path exact.
+    // v0.12.0: the block is 152 floats / 608 bytes (124-float prefix + 7 float4s).
+    float uu[152];
+    memcpy(uu, u, 152u * sizeof(float));
     uu[82] = use_ao ? t->ao->strength : 0.0f;
-    id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples, alpha_test, double_sided, a2c);
+    id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples,
+                                                  alpha_test, double_sided, a2c, inst != nil);
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
     [t->enc setDepthStencilState:g3d_depth_state(c, depth_test)];
@@ -1849,8 +2177,9 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:uu length:496 atIndex:1];
-    [t->enc setFragmentBytes:uu length:496 atIndex:1];
+    [t->enc setVertexBytes:uu length:608 atIndex:1];
+    [t->enc setFragmentBytes:uu length:608 atIndex:1];
+    if (inst) [t->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, a2c ? 1.0f : 0.0f };
     [t->enc setFragmentBytes:mf length:16 atIndex:2];
     [t->enc setFragmentTexture:albedo atIndex:0];
@@ -1870,12 +2199,32 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     id<MTLSamplerState> aosamp = g3d_sampler(c);
     if (!aosamp) return G3D_E_ALLOC;
     [t->enc setFragmentTexture:ao_tex atIndex:3];
+    [t->enc setFragmentTexture:normal_tex atIndex:4];
     [t->enc setFragmentSamplerState:samp atIndex:0];
     [t->enc setFragmentSamplerState:ssamp atIndex:1];
     [t->enc setFragmentSamplerState:aosamp atIndex:2];
-    [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
-                        indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    [t->enc setFragmentSamplerState:nsamp atIndex:3];
+    if (inst) {
+        [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                            indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0
+                           instanceCount:inst->count];
+    } else {
+        [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                            indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    }
     return G3D_OK;
+}
+
+int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id, uint64_t emissive_id,
+                        uint64_t normal_id, const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
+    return g3d_draw_mesh_common(ch, tid, mid, 0u, albedo_id, emissive_id, normal_id, u, u_n, flags, alpha_cutoff);
+}
+
+int64_t gpu3d_draw_mesh_inst(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
+                             uint64_t albedo_id, uint64_t emissive_id, uint64_t normal_id,
+                             const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
+    if (inst_id == 0u) return G3D_E_INPUT;
+    return g3d_draw_mesh_common(ch, tid, mid, inst_id, albedo_id, emissive_id, normal_id, u, u_n, flags, alpha_cutoff);
 }
 
 int64_t gpu3d_draw_quad(uint64_t ch, uint64_t tid, uint64_t texid, const float *t, size_t t_n,
@@ -2040,8 +2389,9 @@ int64_t gpu3d_shadow_begin(uint64_t ch, uint64_t sid) {
     }
 }
 
-int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t albedo_id,
-                          const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
+static int64_t g3d_shadow_draw_common(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t inst_id,
+                                      uint64_t albedo_id, const float *u, size_t u_n,
+                                      uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     id so = g3d_obj_get(c, sid);
@@ -2051,8 +2401,14 @@ int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t albe
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 124u) return G3D_E_INPUT;
+    if (!u || u_n < 152u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
+    G3DInstObj *inst = nil;
+    if (inst_id != 0u) {
+        id io = g3d_obj_get(c, inst_id);
+        if (![io isKindOfClass:[G3DInstObj class]]) return G3D_E_HANDLE;
+        inst = (G3DInstObj *)io;
+    }
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
     uint32_t albedo_mip = 0u;
@@ -2079,7 +2435,7 @@ int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t albe
     BOOL double_sided = (flags & 32u) != 0;
     // v0.11.0: the shadow depth pass keeps the binary alpha_test cutoff; the
     // alpha_to_coverage flag is not forwarded here (no A2C in shadow depth).
-    id<MTLRenderPipelineState> pso = g3d_shadow_pso(c, alpha_test, double_sided);
+    id<MTLRenderPipelineState> pso = g3d_shadow_pso(c, alpha_test, double_sided, inst != nil);
     if (!pso) return G3D_E_PIPELINE;
     [s->enc setRenderPipelineState:pso];
     [s->enc setDepthStencilState:g3d_depth_state(c, YES)];
@@ -2087,14 +2443,32 @@ int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t albe
     [s->enc setCullMode:(double_sided || !cull) ? MTLCullModeNone : MTLCullModeBack];
     [s->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [s->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [s->enc setVertexBytes:u length:496 atIndex:1];
+    [s->enc setVertexBytes:u length:608 atIndex:1];
+    if (inst) [s->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
     [s->enc setFragmentBytes:mf length:16 atIndex:2];
     [s->enc setFragmentTexture:albedo atIndex:0];
     [s->enc setFragmentSamplerState:samp atIndex:0];
-    [s->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
-                        indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    if (inst) {
+        [s->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                            indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0
+                           instanceCount:inst->count];
+    } else {
+        [s->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                            indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    }
     return G3D_OK;
+}
+
+int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t albedo_id,
+                          const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
+    return g3d_shadow_draw_common(ch, sid, mid, 0u, albedo_id, u, u_n, flags, alpha_cutoff);
+}
+
+int64_t gpu3d_shadow_draw_inst(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t inst_id, uint64_t albedo_id,
+                               const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
+    if (inst_id == 0u) return G3D_E_INPUT;
+    return g3d_shadow_draw_common(ch, sid, mid, inst_id, albedo_id, u, u_n, flags, alpha_cutoff);
 }
 
 int64_t gpu3d_shadow_end(uint64_t ch, uint64_t sid) {
@@ -2480,9 +2854,9 @@ int64_t gpu3d_post_process(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t
 // Depth-only mesh draw into the open frame's depth buffer (colour writes masked).
 // v0.10.0: optional alpha-cutout discard and double-sided (no cull) depth writes,
 // sharing MeshOpts.alpha_cutoff and the albedo texture with the forward pass.
-int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id,
-                              const float *model, size_t model_n,
-                              const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
+static int64_t g3d_draw_mesh_depth_common(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
+                                          uint64_t albedo_id, const float *model, size_t model_n,
+                                          const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     int64_t err = G3D_OK;
@@ -2493,6 +2867,12 @@ int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t 
     G3DMeshObj *m = (G3DMeshObj *)mo;
     if (!model || model_n < 16u || !vp || vp_n < 16u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
+    G3DInstObj *inst = nil;
+    if (inst_id != 0u) {
+        id io = g3d_obj_get(c, inst_id);
+        if (![io isKindOfClass:[G3DInstObj class]]) return G3D_E_HANDLE;
+        inst = (G3DInstObj *)io;
+    }
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
     uint32_t albedo_mip = 0u;
@@ -2518,7 +2898,7 @@ int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t 
     BOOL double_sided = (flags & 32u) != 0;
     // v0.11.0: the AO depth pre-pass keeps the binary alpha_test cutoff; the
     // alpha_to_coverage flag is not forwarded here.
-    id<MTLRenderPipelineState> pso = g3d_depth_pso(c, t->fmt_kind, t->samples, alpha_test, double_sided);
+    id<MTLRenderPipelineState> pso = g3d_depth_pso(c, t->fmt_kind, t->samples, alpha_test, double_sided, inst != nil);
     if (!pso) return G3D_E_PIPELINE;
     float du[32];
     memcpy(du, model, 16u * sizeof(float));
@@ -2529,13 +2909,33 @@ int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t 
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
     [t->enc setVertexBytes:du length:128 atIndex:1];
+    if (inst) [t->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
     [t->enc setFragmentBytes:mf length:16 atIndex:2];
     [t->enc setFragmentTexture:albedo atIndex:0];
     [t->enc setFragmentSamplerState:samp atIndex:0];
-    [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
-                        indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    if (inst) {
+        [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                            indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0
+                           instanceCount:inst->count];
+    } else {
+        [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                            indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+    }
     return G3D_OK;
+}
+
+int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id,
+                              const float *model, size_t model_n,
+                              const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
+    return g3d_draw_mesh_depth_common(ch, tid, mid, 0u, albedo_id, model, model_n, vp, vp_n, flags, alpha_cutoff);
+}
+
+int64_t gpu3d_draw_mesh_depth_inst(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
+                                   uint64_t albedo_id, const float *model, size_t model_n,
+                                   const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
+    if (inst_id == 0u) return G3D_E_INPUT;
+    return g3d_draw_mesh_depth_common(ch, tid, mid, inst_id, albedo_id, model, model_n, vp, vp_n, flags, alpha_cutoff);
 }
 
 static id<MTLTexture> g3d_ao_tex(G3DContextObj *c, uint64_t w, uint64_t h) {

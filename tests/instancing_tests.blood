@@ -1,0 +1,736 @@
+/// v0.12.0 instancing tests: InstanceBatch builder/upload/validation,
+/// per-draw vs instanced parity (default, material v2 combined, non-uniform
+/// scale), uv_flip + per-instance tint, instanced shadow depth pass parity and
+/// instanced AO depth pre-pass parity.
+namespace gpu3d
+
+priv fn inst_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn inst_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn inst_cam_z(dist: f32, fov: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        fov,
+        0.1,
+        100.0,
+    )
+}
+
+/// Quad in z = z, normal +Z, UV 0..1 (`flip_uv` mirrors u -> 1-u in the mesh).
+priv fn inst_plane(ctx: GpuContext, z: f32, half: f32, flip_uv: bool) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let u0: f32 = if flip_uv { 1.0 } else { 0.0 }
+    let u1: f32 = if flip_uv { 0.0 } else { 1.0 }
+    uv.push(u0)
+    uv.push(0.0)
+    uv.push(u0)
+    uv.push(1.0)
+    uv.push(u1)
+    uv.push(0.0)
+    uv.push(u1)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Horizontal quad (normal +Y) at height y, UV 0..1, front CCW seen from above.
+priv fn inst_hquad(ctx: GpuContext, y: f32, hx: f32, hz: f32, flip_uv: bool) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-hx)
+    pos.push(y)
+    pos.push(-hz)
+    pos.push(-hx)
+    pos.push(y)
+    pos.push(hz)
+    pos.push(hx)
+    pos.push(y)
+    pos.push(-hz)
+    pos.push(hx)
+    pos.push(y)
+    pos.push(hz)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    let u0: f32 = if flip_uv { 1.0 } else { 0.0 }
+    let u1: f32 = if flip_uv { 0.0 } else { 1.0 }
+    uv.push(u0)
+    uv.push(0.0)
+    uv.push(u0)
+    uv.push(1.0)
+    uv.push(u1)
+    uv.push(0.0)
+    uv.push(u1)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Ground quad in the y = 0 plane, normal +Y.
+priv fn inst_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    inst_hquad(ctx, 0.0, half, half, false)?
+}
+
+priv fn inst_pattern4() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(64u64)
+    for j in 0..4u64 {
+        for i in 0..4u64 {
+            v.push((40u64 + 50u64 * i + 7u64 * j).to_u8())
+            v.push((30u64 + 11u64 * i + 55u64 * j).to_u8())
+            v.push((25u64 + 9u64 * i + 17u64 * j).to_u8())
+            v.push(255u8)
+        }
+    }
+    v
+}
+
+/// 4x4 cutout texture: opaque/cutout checker alpha with distinct RGB per texel.
+priv fn inst_cutout_tex() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(64u64)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            v.push((60u64 + 45u64 * x + 9u64 * y).to_u8())
+            v.push((40u64 + 13u64 * x + 50u64 * y).to_u8())
+            v.push((30u64 + 7u64 * x + 21u64 * y).to_u8())
+            let a: u8 = if (x + y) % 2u64 == 0u64 { 255u8 } else { 0u8 }
+            v.push(a)
+        }
+    }
+    v
+}
+
+/// 4x4 linear normal map with a diagonal tilt (distinct on all texels).
+priv fn inst_normal_tex() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(64u64)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let sx: f32 = if x < 2u64 { -0.45 } else { 0.45 }
+            let sy: f32 = if y < 2u64 { -0.35 } else { 0.35 }
+            let nz = std.f32.sqrt(1.0 - sx * sx - sy * sy)
+            v.push(((sx * 0.5 + 0.5) * 255.0 + 0.5).to_u8())
+            v.push(((sy * 0.5 + 0.5) * 255.0 + 0.5).to_u8())
+            v.push(((nz * 0.5 + 0.5) * 255.0 + 0.5).to_u8())
+            v.push(255u8)
+        }
+    }
+    v
+}
+
+/// Diff statistics between two same-size images: (max channel diff, pixels
+/// with any diff > 0, pixels with any diff > 1, pixels with any diff > 3).
+priv fn inst_diff(a: png.Image, b: png.Image) -> (u64, u64, u64, u64) {
+    let maxd = 0u64
+    let n0 = 0u64
+    let n1 = 0u64
+    let n3 = 0u64
+    let y = 0u64
+    while y < a.h {
+        let x = 0u64
+        while x < a.w {
+            let pa = inst_px(a, x, y)
+            let pb = inst_px(b, x, y)
+            let d0 = inst_adiff(pa[0], pb[0])
+            let d1 = inst_adiff(pa[1], pb[1])
+            let d2 = inst_adiff(pa[2], pb[2])
+            let d3 = inst_adiff(pa[3], pb[3])
+            let d = d0
+            if d1 > d { d = d1 }
+            if d2 > d { d = d2 }
+            if d3 > d { d = d3 }
+            if d > maxd { maxd = d }
+            if d > 0u64 { n0 += 1u64 }
+            if d > 1u64 { n1 += 1u64 }
+            if d > 3u64 { n3 += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (maxd, n0, n1, n3)
+}
+
+priv fn inst_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Transform: T(x,y,z) * R_y(yaw) * S(sx,sy,sz).
+priv fn inst_xform(x: f64, y: f64, z: f64, yaw: f32, sx: f64, sy: f64, sz: f64) -> geom.Mat4 {
+    let t = geom.Mat4.translation(geom.Vec3.new(x, y, z))
+    let r = geom.Mat4.rotation_y(yaw)
+    let s = geom.Mat4.scale(geom.Vec3.new(sx, sy, sz))
+    geom.Mat4.mul(geom.Mat4.mul(t, r), s)
+}
+
+priv fn inst_light_vp(sun_dir: geom.Vec3, focus: geom.Vec3, half: f32, dist: f64, near: f32, far: f32) -> geom.Mat4 {
+    let d = sun_dir.normalize()
+    let eye = focus.add(d.scale(dist))
+    let up = if std.f64.abs(d.y) > 0.99 { geom.Vec3.new(0.0, 0.0, -1.0) } else { geom.Vec3.new(0.0, 1.0, 0.0) }
+    geom.Mat4.mul(ortho_projection(half, half, near, far), geom.Mat4.look_at(eye, focus, up))
+}
+
+priv fn inst_px_at_world(img: png.Image, cam: Camera, x: f64, y: f64, z: f64) -> [u8; 4] {
+    let aspect = img.w.to_f32() / img.h.to_f32()
+    let p = cam.project(aspect, img.w.to_f32(), img.h.to_f32(), geom.Vec3.new(x, y, z))
+    match p {
+        .Some(pp) => {
+            let fx = std.f64.floor(pp.0.to_f64())
+            let fy = std.f64.floor(pp.1.to_f64())
+            let cx = if fx < 0.0 { 0u64 } else if fx >= img.w.to_f64() { img.w - 1u64 } else { fx.to_u64() }
+            let cy = if fy < 0.0 { 0u64 } else if fy >= img.h.to_f64() { img.h - 1u64 } else { fy.to_u64() }
+            inst_px(img, cx, cy)
+        }
+        .None => {
+            assert false
+            [0u8; 4]
+        }
+    }
+}
+
+test "instanced draws match per-instance draws (default, material v2 combined, non-uniform scale)" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        ctx.set_env([0.35, 0.55, 0.9], [0.85, 0.5, 0.28], [0.08, 0.07, 0.06], [0.4, 0.7, 0.5])?
+        let rt = ctx.target(64u64, 64u64)?
+        let cam = inst_cam_z(5.0, 0.9)
+        let mesh = inst_plane(ctx, 0.0, 1.0, false)?
+        let mesh_flip = inst_plane(ctx, 0.0, 1.0, true)?
+        let p4 = inst_pattern4()
+        let albedo = ctx.texture(p4.view_of(), 4u64, 4u64, true)?
+        let cut = ctx.texture(inst_cutout_tex().view_of(), 4u64, 4u64, true)?
+        let ntex = ctx.texture(inst_normal_tex().view_of(), 4u64, 4u64, false)?
+
+        let xf: [geom.Mat4; 4] = [
+            inst_xform(-0.55, 0.5, 0.0, 0.35, 0.42, 0.42, 0.42),
+            inst_xform(0.55, 0.5, 0.0, -0.5, 0.42, 0.42, 0.42),
+            inst_xform(-0.55, -0.55, 0.05, 0.8, 0.4, 0.4, 0.4),
+            inst_xform(0.55, -0.55, -0.05, -0.25, 0.45, 0.45, 0.45),
+        ]
+        let tints: [[f32; 3]; 4] = [
+            [1.0, 1.0, 1.0],
+            [0.9, 0.8, 0.7],
+            [0.7, 0.85, 1.0],
+            [1.0, 0.7, 0.6],
+        ]
+
+        // ---- (a) default Lambert scene ----
+        let def_o = MeshOpts.default()
+        def_o.albedo = .Some(albedo)
+        def_o.sun_dir = geom.Vec3.new(0.3, 0.5, 0.8)
+        def_o.sun_color = [1.0, 0.95, 0.9]
+        def_o.ambient = [0.1, 0.1, 0.12]
+        def_o.hemi = .Some(Hemi.new([0.25, 0.28, 0.32], [0.07, 0.07, 0.08]))
+        def_o.receive_shadow = false
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        for k in 0..4u64 {
+            let op = def_o.clone()
+            op.model = xf[k]
+            rt.draw_mesh(mesh, cam, op)?
+        }
+        rt.end_frame()?
+        let img_def_ref = rt.readback_rgba8()?
+
+        let bdef = instance_batch_new()
+        for k in 0..4u64 {
+            instance_batch_add(mut bdef, xf[k], [1.0, 1.0, 1.0], false)
+        }
+        let batch_def = ctx.instance_batch(bdef.view_of())?
+        assert batch_def.count == 4u64
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch_def, def_o)?
+        rt.end_frame()?
+        let img_def_inst = rt.readback_rgba8()?
+        let (dm, d0, d1, d3) = inst_diff(img_def_ref, img_def_inst)
+        inst_out("INST parity default max=${dm} gt0=${d0} gt1=${d1} gt3=${d3}\n")
+        assert dm <= 2u64
+        assert d3 == 0u64
+        // Determinism.
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch_def, def_o)?
+        rt.end_frame()?
+        let img_def_inst2 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_def_inst2.rgba) == std.hash.fnv1a(img_def_inst.rgba)
+
+        // ---- (b) material v2 combined: cutout + normal + spec + env + trans + tint ----
+        let mat_o = MeshOpts.default()
+        mat_o.albedo = .Some(cut)
+        mat_o.alpha_test = true
+        mat_o.alpha_cutoff = 0.5
+        mat_o.double_sided = true
+        mat_o.cull_back = false
+        mat_o.sun_dir = geom.Vec3.new(0.35, 0.45, 0.82)
+        mat_o.sun_color = [1.2, 1.1, 1.0]
+        mat_o.ambient = [0.08, 0.09, 0.12]
+        mat_o.hemi = .Some(Hemi.new([0.2, 0.24, 0.3], [0.06, 0.06, 0.05]))
+        mat_o.normal_texture = .Some(ntex)
+        mat_o.normal_strength = 1.2
+        mat_o.roughness = 0.42
+        mat_o.specular = 0.8
+        mat_o.metallic = 0.15
+        mat_o.env_reflect = 0.6
+        mat_o.translucency = 0.35
+        mat_o.receive_shadow = false
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        for k in 0..4u64 {
+            let op = mat_o.clone()
+            op.model = xf[k]
+            op.tint = tints[k]
+            rt.draw_mesh(mesh, cam, op)?
+        }
+        rt.end_frame()?
+        let img_mat_ref = rt.readback_rgba8()?
+        let bmat = instance_batch_new()
+        for k in 0..4u64 {
+            instance_batch_add(mut bmat, xf[k], tints[k], false)
+        }
+        let batch_mat = ctx.instance_batch(bmat.view_of())?
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch_mat, mat_o)?
+        rt.end_frame()?
+        let img_mat_inst = rt.readback_rgba8()?
+        let (mm, m0, m1, m3) = inst_diff(img_mat_ref, img_mat_inst)
+        inst_out("INST parity material max=${mm} gt0=${m0} gt1=${m1} gt3=${m3}\n")
+        assert mm <= 2u64
+        assert m3 == 0u64
+
+        // ---- (c) non-uniform scale instance matrix (normal inverse-transpose) ----
+        let nm_draw = MeshOpts.default()
+        nm_draw.sun_dir = geom.Vec3.new(0.4, 0.3, 0.85)
+        nm_draw.sun_color = [1.0, 1.0, 1.0]
+        nm_draw.ambient = [0.1, 0.1, 0.1]
+        nm_draw.albedo = .Some(albedo)
+        nm_draw.normal_texture = .Some(ntex)
+        nm_draw.normal_strength = 1.3
+        nm_draw.roughness = 0.5
+        nm_draw.specular = 0.6
+        nm_draw.receive_shadow = false
+        let xfn = inst_xform(0.1, 0.0, 0.0, 0.4, 1.35, 0.6, 1.0)
+        let onp = nm_draw.clone()
+        onp.model = xfn
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, onp)?
+        rt.end_frame()?
+        let img_nu_ref = rt.readback_rgba8()?
+        let bnu = instance_batch_new()
+        instance_batch_add(mut bnu, xfn, [1.0, 1.0, 1.0], false)
+        let batch_nu = ctx.instance_batch(bnu.view_of())?
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch_nu, nm_draw)?
+        rt.end_frame()?
+        let img_nu_inst = rt.readback_rgba8()?
+        let (um, u0, u1, u3) = inst_diff(img_nu_ref, img_nu_inst)
+        inst_out("INST parity nonuniform max=${um} gt0=${u0} gt1=${u1} gt3=${u3}\n")
+        assert um <= 2u64
+        assert u3 == 0u64
+
+        // ---- (d) uv_flip instance equals a CPU u-mirrored mesh ----
+        let flip_o = MeshOpts.default()
+        flip_o.albedo = .Some(albedo)
+        flip_o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        flip_o.sun_color = [1.0, 1.0, 1.0]
+        flip_o.ambient = [0.0, 0.0, 0.0]
+        flip_o.receive_shadow = false
+        let bf = instance_batch_new()
+        instance_batch_add(mut bf, geom.Mat4.identity(), [1.0, 1.0, 1.0], true)
+        let batch_f = ctx.instance_batch(bf.view_of())?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch_f, flip_o)?
+        rt.end_frame()?
+        let img_uvflip = rt.readback_rgba8()?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh_flip, cam, flip_o)?
+        rt.end_frame()?
+        let img_uvref = rt.readback_rgba8()?
+        let (fm, f0, f1, f3) = inst_diff(img_uvflip, img_uvref)
+        inst_out("INST uvflip parity max=${fm} gt0=${f0} gt1=${f1} gt3=${f3}\n")
+        assert fm <= 2u64
+        assert f3 == 0u64
+        let bn = instance_batch_new()
+        instance_batch_add(mut bn, geom.Mat4.identity(), [1.0, 1.0, 1.0], false)
+        let batch_n = ctx.instance_batch(bn.view_of())?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch_n, flip_o)?
+        rt.end_frame()?
+        let img_uvno = rt.readback_rgba8()?
+        let (gm, g0, g1, g3) = inst_diff(img_uvflip, img_uvno)
+        inst_out("INST uvflip vs noflip max=${gm} gt0=${g0}\n")
+        assert gm > 50u64
+
+        // ---- (e) per-instance tint matches per-draw opts.tint ----
+        let to = MeshOpts.default()
+        to.albedo = .Some(albedo)
+        to.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        to.sun_color = [1.0, 1.0, 1.0]
+        to.ambient = [0.0, 0.0, 0.0]
+        to.receive_shadow = false
+        let tint: [f32; 3] = [0.35, 0.7, 1.0]
+        let op = to.clone()
+        op.tint = tint
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, op)?
+        rt.end_frame()?
+        let img_t_ref = rt.readback_rgba8()?
+        let bt = instance_batch_new()
+        instance_batch_add(mut bt, geom.Mat4.identity(), tint, false)
+        let batch_t = ctx.instance_batch(bt.view_of())?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch_t, to)?
+        rt.end_frame()?
+        let img_t_inst = rt.readback_rgba8()?
+        let (tm, t0, t1, t3) = inst_diff(img_t_ref, img_t_inst)
+        inst_out("INST tint parity max=${tm} gt0=${t0} gt1=${t1} gt3=${t3}\n")
+        assert tm <= 2u64
+        assert t3 == 0u64
+
+        batch_def.release(ctx)?
+        batch_mat.release(ctx)?
+        batch_nu.release(ctx)?
+        batch_f.release(ctx)?
+        batch_n.release(ctx)?
+        batch_t.release(ctx)?
+        mesh.release(ctx)?
+        mesh_flip.release(ctx)?
+        albedo.release(ctx)?
+        cut.release(ctx)?
+        ntex.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "instanced shadow depth pass matches per-instance shadow casters and cast_shadow gates both" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 3.0, 5.0),
+            geom.Vec3.new(0.0, 0.4, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            0.9,
+            0.1,
+            60.0,
+        )
+        let ground = inst_ground(ctx, 6.0)?
+        let caster = inst_hquad(ctx, 0.8, 0.55, 0.4, false)?
+        let opaque = ctx.texture(inst_pattern4().view_of(), 4u64, 4u64, true)?
+        let sun_up = geom.Vec3.new(0.0, 1.0, 0.0)
+        let cfg = ShadowConfig {
+            light_view_proj: inst_light_vp(sun_up, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+            map_size: 128u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0,
+            pcf: .Normal,
+        }
+        let sm = ctx.shadow_map(cfg)?
+        rt.set_shadow(.Some(sm))?
+
+        let xf0 = inst_xform(-0.8, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+        let xf1 = inst_xform(0.8, 0.0, 0.1, 0.0, 1.0, 1.0, 1.0)
+        let batch_d = instance_batch_new()
+        instance_batch_add(mut batch_d, xf0, [1.0, 1.0, 1.0], false)
+        instance_batch_add(mut batch_d, xf1, [1.0, 1.0, 1.0], false)
+        let batch = ctx.instance_batch(batch_d.view_of())?
+
+        let cast_o = MeshOpts.default()
+        cast_o.cast_shadow = true
+        cast_o.albedo = .Some(opaque)
+        cast_o.double_sided = true
+        cast_o.cull_back = false
+
+        // Per-draw shadow pass.
+        sm.begin(ctx)?
+        for k in 0..2u64 {
+            let op = cast_o.clone()
+            op.model = if k == 0u64 { xf0 } else { xf1 }
+            sm.draw_mesh(ctx, caster, op)?
+        }
+        sm.end(ctx)?
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        let g_r = MeshOpts.default()
+        g_r.sun_dir = sun_up
+        g_r.sun_color = [1.0, 1.0, 1.0]
+        g_r.ambient = [0.05, 0.05, 0.05]
+        g_r.receive_shadow = true
+        rt.draw_mesh(ground, cam, g_r)?
+        rt.end_frame()?
+        let img_ref = rt.readback_rgba8()?
+
+        // Instanced shadow pass.
+        sm.begin(ctx)?
+        sm.draw_mesh_instanced(ctx, caster, batch, cast_o)?
+        sm.end(ctx)?
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh(ground, cam, g_r)?
+        rt.end_frame()?
+        let img_inst = rt.readback_rgba8()?
+        let (dm, d0, d1, d3) = inst_diff(img_ref, img_inst)
+        inst_out("INST shadow parity max=${dm} gt0=${d0} gt1=${d1} gt3=${d3}\n")
+        assert dm <= 2u64
+        assert d3 == 0u64
+
+        // Shadow actually present under each caster (pixel at world x=-0.8 and +0.8, y=0, z=0).
+        let p_left = inst_px_at_world(img_inst, cam, -0.8, 0.0, 0.0)
+        let p_right = inst_px_at_world(img_inst, cam, 0.8, 0.0, 0.1)
+        let p_away = inst_px_at_world(img_inst, cam, 2.4, 0.0, 0.0)
+        assert p_left[0] < 100u8 && p_right[0] < 100u8
+        assert p_away[0] > 200u8
+        let l_img = inst_px_at_world(img_ref, cam, -0.8, 0.0, 0.0)
+        let r_img = inst_px_at_world(img_ref, cam, 0.8, 0.0, 0.1)
+        assert inst_adiff(l_img[0], p_left[0]) <= 2u64
+        assert inst_adiff(r_img[0], p_right[0]) <= 2u64
+
+        // cast_shadow=false skips both variants: shadow map stays clear -> full sun.
+        let cast_off = cast_o.clone()
+        cast_off.cast_shadow = false
+        sm.begin(ctx)?
+        sm.draw_mesh_instanced(ctx, caster, batch, cast_off)?
+        sm.end(ctx)?
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh(ground, cam, g_r)?
+        rt.end_frame()?
+        let img_noshadow = rt.readback_rgba8()?
+        let p_left_lit = inst_px_at_world(img_noshadow, cam, -0.8, 0.0, 0.0)
+        assert p_left_lit[0] > 200u8
+        // Same gate on the non-instanced path.
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, caster, cast_off)?
+        sm.end(ctx)?
+        rt.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+        rt.draw_mesh(ground, cam, g_r)?
+        rt.end_frame()?
+        let img_noshadow2 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_noshadow.rgba) == std.hash.fnv1a(img_noshadow2.rgba)
+
+        rt.set_shadow(.None)?
+        sm.release(ctx)?
+        ground.release(ctx)?
+        caster.release(ctx)?
+        opaque.release(ctx)?
+        batch.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "instanced AO depth pre-pass matches per-instance depth pre-pass" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let opts = TargetOpts.new(16u64, 16u64)
+        opts.depth_readable = true
+        let rt = ctx.target_opts(opts)?
+        let cam = inst_cam_z(2.0, std.f32.PI / 2.0)
+        let front = inst_plane(ctx, 0.0, 2.0, false)?
+        let back = inst_plane(ctx, -1.0, 2.0, false)?
+        let xf0 = inst_xform(-0.7, 0.0, 0.0, 0.0, 0.6, 0.6, 1.0)
+        let xf1 = inst_xform(0.7, 0.0, 0.0, 0.0, 0.6, 0.6, 1.0)
+        let o = MeshOpts.default()
+        o.cull_back = false
+
+        // Per-draw depth pre-pass.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let o0 = o.clone()
+        o0.model = xf0
+        rt.draw_mesh_depth(front, cam, o0)?
+        let o1 = o.clone()
+        o1.model = xf1
+        rt.draw_mesh_depth(back, cam, o1)?
+        rt.end_frame()?
+        let d_ref = rt.readback_depth_f32()?
+
+        // Instanced depth pre-pass: front and back meshes with matching batches.
+        let bf = instance_batch_new()
+        instance_batch_add(mut bf, xf0, [1.0, 1.0, 1.0], false)
+        let batch_f = ctx.instance_batch(bf.view_of())?
+        let bb = instance_batch_new()
+        instance_batch_add(mut bb, xf1, [1.0, 1.0, 1.0], false)
+        let batch_b = ctx.instance_batch(bb.view_of())?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth_instanced(front, cam, batch_f, o)?
+        rt.draw_mesh_depth_instanced(back, cam, batch_b, o)?
+        rt.end_frame()?
+        let d_inst = rt.readback_depth_f32()?
+
+        let maxd = 0.0
+        let ndiff = 0u64
+        for i in 0..(16u64 * 16u64) {
+            let d = d_ref[i] - d_inst[i]
+            let ad = if d < 0.0 { -d } else { d }
+            if ad > maxd { maxd = ad }
+            if ad > 1.0e-4 { ndiff += 1u64 }
+        }
+        inst_out("INST ao depth parity max_abs=${maxd} ndiff_gt1e-4=${ndiff}\n")
+        assert maxd < 5.0e-3
+        assert ndiff <= 4u64
+
+        // Foreground instance writes near depth, background writes farther depth.
+        let d_fg = d_ref[8u64 * 16u64 + 4u64]
+        let d_bg = d_ref[8u64 * 16u64 + 12u64]
+        assert d_fg < 0.999 && d_bg < 0.999 && d_fg < d_bg
+
+        // The AO compute pass accepts the instanced pre-pass depth and the
+        // forward instanced draw samples the resolved AO texture.
+        let pass = ctx.ao_pass()?
+        pass.compute(rt, cam, Ao.new())?
+        let fwd = MeshOpts.default()
+        fwd.ao = true
+        fwd.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        fwd.sun_color = [0.0, 0.0, 0.0]
+        fwd.ambient = [0.4, 0.4, 0.4]
+        fwd.albedo = .None
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_instanced(front, cam, batch_f, fwd)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        assert img.w == 16u64 && img.h == 16u64
+
+        pass.release(ctx)?
+        batch_f.release(ctx)?
+        batch_b.release(ctx)?
+        front.release(ctx)?
+        back.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "instanced draw validation, handle lifecycle and error typing" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let cam = inst_cam_z(2.0, std.f32.PI / 2.0)
+        let mesh = inst_plane(ctx, 0.0, 2.0, false)?
+        let b = instance_batch_new()
+        instance_batch_add(mut b, geom.Mat4.translation(geom.Vec3.new(0.2, 0.0, 0.0)), [1.0, 1.0, 1.0], false)
+        let batch = ctx.instance_batch(b.view_of())?
+        assert batch.count == 1u64
+
+        // Singular parent model fails BadInput on both instanced draw paths.
+        let singular = geom.Mat4.scale(geom.Vec3.new(1.0, 0.0, 1.0))
+        let o = MeshOpts.default()
+        o.model = singular
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let r1 = try {
+            rt.draw_mesh_instanced(mesh, cam, batch, o)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert r1 == 1u64
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let r2 = try {
+            rt.draw_mesh_depth_instanced(mesh, cam, batch, o)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert r2 == 1u64
+
+        // Invalid alpha_cutoff fails on instanced forward, shadow and depth.
+        let badc = MeshOpts.default()
+        badc.alpha_cutoff = 1.5
+        badc.cast_shadow = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let r3 = try {
+            rt.draw_mesh_instanced(mesh, cam, batch, badc)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert r3 == 1u64
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let r4 = try {
+            rt.draw_mesh_depth_instanced(mesh, cam, batch, badc)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert r4 == 1u64
+        let sm = ctx.shadow_map(ShadowConfig.new(inst_light_vp(geom.Vec3.new(0.0, 1.0, 0.0), geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0)))?
+        sm.begin(ctx)?
+        let r5 = try {
+            sm.draw_mesh_instanced(ctx, mesh, batch, badc)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        // Close the pass whether or not the draw failed.
+        sm.end(ctx)?
+        assert r5 == 1u64
+
+        // Double release / stale handle are typed BadHandle.
+        batch.release(ctx)?
+        let r6 = try {
+            batch.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadHandle => 1u64
+            _ => 2u64
+        }
+        assert r6 == 1u64
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let r7 = try {
+            rt.draw_mesh_instanced(mesh, cam, batch, MeshOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadHandle => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert r7 == 1u64
+
+        sm.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

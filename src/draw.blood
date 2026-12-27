@@ -154,11 +154,56 @@ pub struct MeshOpts {
     /// On a single-sample target (`samples == 1`, e.g. `ctx.target(w, h)`)
     /// the request **degrades to the v0.10 alpha-test cutoff**: `alpha_test`
     /// is forced on and the fragment is discarded when sampled albedo alpha
-    /// `< alpha_cutoff` (default 0.5) — identical pixels to
+    /// `< alpha_cutoff` — identical pixels to
     /// `alpha_test = true, alpha_to_coverage = false`. Shadow and AO depth
     /// passes always keep the binary `alpha_test` cutoff (no A2C there).
     /// Default `false` keeps v0.1–v0.10 output byte-identical.
     pub alpha_to_coverage: bool
+    /// Optional tangent-space normal map (v0.12.0; `.None` default). Sample
+    /// uploaded linear (`srgb = false`) with **RGB = n * 0.5 + 0.5**, tangent
+    /// space `+X = +u`, `+Y = +v`, `+Z` out of the surface. The fragment
+    /// builds a derivative cotangent frame from world position and UV
+    /// derivatives (no vertex tangents), scales the decoded XY by
+    /// `normal_strength` and blends with the geometric shading normal:
+    /// `n = normalize(T*nm.x + B*nm.y + N*nm.z)`. Active only when
+    /// `normal_strength != 0.0` and the map is `.Some`; with the default
+    /// `normal_strength = 0` adding a normal map changes nothing.
+    pub normal_texture: Option<Texture>
+    /// Normal-map XY strength (`>= 0`, finite; v0.12.0 default `0.0` = normal
+    /// mapping off; `1.0` = as authored). Ignored when `normal_texture` is
+    /// `.None`. Validated `.BadInput` on the forward lit-mesh paths.
+    pub normal_strength: f32
+    /// GGX roughness in `[0, 1]` (v0.12.0; default `1.0`). Used by the sun
+    /// specular lobe and to blend the analytic environment reflection toward
+    /// its average (high roughness = diffuse env); has no effect unless
+    /// `specular > 0` or `env_reflect > 0` with a context env. Validated.
+    pub roughness: f32
+    /// Dielectric specular weight in `[0, 1]` (v0.12.0; default `0.0` = off).
+    /// Sets `F0 = 0.04 * specular`; with `specular > 0` the fragment adds a
+    /// GGX NDF × Smith/GGX geometry × Schlick Fresnel sun lobe (sun-visibility
+    /// shadowed, never multiplied by AO; not `/π`-normalized beyond the GGX
+    /// D term). Validated.
+    pub specular: f32
+    /// Metallic weight in `[0, 1]` (v0.12.0; default `0.0` dielectric).
+    /// Mixes `F0` from `0.04 * specular` toward the albedo and removes
+    /// `(1 - metallic)` of the diffuse term (minimal metal workflow: no
+    /// conductor tint beyond albedo and no roughness-modulated diffuse tint).
+    /// Validated.
+    pub metallic: f32
+    /// Analytic sky environment reflection multiplier (`>= 0`, finite; v0.12.0
+    /// default `0.0` = off). When a context env is set (`GpuContext.set_env`)
+    /// and `env_reflect > 0`, reflects `R = reflect(-V, N)` into the
+    /// zenith/horizon/ground gradient, blends toward the gradient average by
+    /// `roughness`, and scales by Schlick Fresnel
+    /// `F0 + (max(1 - roughness, F0) - F0) * (1 - N·V)^5` and `env_reflect`.
+    /// The env term is **not** scaled by AO. Validated.
+    pub env_reflect: f32
+    /// Foliage translucency weight in `[0, 1]` (v0.12.0; default `0.0` = off).
+    /// Wraps the sun diffuse lobe `ndl = max((N·L + 0.5*t) / (1 + 0.5*t), 0)`
+    /// and adds back-lit transmission
+    /// `albedo * sun * sun_vis * max(dot(-N, L), 0) * translucency` (shadowed,
+    /// not AO-scaled). Combine with `double_sided` for leaf cards. Validated.
+    pub translucency: f32
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -248,7 +293,32 @@ pub fn MeshOpts.default() -> MeshOpts {
         alpha_cutoff: 0.5,
         double_sided: false,
         alpha_to_coverage: false,
+        normal_texture: .None,
+        normal_strength: 0.0,
+        roughness: 1.0,
+        specular: 0.0,
+        metallic: 0.0,
+        env_reflect: 0.0,
+        translucency: 0.0,
     }
+}
+
+/// True when the material v2 fields of `opts` are valid (v0.12.0):
+/// `normal_strength` finite and `>= 0`, `roughness`/`specular`/`metallic`/
+/// `translucency` finite and in `[0, 1]`, `env_reflect` finite and `>= 0`.
+/// NaN fails every comparison. The forward lit-mesh draw paths
+/// (`RenderTarget.draw_mesh`, `RenderTarget.draw_mesh_instanced`) reject
+/// invalid settings with `.BadInput` before any GPU work; shadow/depth passes
+/// ignore material v2 fields and do not validate them.
+pub fn mat_params_valid(opts: MeshOpts) -> bool {
+    let ok = opts.normal_strength - opts.normal_strength == 0.0
+    let ok = ok && opts.normal_strength >= 0.0
+    let ok = ok && opts.roughness >= 0.0 && opts.roughness <= 1.0
+    let ok = ok && opts.specular >= 0.0 && opts.specular <= 1.0
+    let ok = ok && opts.metallic >= 0.0 && opts.metallic <= 1.0
+    let ok = ok && opts.env_reflect - opts.env_reflect == 0.0
+    let ok = ok && opts.env_reflect >= 0.0
+    ok && opts.translucency >= 0.0 && opts.translucency <= 1.0
 }
 
 /// True when `cutoff` is a valid alpha-test threshold (v0.10.0): finite and
@@ -375,10 +445,87 @@ pub fn RenderTarget.draw_points(
     }
 }
 
-/// Draws an indexed triangle mesh with Lambert sun + ambient + optional
-/// hemisphere lighting and an optional albedo/emissive texture (v0.5.0):
+/// Queries the target's bound shadow map and returns a `ShadowConfig` when
+/// `opts.receive_shadow` is true and a map is bound (v0.6.0 behaviour).
+priv fn draw_shadow_opt(rt: RenderTarget, opts: MeshOpts) -> Option<ShadowConfig> needs { gpu3d.GpuMetal } {
+    if !opts.receive_shadow {
+        return .None
+    }
+    let info = Vec.with_capacity<f32>(21u64)
+    for _ in 0..21u64 {
+        info.push(0.0)
+    }
+    let src = GpuMetal.gpu3d_target_shadow_info(rt.ctx.handle, rt.id, mut info)
+    if src == 1i64 && info[18] > 0.5 {
+        .Some(ShadowConfig {
+            light_view_proj: geom.Mat4 { m: [
+                info[0], info[1], info[2], info[3],
+                info[4], info[5], info[6], info[7],
+                info[8], info[9], info[10], info[11],
+                info[12], info[13], info[14], info[15]
+            ] },
+            map_size: 0u64,
+            bias: info[16],
+            normal_bias: info[17],
+            slope_bias: info[19],
+            pcf: if info[20] > 0.5 { .Wide } else { .Normal }
+        })
+    } else {
+        .None
+    }
+}
+
+/// Builds the 152-float lit-mesh uniform block for one draw (v0.12.0): the
+/// 124-float v0.11 prefix plus the material v2 / environment tail from the
+/// context's current `env()` state, `opts`'s material fields and the camera eye
+/// position. Fails `.BadInput` for a singular `opts.model`.
+priv fn mesh_uniforms_for(
+    rt: RenderTarget,
+    cam: Camera,
+    opts: MeshOpts,
+    instanced: bool,
+) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let view = cam.view()
+    let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
+        .Some(nm) => nm
+        .None => fail .BadInput
+    }
+    let em_strength: f32 = match opts.emissive_map {
+        .Some(_) => opts.emissive_strength
+        .None => 0.0
+    }
+    let shadow_opt: Option<ShadowConfig> = draw_shadow_opt(rt, opts)
+    let env = rt.ctx.env()
+    let cam_pos: [f32; 3] = [cam.eye.x.to_f32(), cam.eye.y.to_f32(), cam.eye.z.to_f32()]
+    mesh_uniform_floats(
+        opts.model,
+        view,
+        vp,
+        normal_mat,
+        opts.sun_dir,
+        opts.sun_color,
+        opts.ambient,
+        opts.emissive,
+        opts.tint,
+        opts.fog,
+        opts.hemi,
+        em_strength,
+        opts.alpha,
+        shadow_opt,
+        env,
+        opts,
+        cam_pos,
+        instanced,
+    )
+}
+
+/// Draws an indexed triangle mesh with the gpu3d lit-mesh material (v0.12.0 =
+/// material model v2; with all v2 fields at their defaults this is exactly the
+/// v0.11 Lambert/hemisphere/fog/shadow/AO/A2C/cutout path, byte-identical):
 ///
-/// `light = ambient + sun_color * max(dot(N, sun_dir), 0)`
+/// `light = ambient + sun_color * max(dot(N, sun_dir), 0) * sun_vis`
 /// `       + mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)`  (when `hemi` is `.Some`)
 /// `color = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`
 /// `alpha = albedo.a * alpha`
@@ -397,6 +544,25 @@ pub fn RenderTarget.draw_points(
 /// coverage (intermediate resolved edges). On a 1× target it degrades to the
 /// `alpha_test`/`alpha_cutoff` cutoff; shadow and AO depth passes keep cutoff.
 ///
+/// **v0.12.0 material model v2** (active only when a v2 field is non-neutral,
+/// so `MeshOpts.default()` takes the v0.11 arithmetic path unchanged):
+/// - normal map: derivative cotangent frame (Mikkelsen `dfdx`/`dfdy` of world
+///   position and UV) samples `normal_texture` (`n = tex.rgb * 2 - 1`,
+///   `n.xy *= normal_strength`), blended with the geometric normal
+///   (`double_sided` flip first);
+/// - sun specular: GGX NDF `D` + Smith/GGX geometry `G` + Schlick Fresnel `F`
+///   with `F0 = mix(0.04 * specular, albedo, metallic)`; shadowed by `sun_vis`;
+/// - diffuse: `albedo * (1 - metallic) * (amb + hemi + sun * ndl)` with
+///   `ndl` wrapped by translucency `max((N·L + 0.5t) / (1 + 0.5t), 0)`;
+/// - translucency: adds `albedo * sun * sun_vis * max(dot(-N, L), 0) * t`;
+/// - environment: when the context has an env (`GpuContext.set_env`) and
+///   `env_reflect > 0`, reflects `R = reflect(-V, N)` into the analytic sky
+///   gradient (`zenith → horizon → ground` plus a soft sun lobe), blends
+///   toward its average by `roughness`, and scales by Schlick Fresnel and
+///   `env_reflect`;
+/// - AO (`MeshOpts.ao`) still scales **only** ambient + hemisphere (never
+///   sun diffuse, specular, translucency, env or emissive).
+///
 /// With `fog` `.Some`: the fade factor `smoothstep(near, far, eye_dist)` is
 /// applied after lighting (`pre_light = false`, v0.4.0) or — with
 /// `Fog.pre_light` (v0.5.0, the Three.js `applyAerialFade` order) — to the
@@ -405,24 +571,23 @@ pub fn RenderTarget.draw_points(
 ///
 /// Normals are transformed by `geom.Mat4.normal_matrix(model)` and normalized
 /// per fragment. Colours are linear; an `Srgba8` target encodes to sRGB on
-/// write. Fails `.BadInput` for a singular model matrix, `.FrameState` without
-/// an open frame, `.BadHandle` for a stale mesh/texture handle.
+/// write. Fails `.BadInput` for a singular model matrix, invalid
+/// `alpha_cutoff`, or invalid material v2 fields (`mat_params_valid`);
+/// `.FrameState` without an open frame; `.BadHandle` for a stale
+/// mesh/texture handle.
 pub fn RenderTarget.draw_mesh(
     rt: RenderTarget,
     mesh: Mesh,
     cam: Camera,
     opts: MeshOpts,
 ) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
-    let aspect = rt.w.to_f32() / rt.h.to_f32()
-    let vp = cam.view_projection(aspect)
-    let view = cam.view()
     if !alpha_cutoff_valid(opts.alpha_cutoff) {
         fail .BadInput
     }
-    let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
-        .Some(nm) => nm
-        .None => fail .BadInput
+    if !mat_params_valid(opts) {
+        fail .BadInput
     }
+    let uniforms = mesh_uniforms_for(rt, cam, opts, false)?
     let albedo_id: u64 = match opts.albedo {
         .Some(t) => t.id
         .None => 0u64
@@ -431,56 +596,10 @@ pub fn RenderTarget.draw_mesh(
         .Some(t) => t.id
         .None => 0u64
     }
-    let em_strength: f32 = match opts.emissive_map {
-        .Some(_) => opts.emissive_strength
-        .None => 0.0
+    let normal_id: u64 = match opts.normal_texture {
+        .Some(t) => t.id
+        .None => 0u64
     }
-    // v0.6.0: query the target's bound shadow map; when present and the mesh
-    // receives shadows, the light-view-projection/bias/normal-bias go into the
-    // uniform block and the fragment shader multiplies the sun term by a 3×3
-    // PCF visibility factor.
-    let shadow_opt: Option<ShadowConfig> = if opts.receive_shadow {
-        let info = Vec.with_capacity<f32>(21u64)
-        for _ in 0..21u64 {
-            info.push(0.0)
-        }
-        let src = GpuMetal.gpu3d_target_shadow_info(rt.ctx.handle, rt.id, mut info)
-        if src == 1i64 && info[18] > 0.5 {
-            .Some(ShadowConfig {
-                light_view_proj: geom.Mat4 { m: [
-                    info[0], info[1], info[2], info[3],
-                    info[4], info[5], info[6], info[7],
-                    info[8], info[9], info[10], info[11],
-                    info[12], info[13], info[14], info[15]
-                ] },
-                map_size: 0u64,
-                bias: info[16],
-                normal_bias: info[17],
-                slope_bias: info[19],
-                pcf: if info[20] > 0.5 { .Wide } else { .Normal }
-            })
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
-    let uniforms = mesh_uniform_floats(
-        opts.model,
-        view,
-        vp,
-        normal_mat,
-        opts.sun_dir,
-        opts.sun_color,
-        opts.ambient,
-        opts.emissive,
-        opts.tint,
-        opts.fog,
-        opts.hemi,
-        em_strength,
-        opts.alpha,
-        shadow_opt,
-    )
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
@@ -495,6 +614,84 @@ pub fn RenderTarget.draw_mesh(
         mesh.id,
         albedo_id,
         emissive_id,
+        normal_id,
+        uniforms.view_of(),
+        flags,
+        opts.alpha_cutoff,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Draws `batch.count` instances of one mesh in a single instanced draw call
+/// (v0.12.0) using the same material model as `RenderTarget.draw_mesh`.
+///
+/// Each 20-float instance record (`InstanceBatch`, built with
+/// `instance_batch_new` / `instance_batch_add` and uploaded with
+/// `GpuContext.instance_batch`) holds a column-major model matrix `im`, a
+/// linear tint RGB and a `uv_flip` flag:
+/// - vertex position: `world = opts.model * im * local` (so `opts.model` is a
+///   shared parent transform; leave it identity for pure per-instance models);
+/// - vertex normal: inverse-transpose of `im`'s upper-left 3x3 (computed in
+///   the vertex shader via cofactor cross products, so non-uniform scale and
+///   shear are handled correctly) composed with `opts.model`'s normal matrix.
+///   Instance matrices are validated invertible at upload (`|det3| > 1e-12`);
+///   mirrored (negative-determinant) instances flip winding;
+/// - `uv_flip > 0.5` flips U (`u → 1 - u`) in the vertex shader, so cutout
+///   leaf cards are mirrored in the same draw;
+/// - per-instance tint multiplies the albedo on top of `MeshOpts.tint`
+///   (`albedo * opts.tint * inst.tint`); `[1,1,1]` = none.
+///
+/// All material v2, cutout, double-sided, A2C, fog, shadow, AO and emissive
+/// fields of `opts` apply identically to every instance. Parity with
+/// per-instance `draw_mesh` calls is asserted in `tests/instancing_tests.blood`
+/// (small float-ordering differences on edge pixels only). Fails `.BadInput`
+/// for invalid `alpha_cutoff`, invalid material v2 fields or a singular
+/// `opts.model`; `.FrameState` without an open frame; `.BadHandle` for a stale
+/// mesh/batch/texture handle.
+pub fn RenderTarget.draw_mesh_instanced(
+    rt: RenderTarget,
+    mesh: Mesh,
+    cam: Camera,
+    batch: InstanceBatch,
+    opts: MeshOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !alpha_cutoff_valid(opts.alpha_cutoff) {
+        fail .BadInput
+    }
+    if !mat_params_valid(opts) {
+        fail .BadInput
+    }
+    let uniforms = mesh_uniforms_for(rt, cam, opts, true)?
+    let albedo_id: u64 = match opts.albedo {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let emissive_id: u64 = match opts.emissive_map {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let normal_id: u64 = match opts.normal_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let flags: u64 =
+        (if opts.cull_back { 1u64 } else { 0u64 })
+        + (if opts.depth_test { 2u64 } else { 0u64 })
+        + (if opts.blend_alpha { 4u64 } else { 0u64 })
+        + (if opts.ao { 8u64 } else { 0u64 })
+        + (if opts.alpha_test { 16u64 } else { 0u64 })
+        + (if opts.double_sided { 32u64 } else { 0u64 })
+        + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
+    let rc = GpuMetal.gpu3d_draw_mesh_inst(
+        rt.ctx.handle,
+        rt.id,
+        mesh.id,
+        batch.id,
+        albedo_id,
+        emissive_id,
+        normal_id,
         uniforms.view_of(),
         flags,
         opts.alpha_cutoff,
