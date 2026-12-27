@@ -1,0 +1,1598 @@
+/// v0.13.0 material/lighting v3 tests: ORM maps, 2D face-set environments,
+/// wind sway (all vertex-shader paths + shadow/AO attachment), backlight floor,
+/// aerial perspective, world-UV detail overlay, full-res contact-shadow AO and
+/// unified 160-float uniform validation. Headless Metal.
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn m3_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn m3_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn m3_luma(img: png.Image, x: u64, y: u64) -> f64 {
+    let p = m3_px(img, x, y)
+    0.299 * p[0].to_f64() + 0.587 * p[1].to_f64() + 0.114 * p[2].to_f64()
+}
+
+/// Mean luma over a small box around (cx, cy) (clamped to the image).
+priv fn m3_box_luma(img: png.Image, cx: u64, cy: u64) -> f64 {
+    let sum = 0.0
+    let n = 0u64
+    let dy = 0u64
+    while dy < 3u64 {
+        let dx = 0u64
+        while dx < 3u64 {
+            let x = cx + dx
+            let y = cy + dy
+            if x < img.w && y < img.h {
+                sum += m3_luma(img, x, y)
+                n += 1u64
+            }
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    sum / n.to_f64()
+}
+
+priv fn m3_close(a: f64, b: f64, eps: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+priv fn m3_max_diff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let d = m3_adiff(a.rgba[i], b.rgba[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+priv fn m3_cam_z(dist: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        std.f32.PI / 2.0,
+        0.1,
+        100.0,
+    )
+}
+
+priv fn m3_cam(eye: [f64; 3], target: [f64; 3], up: [f64; 3], fov: f32, far: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(target[0], target[1], target[2]),
+        geom.Vec3.new(up[0], up[1], up[2]),
+        fov,
+        0.1,
+        far,
+    )
+}
+
+/// Quad in the z=0 plane, normal +Z, UV 0..1 (front CCW seen from +Z).
+priv fn m3_plane(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Vertical wind/caster quad spanning x in [-1,1], y in [0,2] at z=0, normal +Z.
+priv fn m3_tall_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-1.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Ground quad y=0, xz in [-half, half], normal +Y, CCW seen from above.
+priv fn m3_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Constant RGBA8 texture bytes (side x side).
+priv fn m3_solid_rgba(side: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for _ in 0..(side * side) {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(a)
+    }
+    v
+}
+
+/// 2x2 vertical-split modulation map (8x8): left 4 columns 255, right 4 columns 0, linear.
+priv fn m3_detail_split_tex() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    for _y in 0..8u64 {
+        for x in 0..8u64 {
+            let b: u8 = if x < 4u64 { 255u8 } else { 0u8 }
+            v.push(b)
+            v.push(b)
+            v.push(b)
+            v.push(255u8)
+        }
+    }
+    v
+}
+
+priv fn m3_dummy_tex() -> Texture {
+    Texture { id: 7u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None }
+}
+
+/// Fills one face cell of an EnvAtlas sharp or rough atlas with a solid colour.
+priv fn m3_atlas_solid(mut a: EnvAtlas, face: u64, r: u8, g: u8, b: u8, rough: bool) -> () {
+    let fp = a.face_px
+    let col = face % 3u64
+    let row = face / 3u64
+    let y = 0u64
+    while y < fp {
+        let x = 0u64
+        while x < fp {
+            let d = ((row * fp + y) * a.w + col * fp + x) * 4u64
+            if rough {
+                a.rough[d] = r
+                a.rough[d + 1u64] = g
+                a.rough[d + 2u64] = b
+                a.rough[d + 3u64] = 255u8
+            } else {
+                a.sharp[d] = r
+                a.sharp[d + 1u64] = g
+                a.sharp[d + 2u64] = b
+                a.sharp[d + 3u64] = 255u8
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+/// Six-face atlas with a distinct solid colour per face:
+/// 0 +X red, 1 -X green, 2 +Y blue, 3 -Y yellow, 4 +Z magenta, 5 -Z cyan.
+priv fn m3_atlas_six(px: u64) -> EnvAtlas {
+    let a = env_atlas_new(px, 0u64)
+    let fs: [[u8; 3]; 6] = [
+        [255, 0, 0], [0, 255, 0], [0, 0, 255],
+        [255, 255, 0], [255, 0, 255], [0, 255, 255],
+    ]
+    for f in 0..6u64 {
+        m3_atlas_solid(mut a, f, fs[f][0], fs[f][1], fs[f][2], false)
+        m3_atlas_solid(mut a, f, fs[f][0], fs[f][1], fs[f][2], true)
+    }
+    a
+}
+
+priv fn m3_face_colour(face: u64) -> [u8; 3] {
+    match face {
+        0u64 => ([255u8, 0u8, 0u8])
+        1u64 => ([0u8, 255u8, 0u8])
+        2u64 => ([0u8, 0u8, 255u8])
+        3u64 => ([255u8, 255u8, 0u8])
+        4u64 => ([255u8, 0u8, 255u8])
+        _ => ([0u8, 255u8, 255u8])
+    }
+}
+
+priv fn m3_face_view(face: u64) -> (geom.Mat4, [f64; 3], [f64; 3]) {
+    match face {
+        0u64 => (geom.Mat4.rotation_y(std.f32.PI / 2.0), [4.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        1u64 => (geom.Mat4.rotation_y(-std.f32.PI / 2.0), [-4.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        2u64 => (geom.Mat4.rotation_x(-std.f32.PI / 2.0), [0.0, 4.0, 0.0], [0.0, 0.0, 1.0])
+        3u64 => (geom.Mat4.rotation_x(std.f32.PI / 2.0), [0.0, -4.0, 0.0], [0.0, 0.0, 1.0])
+        4u64 => (geom.Mat4.identity(), [0.0, 0.0, 4.0], [0.0, 1.0, 0.0])
+        _ => (geom.Mat4.rotation_y(std.f32.PI), [0.0, 0.0, -4.0], [0.0, 1.0, 0.0])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Uniform layout, defaults and validation (pure)
+// ---------------------------------------------------------------------------------------------
+
+test "v0.13.0 uniform 160 floats: wind/backlight/flags/aerial/detail lanes and validation" {
+    assert MESH_UNIFORM_FLOATS == 160u64
+    let env = EnvSky.new([0.11, 0.22, 0.33], [0.44, 0.55, 0.66], [0.77, 0.88, 0.99], [0.3, 0.4, 0.5])
+    // Default MeshOpts: every v0.13 field neutral -> v0.12 tail and reclaimed lanes are 0.
+    let u0 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .Some(Hemi.new([0.2, 0.2, 0.2], [0.1, 0.1, 0.1])), 0.0, 1.0, .None,
+        env, MeshOpts.default(), [4.0, 5.0, 6.0], false, 0.0,
+    )
+    assert u0.len() == 160u64
+    assert u0[75] == 0.0 && u0[79] == 0.0 && u0[87] == 0.0 && u0[95] == 0.0 && u0[103] == 0.0
+    for i in 148..160u64 {
+        assert u0[i] == 0.0
+    }
+    assert u0[140] == 0.0 && u0[141] == 0.0 && u0[142] == 1.0 && u0[143] == 0.0
+    assert u0[144] == 4.0 && u0[145] == 5.0 && u0[146] == 6.0 && u0[147] == 0.0
+
+    // All v0.13 fields active at once: check every reclaimed lane and tail slot.
+    let o = MeshOpts.default()
+    o.orm_texture = .Some(m3_dummy_tex())
+    o.detail_texture = .Some(m3_dummy_tex())
+    o.detail_scale = 0.03125
+    o.detail_strength = 0.2
+    o.detail_world_uv = true
+    o.aerial = .Some(Aerial.new([1.0, 0.5, 0.25], 0.8, 0.002, 50.0, 10.0, 0.5))
+    o.wind = .Some(Wind.new(0.5, 1.6, 2.6, [0.92, 0.38]))
+    o.backlight_floor = 0.35
+    let u1 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .Some(Hemi.new([0.2, 0.2, 0.2], [0.1, 0.1, 0.1])), 0.0, 1.0, .None,
+        env, o, [0.0, 0.0, 0.0], false, 2.5,
+    )
+    assert u1.len() == 160u64
+    // mat_params4 wind: amp, freq, height, time
+    assert u1[148] == 0.5 && u1[149] == 1.6 && u1[150] == 2.6 && u1[151] == 2.5
+    // mat_params5: dir xy, backlight_floor, extra flags bitmask 1|2|4|8 = 15
+    assert u1[152] == 0.92 && u1[153] == 0.38 && u1[154] == 0.35 && u1[155] == 15.0
+    // mat_params6: aerial colour, density*strength
+    assert u1[156] == 1.0 && u1[157] == 0.5 && u1[158] == 0.25
+    assert m3_close(u1[159].to_f64(), 0.002 * 0.8, 1.0e-7)
+    // reclaimed lanes: ambient.w base_y, emissive.w detail_strength, tint.w aerial height,
+    // fog_params.w sun_hint, hemi_ground.w detail_scale
+    assert u1[75] == 10.0 && u1[79] == 0.2 && u1[87] == 50.0 && u1[95] == 0.5 && u1[103] == 0.03125
+    // Detail mesh-UV mode clears bit 2 only; aerial strength 0 clears bit 3 and its lanes.
+    let o2 = MeshOpts.default()
+    o2.detail_texture = .Some(m3_dummy_tex())
+    o2.detail_world_uv = false
+    o2.aerial = .Some(Aerial.new([1.0, 0.5, 0.25], 0.0, 0.002, 50.0, 10.0, 0.5))
+    let u2 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None,
+        EnvSky.off(), o2, [0.0, 0.0, 0.0], false, 0.0,
+    )
+    assert u2[155] == 2.0
+    assert u2[75] == 0.0 && u2[87] == 0.0 && u2[95] == 0.0 && u2[156] == 0.0 && u2[159] == 0.0
+
+    // Validation: defaults valid; invalid v0.13 fields rejected.
+    assert mat_params_valid(MeshOpts.default())
+    assert mat_params_valid(o)
+    let b1 = MeshOpts.default()
+    b1.backlight_floor = 1.2
+    assert !mat_params_valid(b1)
+    let b1b = MeshOpts.default()
+    b1b.backlight_floor = -0.1
+    assert !mat_params_valid(b1b)
+    let b2 = MeshOpts.default()
+    b2.detail_scale = 0.0
+    assert !mat_params_valid(b2)
+    let b3 = MeshOpts.default()
+    b3.detail_scale = std.f32.NAN
+    assert !mat_params_valid(b3)
+    let b4 = MeshOpts.default()
+    b4.detail_strength = 1.5
+    assert !mat_params_valid(b4)
+    let b5 = MeshOpts.default()
+    b5.aerial = .Some(Aerial.new([-0.1, 0.2, 0.3], 0.5, 0.01, 10.0, 0.0, 0.0))
+    assert !mat_params_valid(b5)
+    let b6 = MeshOpts.default()
+    b6.aerial = .Some(Aerial.new([0.5, 0.5, 0.5], 1.2, 0.01, 10.0, 0.0, 0.0))
+    assert !mat_params_valid(b6)
+    let b7 = MeshOpts.default()
+    b7.aerial = .Some(Aerial.new([0.5, 0.5, 0.5], 0.5, -0.01, 10.0, 0.0, 0.0))
+    assert !mat_params_valid(b7)
+    let b8 = MeshOpts.default()
+    b8.aerial = .Some(Aerial.new([0.5, 0.5, 0.5], 0.5, 0.01, -1.0, 0.0, 0.0))
+    assert !mat_params_valid(b8)
+    let b9 = MeshOpts.default()
+    b9.aerial = .Some(Aerial.new([0.5, 0.5, 0.5], 0.5, 0.01, 10.0, std.f32.NAN, 0.0))
+    assert !mat_params_valid(b9)
+    let b10 = MeshOpts.default()
+    b10.aerial = .Some(Aerial.new([0.5, 0.5, 0.5], 0.5, 0.01, 10.0, 0.0, 1.2))
+    assert !mat_params_valid(b10)
+    let b11 = MeshOpts.default()
+    b11.wind = .Some(Wind.new(-0.1, 1.0, 2.0, [1.0, 0.0]))
+    assert !mat_params_valid(b11)
+    let b12 = MeshOpts.default()
+    b12.wind = .Some(Wind.new(0.5, 1.0, 0.0, [1.0, 0.0]))
+    assert !mat_params_valid(b12)
+    let b13 = MeshOpts.default()
+    b13.wind = .Some(Wind.new(0.5, 1.0, 2.0, [0.0, 0.0]))
+    assert !mat_params_valid(b13)
+    let b14 = MeshOpts.default()
+    b14.wind = .Some(Wind.new(std.f32.NAN, 1.0, 2.0, [1.0, 0.0]))
+    assert !mat_params_valid(b14)
+    assert wind_valid(Wind.new(0.0, 1.0, 2.0, [1.0, 0.0]))
+    assert wind_valid(Wind.new(0.5, 0.0, 2.0, [0.0, -1.0]))
+    assert !wind_valid(Wind.new(0.5, 1.0, 2.0, [1.0, std.f32.NAN]))
+    // Ao.full_res default false.
+    assert Ao.new().full_res == false && Ao.default().full_res == false
+    let af = Ao.new()
+    af.full_res = true
+    assert af.full_res == true
+}
+
+// ---------------------------------------------------------------------------------------------
+// ORM map
+// ---------------------------------------------------------------------------------------------
+
+test "ORM map: R AO scales ambient and hemisphere only, G multiplies roughness, B adds metalness" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = m3_cam_z(2.0)
+        let mesh = m3_plane(ctx, 2.0)?
+        let rt = ctx.target(16u64, 16u64)?
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let t_orm_r255 = ctx.texture(m3_solid_rgba(4u64, 255u8, 255u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let t_orm_r128 = ctx.texture(m3_solid_rgba(4u64, 128u8, 255u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let t_orm_r0 = ctx.texture(m3_solid_rgba(4u64, 0u8, 255u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+
+        // Ambient only: AO = 0 -> black; 128 -> 0.5*128/255; 255 -> 0.5.
+        let base = MeshOpts.default()
+        base.sun_color = [0.0, 0.0, 0.0]
+        base.ambient = [0.5, 0.5, 0.5]
+        base.receive_shadow = false
+        let oa = base.clone()
+        oa.orm_texture = .Some(t_orm_r255)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, oa)?
+        rt.end_frame()?
+        let img255 = rt.readback_rgba8()?
+        let o0 = base.clone()
+        o0.orm_texture = .Some(t_orm_r0)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, o0)?
+        rt.end_frame()?
+        let img0 = rt.readback_rgba8()?
+        let oh = base.clone()
+        oh.orm_texture = .Some(t_orm_r128)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, oh)?
+        rt.end_frame()?
+        let imgh = rt.readback_rgba8()?
+        let exp255 = srgb8_from_linear(0.5).to_f64()
+        let exph = srgb8_from_linear(0.5 * 128.0 / 255.0).to_f64()
+        assert m3_close(m3_luma(img255, 8u64, 8u64), exp255, 2.5)
+        assert m3_close(m3_luma(imgh, 8u64, 8u64), exph, 2.5)
+        assert m3_luma(img0, 8u64, 8u64) < 3.0
+
+        // Hemisphere only: AO scales the hemi term too.
+        let hb = MeshOpts.default()
+        hb.sun_color = [0.0, 0.0, 0.0]
+        hb.ambient = [0.0, 0.0, 0.0]
+        hb.hemi = .Some(Hemi.new([0.8, 0.8, 0.8], [0.4, 0.4, 0.4]))
+        hb.receive_shadow = false
+        hb.orm_texture = .Some(t_orm_r255)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, hb)?
+        rt.end_frame()?
+        let himg255 = rt.readback_rgba8()?
+        let hb0 = hb.clone()
+        hb0.orm_texture = .Some(t_orm_r128)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, hb0)?
+        rt.end_frame()?
+        let himgh = rt.readback_rgba8()?
+        assert m3_close(m3_luma(himg255, 8u64, 8u64), srgb8_from_linear(0.6).to_f64(), 2.5)
+        assert m3_close(m3_luma(himgh, 8u64, 8u64), srgb8_from_linear(0.6 * 128.0 / 255.0).to_f64(), 2.5)
+
+        // Sun only: ORM AO does not touch the sun term (R=0 vs R=255 identical pixels).
+        let sb = MeshOpts.default()
+        sb.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        sb.sun_color = [0.6, 0.6, 0.6]
+        sb.ambient = [0.0, 0.0, 0.0]
+        sb.receive_shadow = false
+        sb.orm_texture = .Some(t_orm_r255)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, sb)?
+        rt.end_frame()?
+        let simg255 = rt.readback_rgba8()?
+        let sb0 = sb.clone()
+        sb0.orm_texture = .Some(t_orm_r0)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, sb0)?
+        rt.end_frame()?
+        let simg0 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(simg255.rgba) == std.hash.fnv1a(simg0.rgba)
+        assert m3_close(m3_luma(simg255, 8u64, 8u64), srgb8_from_linear(0.6).to_f64(), 2.5)
+
+        // Roughness multiplier: G=128 with opts.roughness 0.8 gives ~0.40 vs G=255 -> 0.80;
+        // the GGX peak is much brighter at the lower roughness.
+        let t_orm_gh = ctx.texture(m3_solid_rgba(4u64, 255u8, 128u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let rb = MeshOpts.default()
+        rb.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        rb.sun_color = [1.0, 1.0, 1.0]
+        rb.ambient = [0.0, 0.0, 0.0]
+        rb.tint = [0.2, 0.2, 0.2]
+        rb.roughness = 0.8
+        rb.specular = 1.0
+        rb.receive_shadow = false
+        rb.orm_texture = .Some(t_orm_r255)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, rb)?
+        rt.end_frame()?
+        let rhi = rt.readback_rgba8()?
+        let rlow = rb.clone()
+        rlow.orm_texture = .Some(t_orm_gh)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, rlow)?
+        rt.end_frame()?
+        let rlo = rt.readback_rgba8()?
+        assert m3_luma(rlo, 8u64, 8u64) > m3_luma(rhi, 8u64, 8u64) + 12.0
+        // Identity ORM (R=255,G=255,B=0) equals the no-ORM material v2 draw byte for byte.
+        let rbh = rb.clone()
+        rbh.orm_texture = .Some(t_orm_r255)
+        let rbn = rb.clone()
+        rbn.orm_texture = .None
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, rbh)?
+        rt.end_frame()?
+        let id1 = rt.readback_rgba8()?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, rbn)?
+        rt.end_frame()?
+        let id0 = rt.readback_rgba8()?
+        assert m3_max_diff(id1, id0) <= 1u64
+
+        // Metalness: B=255 removes diffuse (metallic -> 1); B=0 keeps albedo*ambient.
+        let t_orm_b255 = ctx.texture(m3_solid_rgba(4u64, 255u8, 255u8, 255u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let mb = MeshOpts.default()
+        mb.sun_color = [0.0, 0.0, 0.0]
+        mb.ambient = [0.4, 0.4, 0.4]
+        mb.tint = [0.6, 0.6, 0.6]
+        mb.receive_shadow = false
+        mb.orm_texture = .Some(t_orm_r255)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, mb)?
+        rt.end_frame()?
+        let md0 = rt.readback_rgba8()?
+        let mb1 = mb.clone()
+        mb1.orm_texture = .Some(t_orm_b255)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, mb1)?
+        rt.end_frame()?
+        let md1 = rt.readback_rgba8()?
+        assert m3_close(m3_luma(md0, 8u64, 8u64), srgb8_from_linear(0.6 * 0.4).to_f64(), 2.5)
+        assert m3_luma(md1, 8u64, 8u64) < 3.0
+        // metallic adds: opts.metallic 0.5 + ORM B 128 (~0.502) clamps to 1.0 = opts.metallic 1 + B 0.
+        let t_orm_bh = ctx.texture(m3_solid_rgba(4u64, 255u8, 255u8, 128u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let ma = mb.clone()
+        ma.metallic = 0.5
+        ma.orm_texture = .Some(t_orm_bh)
+        let mbm = mb.clone()
+        mbm.metallic = 1.0
+        mbm.orm_texture = .Some(t_orm_r255)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ma)?
+        rt.end_frame()?
+        let ma_img = rt.readback_rgba8()?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, mbm)?
+        rt.end_frame()?
+        let mb_img = rt.readback_rgba8()?
+        assert m3_max_diff(ma_img, mb_img) <= 1u64
+
+        t_orm_r255.release(ctx)?
+        t_orm_r128.release(ctx)?
+        t_orm_r0.release(ctx)?
+        t_orm_gh.release(ctx)?
+        t_orm_b255.release(ctx)?
+        t_orm_bh.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+/// Mean RGB over a 3x3 box around (cx, cy).
+priv fn m3_box_rgb(img: png.Image, cx: u64, cy: u64) -> [f64; 3] {
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let n = 0u64
+    let dy = 0u64
+    while dy < 3u64 {
+        let dx = 0u64
+        while dx < 3u64 {
+            let x = cx + dx
+            let y = cy + dy
+            if x < img.w && y < img.h {
+                let p = m3_px(img, x, y)
+                sr += p[0].to_f64()
+                sg += p[1].to_f64()
+                sb += p[2].to_f64()
+                n += 1u64
+            }
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    [sr / n.to_f64(), sg / n.to_f64(), sb / n.to_f64()]
+}
+
+test "env face set: face selection, Fresnel, roughness blend, capture and atlas size" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = m3_plane(ctx, 2.0)?
+        let rt = ctx.target(32u64, 32u64)?
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let a6 = m3_atlas_six(8u64)
+        let set6 = ctx.env_faces_upload(a6)?
+        assert set6.face_px == 8u64 && set6.sharp.w == 24u64 && set6.sharp.h == 16u64
+        assert set6.rough.w == 24u64 && set6.rough.h == 16u64
+        ctx.set_env_faces(set6)?
+        assert ctx.env_faces_enabled()
+
+        let o = MeshOpts.default()
+        o.sun_color = [0.0, 0.0, 0.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.receive_shadow = false
+        o.specular = 1.0
+        o.roughness = 0.0
+        o.env_reflect = 1.0
+
+        // Each of the six reflection axes samples its own face colour * F0 (0.04).
+        for face in 0..6u64 {
+            let (model, eye, up) = m3_face_view(face)
+            let cam = m3_cam(eye, [0.0, 0.0, 0.0], up, std.f32.PI / 2.0, 100.0)
+            let of = o.clone()
+            of.model = model
+            rt.begin_frame(clear, 1.0)?
+            rt.draw_mesh(mesh, cam, of)?
+            rt.end_frame()?
+            let img = rt.readback_rgba8()?
+            let rgb = m3_box_rgb(img, 15u64, 15u64)
+            let fc = m3_face_colour(face)
+            let er = srgb8_from_linear(linear_from_srgb8(fc[0]) * 0.04).to_f64()
+            let eg = srgb8_from_linear(linear_from_srgb8(fc[1]) * 0.04).to_f64()
+            let eb = srgb8_from_linear(linear_from_srgb8(fc[2]) * 0.04).to_f64()
+            assert m3_close(rgb[0], er, 5.0) && m3_close(rgb[1], eg, 5.0) && m3_close(rgb[2], eb, 5.0)
+        }
+
+        // Fresnel: plane tilted 78 deg reflects face 5 (-Z cyan) with ndv = cos(78 deg);
+        // Fenv = F0 + (1 - F0) * (1 - ndv)^5 (roughness 0). Use an odd 33x33 target so
+        // the centre pixel ray passes exactly through the origin (ndv exact).
+        let theta = 78.0 * std.f64.PI / 180.0
+        let camz = m3_cam_z(4.0)
+        let rt33 = ctx.target(33u64, 33u64)?
+        let ot = o.clone()
+        ot.model = geom.Mat4.rotation_y(theta.to_f32())
+        rt33.begin_frame(clear, 1.0)?
+        rt33.draw_mesh(mesh, camz, ot)?
+        rt33.end_frame()?
+        let imgf = rt33.readback_rgba8()?
+        let rgbf = m3_px(imgf, 16u64, 16u64)
+        let ndv = std.f64.cos(theta)
+        let fenv = 0.04 + (1.0 - 0.04) * std.f64.pow(1.0 - ndv, 5.0)
+        let efg = srgb8_from_linear(fenv.to_f32()).to_f64()
+        assert rgbf[0].to_f64() < 8.0
+        assert m3_close(rgbf[1].to_f64(), efg, 2.5) && m3_close(rgbf[2].to_f64(), efg, 2.5)
+        assert rgbf[1].to_f64() > 80.0
+        rt33.release()?
+
+        // Roughness blend: sharp face 4 = red, rough face 4 = blue.
+        let a2 = env_atlas_new(8u64, 0u64)
+        m3_atlas_solid(mut a2, 4u64, 255u8, 0u8, 0u8, false)
+        m3_atlas_solid(mut a2, 4u64, 0u8, 0u8, 255u8, true)
+        let set2 = ctx.env_faces_upload(a2)?
+        ctx.set_env_faces(set2)?
+        let o0 = o.clone()
+        o0.roughness = 0.0
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, camz, o0)?
+        rt.end_frame()?
+        let bl0 = rt.readback_rgba8()?
+        let o5 = o.clone()
+        o5.roughness = 0.5
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, camz, o5)?
+        rt.end_frame()?
+        let bl5 = rt.readback_rgba8()?
+        let o1 = o.clone()
+        o1.roughness = 1.0
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, camz, o1)?
+        rt.end_frame()?
+        let bl1 = rt.readback_rgba8()?
+        let c0 = m3_box_rgb(bl0, 15u64, 15u64)
+        let c5 = m3_box_rgb(bl5, 15u64, 15u64)
+        let c1 = m3_box_rgb(bl1, 15u64, 15u64)
+        assert c0[0] > 40.0 && c0[2] < 8.0
+        assert c1[0] < 8.0 && c1[2] > 40.0
+        assert c5[0] > 15.0 && c5[0] < c0[0] && c5[2] > 15.0 && c5[2] < c1[2]
+        let er5 = srgb8_from_linear(0.5 * 0.04).to_f64()
+        assert m3_close(c5[0], er5, 6.0) && m3_close(c5[2], er5, 6.0)
+
+        // Capture helper: 6 faces -> 3x2 atlas, dimensions, determinism, upload + clear.
+        let (catlas, cms) = capture_env_atlas(
+            ctx, [0.9, 0.5, 0.2], [0.7, 0.8, 0.9], [0.12, 0.1, 0.1], [0.5, 0.6, 0.4], 16u64,
+        )?
+        assert cms >= 0.0
+        assert catlas.w == 48u64 && catlas.h == 32u64 && catlas.face_px == 16u64
+        assert catlas.blur == 2u64
+        assert catlas.sharp.len() == 48u64 * 32u64 * 4u64
+        assert catlas.rough.len() == 48u64 * 32u64 * 4u64
+        let cnz = 0u64
+        for i in 0..catlas.sharp.len() {
+            if catlas.sharp[i] != 0u8 {
+                cnz += 1u64
+            }
+        }
+        assert cnz > 100u64
+        let chash = std.hash.fnv1a(catlas.sharp.view_of())
+        let cap_set = ctx.env_faces_upload(catlas)?
+        assert cap_set.face_px == 16u64 && cap_set.sharp.w == 48u64
+        ctx.set_env_faces(cap_set)?
+        assert ctx.env_faces_enabled()
+        ctx.clear_env_faces()?
+        assert !ctx.env_faces_enabled()
+        let (catlas2, _) = capture_env_atlas(
+            ctx, [0.9, 0.5, 0.2], [0.7, 0.8, 0.9], [0.12, 0.1, 0.1], [0.5, 0.6, 0.4], 16u64,
+        )?
+        assert std.hash.fnv1a(catlas2.sharp.view_of()) == chash
+        let (cap_set2, cap_ms) = capture_env_faces(
+            ctx, [0.9, 0.5, 0.2], [0.7, 0.8, 0.9], [0.12, 0.1, 0.1], [0.5, 0.6, 0.4], 8u64,
+        )?
+        assert cap_ms >= 0.0 && cap_set2.face_px == 8u64
+        ctx.clear_env_faces()?
+
+        set6.sharp.release(ctx)?
+        set6.rough.release(ctx)?
+        set2.sharp.release(ctx)?
+        set2.rough.release(ctx)?
+        cap_set.sharp.release(ctx)?
+        cap_set.rough.release(ctx)?
+        cap_set2.sharp.release(ctx)?
+        cap_set2.rough.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "wind sway: all VS paths, t determinism, shadow and AO depth follow" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = m3_tall_quad(ctx)?
+        let ground = m3_ground(ctx, 8.0)?
+        let rt = ctx.target(64u64, 64u64)?
+        let clear: [f32; 4] = [0.02, 0.03, 0.06, 1.0]
+        let w = Wind.new(0.5, 1.6, 2.0, [1.0, 0.0])
+        let o = MeshOpts.default()
+        o.sun_color = [0.5, 0.5, 0.5]
+        o.sun_dir = geom.Vec3.new(0.3, 0.6, 0.7)
+        o.ambient = [0.15, 0.15, 0.15]
+        o.receive_shadow = false
+        o.wind = .Some(w)
+        let cam = m3_cam([0.0, 1.2, 4.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], 0.8, 100.0)
+
+        // Main VS: same t deterministic; different t differs.
+        ctx.set_time(0.0)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let img00 = rt.readback_rgba8()?
+        ctx.set_time(0.0)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let img00b = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img00.rgba) == std.hash.fnv1a(img00b.rgba)
+        ctx.set_time(1.5)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let img15 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img00.rgba) != std.hash.fnv1a(img15.rgba)
+        assert ctx.time() == 1.5
+
+        // Wind None and Wind amp 0 are byte-identical, and differ from wind on.
+        let onone = o.clone()
+        onone.wind = .None
+        ctx.set_time(1.5)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, onone)?
+        rt.end_frame()?
+        let inone = rt.readback_rgba8()?
+        assert std.hash.fnv1a(inone.rgba) != std.hash.fnv1a(img15.rgba)
+        let ozero = o.clone()
+        ozero.wind = .Some(Wind.new(0.0, 1.6, 2.0, [1.0, 0.0]))
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ozero)?
+        rt.end_frame()?
+        let izero = rt.readback_rgba8()?
+        assert std.hash.fnv1a(inone.rgba) == std.hash.fnv1a(izero.rgba)
+
+        // Rigid vs instanced phase parity: same world translation -> identical pixels.
+        let rig = o.clone()
+        rig.model = geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))
+        ctx.set_time(1.5)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, rig)?
+        rt.end_frame()?
+        let irig = rt.readback_rgba8()?
+        let b = instance_batch_new()
+        instance_batch_add(mut b, geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0)), [1.0, 1.0, 1.0], false)
+        let batch = ctx.instance_batch(b.view_of())?
+        let iinst = o.clone()
+        ctx.set_time(1.5)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch, iinst)?
+        rt.end_frame()?
+        let iinstimg = rt.readback_rgba8()?
+        assert m3_max_diff(irig, iinstimg) <= 1u64
+        // Instanced VS responds to time too.
+        ctx.set_time(0.0)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh_instanced(mesh, cam, batch, iinst)?
+        rt.end_frame()?
+        let iinst0 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(iinst0.rgba) != std.hash.fnv1a(iinstimg.rgba)
+
+        // Shadow follow: shadow pass uses the same wind + time.
+        let sun = geom.Vec3.new(0.35, 0.85, 0.40)
+        let slen = std.f64.sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z)
+        let eye = geom.Vec3.new(sun.x * 12.0 / slen, sun.y * 12.0 / slen, sun.z * 12.0 / slen)
+        let lvp = geom.Mat4.mul(
+            ortho_projection(6.0, 6.0, 0.5, 30.0),
+            geom.Mat4.look_at(eye, geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0)),
+        )
+        let sc = ShadowConfig {
+            light_view_proj: lvp,
+            map_size: 256u64,
+            bias: -0.0004,
+            normal_bias: 0.05,
+            slope_bias: 0.0003,
+            pcf: .Normal,
+        }
+        let sm = ctx.shadow_map(sc)?
+        let gopts = MeshOpts.default()
+        gopts.sun_dir = sun
+        gopts.sun_color = [1.0, 1.0, 1.0]
+        gopts.ambient = [0.1, 0.1, 0.1]
+        gopts.receive_shadow = true
+        let copts = o.clone()
+        copts.sun_dir = sun
+        copts.sun_color = [1.0, 1.0, 1.0]
+        copts.ambient = [0.1, 0.1, 0.1]
+        copts.cast_shadow = true
+        copts.double_sided = true
+        copts.receive_shadow = false
+        let scam = m3_cam([0.0, 3.5, 7.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], 0.8, 100.0)
+        rt.set_shadow(.Some(sm))?
+
+        // attached at t=1.5
+        ctx.set_time(1.5)?
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, mesh, copts)?
+        sm.end(ctx)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, scam, gopts)?
+        rt.draw_mesh(mesh, scam, copts)?
+        rt.end_frame()?
+        let satt15 = rt.readback_rgba8()?
+        // detached: shadow at t=0, main at t=1.5 -> differs from attached (shadow moved)
+        ctx.set_time(0.0)?
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, mesh, copts)?
+        sm.end(ctx)?
+        ctx.set_time(1.5)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, scam, gopts)?
+        rt.draw_mesh(mesh, scam, copts)?
+        rt.end_frame()?
+        let sdet = rt.readback_rgba8()?
+        assert std.hash.fnv1a(satt15.rgba) != std.hash.fnv1a(sdet.rgba)
+        assert m3_max_diff(satt15, sdet) > 5u64
+        // attached at t=0 differs from attached at t=1.5
+        ctx.set_time(0.0)?
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, mesh, copts)?
+        sm.end(ctx)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, scam, gopts)?
+        rt.draw_mesh(mesh, scam, copts)?
+        rt.end_frame()?
+        let satt0 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(satt15.rgba) != std.hash.fnv1a(satt0.rgba)
+
+        // Instanced shadow VS. Phase parity: one identity instance matches rigid.
+        let ib = instance_batch_new()
+        instance_batch_add(mut ib, geom.Mat4.identity(), [1.0, 1.0, 1.0], false)
+        let ibatch = ctx.instance_batch(ib.view_of())?
+        ctx.set_time(1.5)?
+        sm.begin(ctx)?
+        sm.draw_mesh_instanced(ctx, mesh, ibatch, copts)?
+        sm.end(ctx)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, scam, gopts)?
+        rt.draw_mesh(mesh, scam, copts)?
+        rt.end_frame()?
+        let sinst15 = rt.readback_rgba8()?
+        assert m3_max_diff(satt15, sinst15) <= 1u64
+        // Instanced shadow caster moves with time (main fixed at 1.5).
+        ctx.set_time(0.0)?
+        sm.begin(ctx)?
+        sm.draw_mesh_instanced(ctx, mesh, ibatch, copts)?
+        sm.end(ctx)?
+        ctx.set_time(1.5)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, scam, gopts)?
+        rt.draw_mesh(mesh, scam, copts)?
+        rt.end_frame()?
+        let sinst_det = rt.readback_rgba8()?
+        assert std.hash.fnv1a(sinst15.rgba) != std.hash.fnv1a(sinst_det.rgba)
+        rt.set_shadow(.None)?
+
+        // AO depth pre-pass (rigid + instanced): depth moves with t; amp 0 == None;
+        // rigid vs instanced parity.
+        let rtd = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true })?
+        let dopts = o.clone()
+        ctx.set_time(0.0)?
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth(mesh, cam, dopts)?
+        rtd.end_frame()?
+        let d0 = rtd.readback_depth_f32()?
+        ctx.set_time(1.5)?
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth(mesh, cam, dopts)?
+        rtd.end_frame()?
+        let d15 = rtd.readback_depth_f32()?
+        let ndiff = 0u64
+        for i in 0..d0.len() {
+            let dd = d0[i] - d15[i]
+            let ad = if dd < 0.0 { -dd } else { dd }
+            if ad > 1.0e-4 {
+                ndiff += 1u64
+            }
+        }
+        assert ndiff > 20u64
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth(mesh, cam, onone)?
+        rtd.end_frame()?
+        let dn = rtd.readback_depth_f32()?
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth(mesh, cam, ozero)?
+        rtd.end_frame()?
+        let dz = rtd.readback_depth_f32()?
+        let same_dn = true
+        for i in 0..dn.len() {
+            if dn[i] != dz[i] {
+                same_dn = false
+            }
+        }
+        assert same_dn
+        // instanced depth pre-pass responds to time and matches rigid parity at the same t.
+        ctx.set_time(1.5)?
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth_instanced(mesh, cam, ibatch, dopts)?
+        rtd.end_frame()?
+        let di15 = rtd.readback_depth_f32()?
+        let max_par = 0.0
+        for i in 0..d15.len() {
+            let dd = d15[i] - di15[i]
+            let ad = if dd < 0.0 { -dd } else { dd }
+            if ad > max_par {
+                max_par = ad
+            }
+        }
+        assert max_par < 1.0e-4
+        ctx.set_time(0.0)?
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth_instanced(mesh, cam, ibatch, dopts)?
+        rtd.end_frame()?
+        let di0 = rtd.readback_depth_f32()?
+        let ndiffi = 0u64
+        for i in 0..di0.len() {
+            let dd = di0[i] - di15[i]
+            let ad = if dd < 0.0 { -dd } else { dd }
+            if ad > 1.0e-4 {
+                ndiffi += 1u64
+            }
+        }
+        assert ndiffi > 20u64
+
+        ibatch.release(ctx)?
+        sm.release(ctx)?
+        rtd.release()?
+        batch.release(ctx)?
+        mesh.release(ctx)?
+        ground.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "backlight floor keeps shadowed translucency above the floor and is a no-op unshadowed" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let recv = m3_plane(ctx, 2.0)?
+        let caster = m3_plane(ctx, 2.0)?
+        let rt = ctx.target(32u64, 32u64)?
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let cam = m3_cam_z(4.0)
+        // Sun behind the receiver (toward -Z); caster at z=-0.5 blocks it.
+        let sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        let lvp = geom.Mat4.mul(
+            ortho_projection(3.0, 3.0, 0.1, 20.0),
+            geom.Mat4.look_at(geom.Vec3.new(0.0, 0.0, -5.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0)),
+        )
+        let sc = ShadowConfig {
+            light_view_proj: lvp,
+            map_size: 256u64,
+            bias: -0.0004,
+            normal_bias: 0.05,
+            slope_bias: 0.0003,
+            pcf: .Normal,
+        }
+        let sm = ctx.shadow_map(sc)?
+        let copts = MeshOpts.default()
+        copts.model = geom.Mat4.translation(geom.Vec3.new(0.0, 0.0, -0.5))
+        copts.cast_shadow = true
+        copts.double_sided = true
+        copts.receive_shadow = false
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, caster, copts)?
+        sm.end(ctx)?
+        rt.set_shadow(.Some(sm))?
+        let rb = MeshOpts.default()
+        rb.sun_dir = sun_dir
+        rb.sun_color = [0.5, 0.5, 0.5]
+        rb.ambient = [0.05, 0.05, 0.05]
+        rb.translucency = 0.9
+        rb.receive_shadow = true
+        rb.backlight_floor = 0.0
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(recv, cam, rb)?
+        rt.end_frame()?
+        let sh0 = rt.readback_rgba8()?
+        let rb35 = rb.clone()
+        rb35.backlight_floor = 0.35
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(recv, cam, rb35)?
+        rt.end_frame()?
+        let sh35 = rt.readback_rgba8()?
+        let l0 = m3_box_luma(sh0, 15u64, 15u64)
+        let l35 = m3_box_luma(sh35, 15u64, 15u64)
+        assert l35 > l0 + 40.0
+        assert m3_close(l0, srgb8_from_linear(0.05).to_f64(), 8.0)
+        assert m3_close(l35, srgb8_from_linear(0.05 + 0.5 * 0.35 * 0.9).to_f64(), 10.0)
+
+        // Unshadowed: floor 0 and 0.35 are byte-identical (max(sun_vis, floor) = 1).
+        rt.set_shadow(.None)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(recv, cam, rb)?
+        rt.end_frame()?
+        let un0 = rt.readback_rgba8()?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(recv, cam, rb35)?
+        rt.end_frame()?
+        let un35 = rt.readback_rgba8()?
+        assert m3_max_diff(un0, un35) == 0u64
+        assert m3_box_luma(un0, 15u64, 15u64) > l0 + 60.0
+
+        sm.release(ctx)?
+        caster.release(ctx)?
+        recv.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "aerial perspective: distance and height in-scatter toward horizon colour with sun hint" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = m3_plane(ctx, 2.0)?
+        let rt = ctx.target(32u64, 32u64)?
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let base = MeshOpts.default()
+        base.sun_color = [0.0, 0.0, 0.0]
+        base.ambient = [0.2, 0.2, 0.2]
+        base.receive_shadow = false
+        let cam = m3_cam_z(10.0)
+
+        // Off / strength 0 / density 0 are byte-identical to the base draw.
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, base)?
+        rt.end_frame()?
+        let ioff = rt.readback_rgba8()?
+        let a0 = base.clone()
+        a0.aerial = .Some(Aerial.new([1.0, 0.5, 0.25], 0.0, 0.05, 0.0, 0.0, 0.5))
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, a0)?
+        rt.end_frame()?
+        let ia0 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(ioff.rgba) == std.hash.fnv1a(ia0.rgba)
+        let ad0 = base.clone()
+        ad0.aerial = .Some(Aerial.new([1.0, 0.5, 0.25], 1.0, 0.0, 0.0, 0.0, 0.5))
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ad0)?
+        rt.end_frame()?
+        let iad0 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(ioff.rgba) == std.hash.fnv1a(iad0.rgba)
+
+        // Distance in-scatter: density 0.05, distance 10 -> f = 1 - exp(-0.5).
+        let al = base.clone()
+        al.aerial = .Some(Aerial.new([1.0, 0.5, 0.25], 1.0, 0.05, 0.0, 0.0, 0.0))
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, al)?
+        rt.end_frame()?
+        let ial = rt.readback_rgba8()?
+        let rgb = m3_box_rgb(ial, 15u64, 15u64)
+        let f = 1.0 - std.f64.exp(-0.5)
+        let er = srgb8_from_linear((0.2 + (1.0 - 0.2) * f).to_f32()).to_f64()
+        let eg = srgb8_from_linear((0.2 + (0.5 - 0.2) * f).to_f32()).to_f64()
+        let eb = srgb8_from_linear((0.2 + (0.25 - 0.2) * f).to_f32()).to_f64()
+        assert m3_close(rgb[0], er, 4.0)
+        assert m3_close(rgb[1], eg, 4.0)
+        assert m3_close(rgb[2], eb, 4.0)
+
+        // Height falloff: at world y=100 with base_y 0 and scale height 50 the
+        // density term is exp(-2) smaller -> far less in-scatter.
+        let ah = base.clone()
+        ah.model = geom.Mat4.translation(geom.Vec3.new(0.0, 100.0, 0.0))
+        ah.aerial = .Some(Aerial.new([1.0, 0.5, 0.25], 1.0, 0.05, 50.0, 0.0, 0.0))
+        let camh = m3_cam([0.0, 100.0, 10.0], [0.0, 100.0, 0.0], [0.0, 1.0, 0.0], std.f32.PI / 2.0, 100.0)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, camh, ah)?
+        rt.end_frame()?
+        let iah = rt.readback_rgba8()?
+        let rgbh = m3_box_rgb(iah, 15u64, 15u64)
+        let hf = std.f64.exp(-100.0 / 50.0)
+        let fh = 1.0 - std.f64.exp(-0.05 * hf * 10.0)
+        let erh = srgb8_from_linear((0.2 + (1.0 - 0.2) * fh).to_f32()).to_f64()
+        assert m3_close(rgbh[0], erh, 4.0)
+        assert rgbh[0] < rgb[0] - 5.0
+
+        // Sun-side hint: view direction (0,0,-1) toward sun (0,0,-1) doubles the
+        // in-scatter colour; opposite sun direction is identical to hint 0.
+        let ash = base.clone()
+        ash.sun_dir = geom.Vec3.new(0.0, 0.0, -1.0)
+        ash.aerial = .Some(Aerial.new([0.4, 0.4, 0.4], 1.0, 0.05, 0.0, 0.0, 1.0))
+        let as0 = ash.clone()
+        as0.aerial = .Some(Aerial.new([0.4, 0.4, 0.4], 1.0, 0.05, 0.0, 0.0, 0.0))
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ash)?
+        rt.end_frame()?
+        let ihint = rt.readback_rgba8()?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, as0)?
+        rt.end_frame()?
+        let inohint = rt.readback_rgba8()?
+        let f2 = 1.0 - std.f64.exp(-0.5)
+        let ehint = srgb8_from_linear((0.2 + 0.6 * f2).to_f32()).to_f64()
+        let eno = srgb8_from_linear((0.2 + 0.2 * f2).to_f32()).to_f64()
+        let rh = m3_box_rgb(ihint, 15u64, 15u64)
+        let rn = m3_box_rgb(inohint, 15u64, 15u64)
+        assert m3_close(rh[0], ehint, 4.0)
+        assert m3_close(rn[0], eno, 4.0)
+        let ao = as0.clone()
+        ao.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ao)?
+        rt.end_frame()?
+        let iopp = rt.readback_rgba8()?
+        assert m3_max_diff(iopp, inohint) <= 1u64
+
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "detail overlay: world-UV and mesh-UV modulation, +-strength range, off byte-identical" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = m3_plane(ctx, 2.0)?
+        let rt = ctx.target(32u64, 32u64)?
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let cam = m3_cam_z(2.0)
+        let td = ctx.texture_mip(m3_detail_split_tex().view_of(), 8u64, 8u64, false, true)?
+        let base = MeshOpts.default()
+        base.sun_color = [0.0, 0.0, 0.0]
+        base.ambient = [0.5, 0.5, 0.5]
+        base.receive_shadow = false
+
+        // Base (no detail): 0.5 linear everywhere.
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, base)?
+        rt.end_frame()?
+        let off = rt.readback_rgba8()?
+        let ebase = srgb8_from_linear(0.5).to_f64()
+        let ebr = srgb8_from_linear(0.625).to_f64()
+        let edk = srgb8_from_linear(0.375).to_f64()
+        assert m3_close(m3_luma(off, 7u64, 15u64), ebase, 2.5)
+        assert m3_close(m3_luma(off, 24u64, 15u64), ebase, 2.5)
+
+        // World-UV mode: scale 0.125 tiles/m; x=-1.06 -> u=-0.133 (wraps dark),
+        // x=+1.06 -> u=+0.133 (bright). factor = 1 +- 0.25.
+        let ow = base.clone()
+        ow.detail_texture = .Some(td)
+        ow.detail_scale = 0.125
+        ow.detail_strength = 0.25
+        ow.detail_world_uv = true
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ow)?
+        rt.end_frame()?
+        let iw = rt.readback_rgba8()?
+        assert m3_close(m3_luma(iw, 7u64, 15u64), edk, 3.5)
+        assert m3_close(m3_luma(iw, 24u64, 15u64), ebr, 3.5)
+
+        // Mesh-UV mode: u=0.23 at x=-1.06 (bright), u=0.77 at x=+1.06 (dark).
+        let ou = ow.clone()
+        ou.detail_world_uv = false
+        ou.detail_scale = 1.0
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, ou)?
+        rt.end_frame()?
+        let iu = rt.readback_rgba8()?
+        assert m3_close(m3_luma(iu, 7u64, 15u64), ebr, 3.5)
+        assert m3_close(m3_luma(iu, 24u64, 15u64), edk, 3.5)
+
+        // Strength 0 with the texture bound is byte-identical to no detail.
+        let os0 = ow.clone()
+        os0.detail_strength = 0.0
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(mesh, cam, os0)?
+        rt.end_frame()?
+        let is0 = rt.readback_rgba8()?
+        assert m3_max_diff(is0, off) == 0u64
+
+        td.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+priv fn m3_box_face(
+    mut pos: Vec<f32>,
+    mut nrm: Vec<f32>,
+    mut uv: Vec<f32>,
+    mut idx: Vec<u32>,
+    cx: f32, cy: f32, cz: f32,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> () {
+    let base = pos.len() / 3u64
+    let xs: [f32; 4] = [cx - ax - bx, cx + ax - bx, cx + ax + bx, cx - ax + bx]
+    let ys: [f32; 4] = [cy - ay - by, cy + ay - by, cy + ay + by, cy - ay + by]
+    let zs: [f32; 4] = [cz - az - bz, cz + az - bz, cz + az + bz, cz - az + bz]
+    for i in 0..4u64 {
+        pos.push(xs[i])
+        pos.push(ys[i])
+        pos.push(zs[i])
+        nrm.push(nx)
+        nrm.push(ny)
+        nrm.push(nz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    idx.push(base.to_u32())
+    idx.push((base + 1u64).to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push(base.to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push((base + 3u64).to_u32())
+}
+
+/// Axis-aligned box centred at (cx,cy,cz) with half extents (hx,hy,hz), outward CCW faces.
+priv fn m3_box(
+    ctx: GpuContext,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(24u64 * 3u64)
+    let nrm = Vec.with_capacity<f32>(24u64 * 3u64)
+    let uv = Vec.with_capacity<f32>(24u64 * 2u64)
+    let idx = Vec.with_capacity<u32>(36u64)
+    m3_box_face(mut pos, mut nrm, mut uv, mut idx, cx + hx, cy, cz, 0.0, hy, 0.0, 0.0, 0.0, hz, 1.0, 0.0, 0.0)
+    m3_box_face(mut pos, mut nrm, mut uv, mut idx, cx - hx, cy, cz, 0.0, 0.0, hz, 0.0, hy, 0.0, -1.0, 0.0, 0.0)
+    m3_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy + hy, cz, 0.0, 0.0, hz, hx, 0.0, 0.0, 0.0, 1.0, 0.0)
+    m3_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy - hy, cz, hx, 0.0, 0.0, 0.0, 0.0, hz, 0.0, -1.0, 0.0)
+    m3_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz + hz, hx, 0.0, 0.0, 0.0, hy, 0.0, 0.0, 0.0, 1.0)
+    m3_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz - hz, 0.0, hy, 0.0, hx, 0.0, 0.0, 0.0, 0.0, -1.0)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn m3_ao_opts(mat2: bool, sun_only: bool, ao_on: bool) -> MeshOpts {
+    let go = MeshOpts.default()
+    go.sun_dir = geom.Vec3.new(0.0, 1.0, 0.0)
+    if sun_only {
+        go.sun_color = [1.0, 1.0, 1.0]
+        go.ambient = [0.0, 0.0, 0.0]
+    } else {
+        go.sun_color = [0.0, 0.0, 0.0]
+        go.ambient = [0.6, 0.6, 0.6]
+    }
+    go.receive_shadow = false
+    go.ao = ao_on
+    if mat2 { go.specular = 0.01 }
+    go
+}
+
+priv fn m3_ao_prepass(rt: RenderTarget, cam: Camera, ground: Mesh, box: Mesh) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let o = MeshOpts.default()
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh_depth(ground, cam, o)?
+    rt.draw_mesh_depth(box, cam, o)?
+    rt.end_frame()?
+}
+
+priv fn m3_ao_frame(
+    rt: RenderTarget,
+    cam: Camera,
+    ground: Mesh,
+    box: Mesh,
+    mat2: bool,
+    sun_only: bool,
+    ao_on: bool,
+) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    let go = m3_ao_opts(mat2, sun_only, ao_on)
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(ground, cam, go)?
+    rt.draw_mesh(box, cam, go)?
+    rt.end_frame()?
+    rt.readback_rgba8()?
+}
+
+/// (min, mean) linear ratio on/off over lit pixels (off red > 0).
+priv fn m3_ratio_stats(on: png.Image, off: png.Image) -> (f64, f64) {
+    let sum = 0.0
+    let minr = 9.0
+    let cnt = 0u64
+    for i in 0..(off.w * off.h) {
+        let at = i * 4u64
+        if off.rgba[at] > 0u8 {
+            let a = linear_from_srgb8(off.rgba[at]).to_f64()
+            let b = linear_from_srgb8(on.rgba[at]).to_f64()
+            let rv = if a > 0.0 { b / a } else { 1.0 }
+            if rv < minr { minr = rv }
+            sum += rv
+            cnt += 1u64
+        }
+    }
+    if cnt == 0u64 { (1.0, 1.0) } else { (minr, sum / cnt.to_f64()) }
+}
+
+test "Ao.full_res contact shadows: full-res AO multiplies the sun term; default is half-res ambient-only" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 160u64
+        let h = 120u64
+        let ground = m3_ground(ctx, 80.0)?
+        let box = m3_box(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true })?
+        let pass = ctx.ao_pass()?
+        let cam = m3_cam([0.0, 2.4, 3.8], [0.0, 0.4, -1.2], [0.0, 1.0, 0.0], 0.959931, 100.0)
+        let ao_rec = Ao.new()
+        ao_rec.radius_m = 0.5
+        ao_rec.strength = 0.35
+        ao_rec.bias_m = 0.02
+        ao_rec.samples = 8u64
+        ao_rec.full_res = false
+
+        // Half-res sun-only: AO does not touch the sun term -> AO on/off frames are
+        // byte-identical (v0.12 behaviour preserved).
+        m3_ao_prepass(rt, cam, ground, box)?
+        pass.compute(rt, cam, ao_rec)?
+        assert pass.gpu_ms_last(ctx) >= 0.0
+        let off_half_sun = m3_ao_frame(rt, cam, ground, box, false, true, false)?
+        let on_half_sun = m3_ao_frame(rt, cam, ground, box, false, true, true)?
+        assert m3_max_diff(off_half_sun, on_half_sun) == 0u64
+
+        // Recommended contact settings (radius 0.5 m, strength 0.35): full_res
+        // reallocates the pass full-res and the sun-term multiply becomes visible.
+        let ao_rec_full = ao_rec
+        ao_rec_full.full_res = true
+        m3_ao_prepass(rt, cam, ground, box)?
+        pass.compute(rt, cam, ao_rec_full)?
+        let off_rec_sun = m3_ao_frame(rt, cam, ground, box, false, true, false)?
+        let on_rec_sun = m3_ao_frame(rt, cam, ground, box, false, true, true)?
+        assert m3_max_diff(off_rec_sun, on_rec_sun) >= 1u64
+        let (rmin_s, rmean_s) = m3_ratio_stats(on_rec_sun, off_rec_sun)
+        assert rmin_s < 1.0 && rmean_s > 0.99
+
+        // Strong AO params (radius 2 m, strength 1) make the contact shadow large:
+        // min ratio well below 1, mean close to 1 (localised to the crease).
+        let ao_strong = ao_rec_full
+        ao_strong.radius_m = 2.0
+        ao_strong.strength = 1.0
+        m3_ao_prepass(rt, cam, ground, box)?
+        pass.compute(rt, cam, ao_strong)?
+        assert pass.gpu_ms_last(ctx) >= 0.0
+        let off_full_sun = m3_ao_frame(rt, cam, ground, box, false, true, false)?
+        let on_full_sun = m3_ao_frame(rt, cam, ground, box, false, true, true)?
+        assert m3_max_diff(off_full_sun, on_full_sun) > 5u64
+        let (fmin_s, fmean_s) = m3_ratio_stats(on_full_sun, off_full_sun)
+        assert fmin_s < 0.92 && fmin_s > 0.45
+        assert fmean_s > 0.98 && fmean_s < 1.0
+
+        // Material-v2 path (specular > 0): same behaviour.
+        m3_ao_prepass(rt, cam, ground, box)?
+        pass.compute(rt, cam, ao_rec)?
+        let off_half_m2 = m3_ao_frame(rt, cam, ground, box, true, true, false)?
+        let on_half_m2 = m3_ao_frame(rt, cam, ground, box, true, true, true)?
+        assert m3_max_diff(off_half_m2, on_half_m2) == 0u64
+        m3_ao_prepass(rt, cam, ground, box)?
+        pass.compute(rt, cam, ao_strong)?
+        let off_full_m2 = m3_ao_frame(rt, cam, ground, box, true, true, false)?
+        let on_full_m2 = m3_ao_frame(rt, cam, ground, box, true, true, true)?
+        let (fmin_m2, _fmean_m2) = m3_ratio_stats(on_full_m2, off_full_m2)
+        assert m3_max_diff(off_full_m2, on_full_m2) > 5u64
+        assert fmin_m2 < 0.93 && fmin_m2 > 0.45
+
+        // Ambient-only full_res still scales ambient (existing AO behaviour).
+        m3_ao_prepass(rt, cam, ground, box)?
+        pass.compute(rt, cam, ao_strong)?
+        let off_amb = m3_ao_frame(rt, cam, ground, box, false, false, false)?
+        let on_amb = m3_ao_frame(rt, cam, ground, box, false, false, true)?
+        let (fmin_a, fmean_a) = m3_ratio_stats(on_amb, off_amb)
+        assert fmin_a < 0.95 && fmean_a > 0.98
+
+        pass.release(ctx)?
+        rt.release()?
+        ground.release(ctx)?
+        box.release(ctx)?
+        ctx.drop()
+    }
+}
+
+priv fn m3_assert_bad_opts(
+    rt: RenderTarget,
+    mesh: Mesh,
+    cam: Camera,
+    batch: InstanceBatch,
+    o: MeshOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let r1 = try {
+        rt.draw_mesh(mesh, cam, o)?
+        0u64
+    } catch {
+        GpuError.BadInput { .. } => 1u64
+        _ => 2u64
+    }
+    rt.end_frame()?
+    assert r1 == 1u64
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let r2 = try {
+        rt.draw_mesh_instanced(mesh, cam, batch, o)?
+        0u64
+    } catch {
+        GpuError.BadInput { .. } => 1u64
+        _ => 2u64
+    }
+    rt.end_frame()?
+    assert r2 == 1u64
+}
+
+test "v0.13 validation: invalid wind/aerial/detail/backlight/time fail typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let rtd = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Srgba8, samples: 1u64, depth_readable: true })?
+        let cam = m3_cam_z(2.0)
+        let mesh = m3_plane(ctx, 2.0)?
+        let b = instance_batch_new()
+        instance_batch_add(mut b, geom.Mat4.identity(), [1.0, 1.0, 1.0], false)
+        let batch = ctx.instance_batch(b.view_of())?
+        let lvp = geom.Mat4.mul(
+            ortho_projection(3.0, 3.0, 0.1, 20.0),
+            geom.Mat4.look_at(geom.Vec3.new(0.0, 0.0, 5.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0)),
+        )
+        let sc = ShadowConfig {
+            light_view_proj: lvp,
+            map_size: 64u64,
+            bias: -0.0004,
+            normal_bias: 0.05,
+            slope_bias: 0.0003,
+            pcf: .Normal,
+        }
+        let sm = ctx.shadow_map(sc)?
+
+        let badw = MeshOpts.default()
+        badw.wind = .Some(Wind.new(0.5, 1.0, 0.0, [1.0, 0.0]))
+        let badb = MeshOpts.default()
+        badb.backlight_floor = 1.5
+        let badd = MeshOpts.default()
+        badd.detail_scale = 0.0
+        let badds = MeshOpts.default()
+        badds.detail_strength = 1.2
+        let bada = MeshOpts.default()
+        bada.aerial = .Some(Aerial.new([0.5, 0.5, 0.5], 1.2, 0.01, 10.0, 0.0, 0.0))
+        let badc = MeshOpts.default()
+        badc.aerial = .Some(Aerial.new([-0.1, 0.5, 0.5], 0.5, 0.01, 10.0, 0.0, 0.0))
+
+        // Main + instanced: each invalid MeshOpts fails BadInput before GPU work.
+        m3_assert_bad_opts(rt, mesh, cam, batch, badw.clone())?
+        m3_assert_bad_opts(rt, mesh, cam, batch, badb)?
+        m3_assert_bad_opts(rt, mesh, cam, batch, badd)?
+        m3_assert_bad_opts(rt, mesh, cam, batch, badds)?
+        m3_assert_bad_opts(rt, mesh, cam, batch, bada)?
+        m3_assert_bad_opts(rt, mesh, cam, batch, badc)?
+
+        // Wind validation in both shadow draw paths and both AO depth paths.
+        // cast_shadow must be true or ShadowMap.draw_mesh skips the draw first.
+        let badw_sh = badw.clone()
+        badw_sh.cast_shadow = true
+        let rsh1 = try {
+            sm.draw_mesh(ctx, mesh, badw_sh)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert rsh1 == 1u64
+        let rsh2 = try {
+            sm.draw_mesh_instanced(ctx, mesh, batch, badw_sh)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert rsh2 == 1u64
+        rtd.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let rd1 = try {
+            rtd.draw_mesh_depth(mesh, cam, badw)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rtd.end_frame()?
+        assert rd1 == 1u64
+        rtd.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let rd2 = try {
+            rtd.draw_mesh_depth_instanced(mesh, cam, batch, badw)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rtd.end_frame()?
+        assert rd2 == 1u64
+
+        // set_time/time: round-trip, NaN rejected, stale context typed.
+        ctx.set_time(1.25)?
+        assert ctx.time() == 1.25
+        let rt_bad = try {
+            ctx.set_time(std.f32.NAN)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert rt_bad == 1u64
+        let rbad1 = try {
+            let _ = ctx.env_faces_upload(env_atlas_new(0u64, 0u64))?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert rbad1 == 1u64
+
+        // Stale context: time() returns 0.0 and set_time fails BadHandle.
+        let stale = ctx
+        batch.release(ctx)?
+        sm.release(ctx)?
+        mesh.release(ctx)?
+        rtd.release()?
+        rt.release()?
+        ctx.drop()
+        assert stale.time() == 0.0
+        let rsel = try {
+            stale.set_time(1.0)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert rsel == 1u64
+    }
+}

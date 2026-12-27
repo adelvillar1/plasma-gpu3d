@@ -6,19 +6,105 @@ window framework**: offscreen render targets (RGBA8 sRGB or HDR RGBA16F, 1× or
 (per-draw model transform and optional cylindrical differential spin for
 animated point patterns without re-uploading), lit textured meshes (with alpha-tested cutout + alpha-to-coverage and double-sided material for
 foliage/cards, mipmapped + anisotropic textures, and the v0.12.0 material model v2: normal maps,
-GGX specular, analytic sky environment reflection, metallic and foliage translucency), instanced
+GGX specular, analytic sky environment reflection, metallic and foliage translucency; v0.13.0: ORM maps,
+2D six-face environment reflections, detail overlay, aerial perspective, wind sway, backlight floor and
+full-res contact-shadow AO), instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
 ambient occlusion from a depth pre-pass (half-res hemisphere AO + bilateral
-blur, sampled by lit meshes for ambient/hemisphere only), runtime-compiled
+blur, sampled by lit meshes for ambient/hemisphere only; optional full-res
+contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.12.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.13.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.13.0 adds **Wave 10 Phase 1 material/lighting v3**, with every default path
+byte-identical to v0.12.0 (all existing pinned hashes unchanged; all new
+uniform lanes are zero when off):
+- **ORM map** `MeshOpts.orm_texture: Option<Texture>` (linear RGBA8, slot 5 /
+  sampler 4, mesh UV): R AO multiplies **ambient + hemisphere only** (never
+  sun/specular/env/translucency/emissive), G multiplies `opts.roughness`, B
+  adds to `opts.metallic` (clamped), A spare. Activating ORM takes the
+  material-v2 path; neutral ORM (255,255,0) renders within 1 LSB of no-ORM.
+- **2D face-set environment** (reflections): `EnvAtlas` ← `env_atlas_new` /
+  `env_atlas_add` / `env_atlas_blur`, `GpuContext.env_faces_upload(atlas) ->
+  EnvFaceSet`, `set_env_faces(set)` / `clear_env_faces()` /
+  `env_faces_enabled()`. Two `3*face_px × 2*face_px` atlases: sharp (sRGB) +
+  pre-blurred rough (sRGB), face order 0 +X, 1 −X, 2 +Y, 3 −Y, 4 +Z, 5 −Z.
+  Face chosen in MSL by the dominant reflection axis; roughness blends
+  sharp → rough; Fresnel F0 from `specular`/`metallic`; env mode 2 overrides
+  the analytic gradient context-wide. Capture helper `capture_env_faces(ctx,
+  zenith, horizon, ground, sun_dir, face_px) -> (EnvFaceSet, ms)` (6 cube-face
+  renders of the analytic dome → Srgba8 readback → upload) and
+  `capture_env_atlas(...) -> (EnvAtlas, ms)` reuse a runtime custom shader;
+  measured 2.8–3.4 ms wall for 6×128² dome-only capture (5–8 ms with app
+  ground/horizon draws; spread 1 face/frame in the app).
+- **Detail overlay** `MeshOpts.detail_texture: Option<Texture>` at texture
+  slot 9 / sampler 7 (linear, mip/aniso capable), `detail_scale: f32` (> 0;
+  default 1), `detail_strength: f32` in `[0,1]` (default 0.25),
+  `detail_world_uv: bool` (default false): scalar luminance `dl = dot(sample,
+  Rec.709)` modulates albedo by `max(1 + detail_strength * (2*dl - 1), 0)`
+  (±`detail_strength`); world-UV samples `(world.x, world.z) * detail_scale`,
+  else `mesh.uv * detail_scale`.
+- **Aerial perspective** `MeshOpts.aerial: Option<Aerial>` (added in
+  `g3d_mesh_fs` only; eye-distance fog is unchanged): `Aerial { colour,
+  density, strength, height_scale, base_y, sun_hint }`; `od = density *
+  strength * 0.5*(exp(-max(frag.y-base_y,0)/height_scale) +
+  exp(-max(eye.y-base_y,0)/height_scale)) * eye_dist` (height factor 1 when
+  `height_scale = 0`), `af = 1 - exp(-od)`, `inscatter = colour *
+  (1 + sun_hint * max(dot(view_dir, sun_dir),0)^4)`, `outc =
+  mix(outc, inscatter, af)` after post-light fog. `strength = 0` or density 0
+  is byte-identical to off.
+- **Wind sway** `MeshOpts.wind: Option<Wind>` `Wind { amp, freq, height, dir
+  }` in all six vertex shaders (main, instanced, shadow depth, instanced
+  shadow, AO depth, instanced AO depth) with one context time
+  `GpuContext.set_time(t)` / `time()` (finite; default 0):
+  `bend = clamp(local.y/height,0,1)^2`; phase = VS hash of the instance/model
+  world translation (20-float instance record unchanged); `gust = sin(t*freq
+  + phase) + 0.35*sin(t*freq*2.3 + phase*1.7 + 1)`; world XZ displacement
+  `normalize(dir) * amp * bend * gust`. Shadow map and AO depth pre-pass use
+  the same `opts.wind` + context time, so they follow automatically.
+- **Backlight floor** `MeshOpts.backlight_floor: f32` (default 0, valid
+  `[0,1]`): translucency transmission uses `trans_vis = max(sun_vis, floor)`
+  (unshadowed fragments unchanged; shadowed foliage keeps a warm minimum).
+- **Contact shadows** `Ao.full_res: bool` (default `false`, on `Ao`): full-res
+  AO raw + blur textures and the AO factor also multiplies the **sun** term in
+  both shading paths (ambient/hemi scaled as before), giving short-range
+  contact shadows; recommended `radius_m ≈ 0.5`, `bias_m ≈ 0.01–0.02`,
+  `samples 8–12`, `strength ≈ 0.35`, day-only. Half-res mode is byte-identical
+  to v0.12.
+- **Unified 160-float mesh uniform block** (`MESH_UNIFORM_FLOATS = 160`, 640
+  bytes; `mesh_uniform_floats` gained trailing `time_s: f32`): 148..152
+  `mat_params4 = (wind amp, freq, height, time)`, 152..156 `mat_params5 =
+  (wind dir x, y, backlight_floor, extra flags bits 1 orm / 2 detail /
+  4 detail_world_uv / 8 aerial / 16 ao_sun)`, 156..160 `mat_params6 = (aerial
+  colour rgb, density*strength)`. Reclaimed always-zero `.w` lanes:
+  75 `aerial_base_y`, 79 `detail_strength`, 87 `aerial_height_scale`, 95
+  `aerial_sun_hint`, 103 `detail_scale`. `G3DDepthU` (AO/shadow depth) is 160
+  bytes: model 16 + view_proj 16 + wind 8 floats. FFI: `gpu3d_draw_mesh`/`_inst`
+  gained `orm_id, detail_id`; `gpu3d_draw_mesh_depth`/`_inst` gained
+  `wind: [f32]`; `gpu3d_ao_compute` gained `full_res` before `strength`; new
+  `gpu3d_ctx_set_env_faces`, `gpu3d_ctx_env_faces_info`, `gpu3d_ctx_set_time`,
+  `gpu3d_ctx_time`. Texture slots: 0 albedo, 1 emissive, 2 shadow, 3 AO,
+  4 normal, 5 ORM, 6 env sharp, 7 env rough, 8 reserved (interior mapping
+  NO-GO, not implemented), 9 detail; samplers 0..7 (8 total; MSL budget is
+  16).
+- **Interior mapping is NOT implemented** (spike 0b NO-GO; slot 8 stays
+  reserved; windows use the app mask fallback). **KI-27 note:** AO is
+  density-limited for tiny mesh detail — add a 512² detail-normal tile (via
+  `normal_texture` + `normal_strength`) for façade/terrain surface detail.
+- 9 new tests in `tests/material3_tests.blood` (1 pure + 8 headless Metal):
+  uniform layout/validation, ORM semantics, env face selection/Fresnel/
+  roughness blend/capture/atlas, wind all-VS/determinism/shadow+AO follow,
+  backlight floor, aerial perspective, detail overlay world-UV vs mesh-UV,
+  `Ao.full_res` contact shadows, typed validation. Bench: new `mat3_*` scenes
+  at 1280×880 (ORM+env, wind, full-res AO, Pcf.Wide; see BENCH.md).
+- Known issues **KI-46..KI-52** in [docs/known-issues.md](docs/known-issues.md).
 
 v0.12.0 adds **material model v2 + instanced draws** (Wave 9 Phase 1b), with
 every default path byte-identical to v0.11.0 (three v0.10 hashes plus the
@@ -428,7 +514,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage, normal_texture, normal_strength, roughness, specular, metallic, env_reflect, translucency }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×), **material v2 (v0.12.0): normal_texture `.None`, normal_strength 0, roughness 1.0, specular 0.0, metallic 0.0, env_reflect 0.0, translucency 0.0** (all-neutral defaults keep the v0.11 Lambert path byte-identical; see the v0.12.0 API section). |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage, normal_texture, normal_strength, roughness, specular, metallic, env_reflect, translucency, orm_texture, detail_texture, detail_scale, detail_strength, detail_world_uv, aerial, wind, backlight_floor }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×), **material v2 (v0.12.0): normal_texture `.None`, normal_strength 0, roughness 1.0, specular 0.0, metallic 0.0, env_reflect 0.0, translucency 0.0**; **material v3 (v0.13.0): orm_texture `.None`, detail_texture `.None`, detail_scale 1.0, detail_strength 0.25, detail_world_uv false, aerial `.None`, wind `.None`, backlight_floor 0.0** (all-neutral defaults keep the v0.11/v0.12 paths byte-identical; see the v0.13.0 API section). |
 | `alpha_cutoff_valid(cutoff: f32) -> bool` (v0.10.0, pure) | True when `cutoff` is finite and in `[0, 1]` (NaN/±Inf/out-of-range false). `draw_mesh`, `ShadowMap.draw_mesh` and `draw_mesh_depth` fail `.BadInput` for an invalid `alpha_cutoff` before any GPU work. |
 | `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. **v0.10.0:** when `alpha_test` is true the fragment is discarded if sampled texture alpha `< alpha_cutoff` (raw straight alpha; before lighting); when `double_sided` is true back-face culling is disabled and back-facing fragments negate the shading normal (`[[front_facing]]`). `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces unless `double_sided`; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write (stored alpha is `albedo.a * alpha`, so an alpha-0 texel with `alpha_test = false` writes RGB with alpha 0). |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
@@ -785,7 +871,7 @@ are byte-identical to AO-off.
 
 | Signature | Meaning |
 | --- | --- |
-| `Ao { radius_m: f32, strength: f32, bias_m: f32, samples: u64, edge_guard: bool }` (`@derive(Copy)`), `Ao.new()` / `.default()` | Settings: default radius 2.0 world units, strength 0.6, bias 0.03, samples 12, edge guard `true`. `samples` must be 1..=16 (`AO_SAMPLES_MIN`/`AO_SAMPLES_MAX`), `radius_m > 0`, `bias_m >= 0`, `strength` in `[0,1]` and finite. Constants: `AO_DEFAULT_RADIUS_M = 2.0`, `AO_DEFAULT_STRENGTH = 0.6`, `AO_DEFAULT_BIAS_M = 0.03`, `AO_DEFAULT_SAMPLES = 12`, `AO_SAMPLES_MIN = 1`, `AO_SAMPLES_MAX = 16`, `AO_BLUR_SIGMA_M = 0.05`, `AO_RANGE_FADE_START = 0.8`. `strength` is snapshotted by `compute`. |
+| `Ao { radius_m: f32, strength: f32, bias_m: f32, samples: u64, edge_guard: bool, full_res: bool }` (`@derive(Copy)`), `Ao.new()` / `.default()` | Settings: default radius 2.0 world units, strength 0.6, bias 0.03, samples 12, edge guard `true`, `full_res = false` (v0.13.0). `samples` must be 1..=16 (`AO_SAMPLES_MIN`/`AO_SAMPLES_MAX`), `radius_m > 0`, `bias_m >= 0`, `strength` in `[0,1]`, all finite. Constants: `AO_DEFAULT_RADIUS_M = 2.0`, `AO_DEFAULT_STRENGTH = 0.6`, `AO_DEFAULT_BIAS_M = 0.03`, `AO_DEFAULT_SAMPLES = 12`, `AO_SAMPLES_MIN = 1`, `AO_SAMPLES_MAX = 16`, `AO_BLUR_SIGMA_M = 0.05`, `AO_RANGE_FADE_START = 0.8`. `strength` is snapshotted by `compute`. **v0.13.0:** `full_res = true` allocates full-res raw/blur AO textures and also multiplies the sun term (contact shadows; `radius_m ≈ 0.5`, `bias_m ≈ 0.01–0.02`, `strength ≈ 0.35`; default false = v0.12 half-res ambient-only). |
 | `AoPass` (`@derive(Copy, Eq, Show)`, `priv id`) | Context-owned AO pass: owns half-res raw/blur (`ceil(w/2) × ceil(h/2)`) and full-res `RGBA16Float` AO textures, lazily sized per target (re-allocated when dimensions change; one pass per target size). |
 | `GpuContext.ao_pass(ctx) -> AoPass fails { GpuError }` | Create a pass (`.BadHandle` on a stale context). |
 | `AoPass.compute(pass, rt, cam: Camera, ao: Ao) fails { GpuError }` | Runs the 3 passes (half-res AO, blur, full-res apply) in one command buffer (commit + wait; updates `pass.gpu_ms_last()`), requires `rt.depth_readable` (else `.UnsupportedFormat`) and a completed frame (`rt` prepass; else `.FrameState`), validates `ao` (`.BadInput`), and binds the result to `rt` (also stores `ao.strength`). `cam` must match the camera/aspect used for the depth pre-pass. `.BadHandle` for stale target/pass. |
@@ -842,7 +928,7 @@ sh.release(ctx)?;
 | `pack_points(positions, colors, sizes, alphas) -> Option<Vec<f32>>` | `8n` floats `[x,y,z, r,g,b,a, size]`; the packed alpha is **`colors[3]`**; `alphas` is length-validated only (values ignored, never multiplied). `.None` on length mismatch or `n == 0`. |
 | `pack_points_uniform(positions, colors, size, alpha) -> Option<Vec<f32>>` | Same with `colors` = `3n` and shared size/alpha. |
 | `pack_mesh(positions, normals, uvs) -> Option<Vec<f32>>` | `8n` floats `[px,py,pz, nx,ny,nz, u,v]`. |
-| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_map_strength, alpha, shadow) -> Vec<f32>` | The 124-float lit-mesh uniform block (layout documented on the function; v0.4 adds `view`, `tint`, fog; v0.5 adds `fog_params.z` pre-light flag and `hemi` sky/ground/enabled; v0.6 adds `light_view_proj` at 104..120 and `shadow_params` enabled/bias/normal_bias/slope_bias at 120..124; v0.7.0 puts `pcf` wide flag at `params.w`, index 83). |
+| `mesh_uniform_floats(model, view, view_proj, normal_mat, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_map_strength, alpha, shadow, env, mat, cam_pos, instanced, time_s) -> Vec<f32>` | The 160-float lit-mesh uniform block (v0.13.0; 640 bytes; layout documented on the function and in the v0.13.0 API section: v0.4 adds `view`/`tint`/fog, v0.5 `fog_params.z` + `hemi`, v0.6 `light_view_proj` 104..120 + `shadow_params` 120..124, v0.7.0 pcf wide at index 83, v0.12.0 env/mat/cam_pos/instanced 124..152, **v0.13.0 `mat_params4` wind 148..152, `mat_params5` dir+floor+flags 152..156, `mat_params6` aerial colour+density 156..160, plus reclaimed lanes 75/79/87/95/103**; `mat` supplies the v0.13 fields, `time_s` = `GpuContext.time()`). |
 | `QuadTransform { a, b, c, d, tx, ty }` (`@derive(Copy)`) | 2×3 affine map from unit-quad `(u,v)` to viewport pixels. |
 | `QuadTransform.new(a,b,c,d,tx,ty)`, `.identity()`, `.translate(tx,ty)`, `.from_rect(x,y,w,h)`, `.rotate(rad)`, `.compose(outer, inner)` | Constructors and composition (`outer(inner(u,v))`). |
 | `QuadTransform.apply(t, u, v) -> (f32, f32)`, `.inverse(t, x, y) -> Option<(f32, f32)>` | Forward map, and pixel → unit-quad inverse (`.None` when singular). |
@@ -850,7 +936,7 @@ sh.release(ctx)?;
 | `quad_uv(index: u64) -> (f32, f32)` | Corner UVs of the quad's six vertices (`(0,0),(1,0),(0,1)` and `(0,1),(1,0),(1,1)`). |
 | `srgb8_from_linear(v: f32) -> u8` | Linear light → sRGB byte (clamped, NaN → 0, rounded). |
 | `linear_from_srgb8(b: u8) -> f32` | sRGB byte → linear light (exact inverse at byte granularity). |
-| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 124`, `SHADOW_MAP_MIN = 16`, `SHADOW_MAP_DEFAULT = 2048`, `SHADOW_MAP_MAX = 4096` | Packing and shadow-map constants. |
+| `POINT_FLOATS = 8`, `MESH_VERTEX_FLOATS = 8`, `MESH_UNIFORM_FLOATS = 160`, `SHADOW_MAP_MIN = 16`, `SHADOW_MAP_DEFAULT = 2048`, `SHADOW_MAP_MAX = 4096` | Packing and shadow-map constants (v0.13.0: `MESH_UNIFORM_FLOATS` 152 → 160; `ENV_FACE_COUNT = 6`). |
 
 ### Readback (`src/readback.blood`)
 
@@ -873,6 +959,25 @@ sh.release(ctx)?;
 | Signature | Meaning |
 | --- | --- |
 | `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere + HDR post (4× MSAA `Rgba16f` 1280×880, UnrealBloom 0.55/0.8/0.85 + ACES: post-only, and scene [32768 tris + 1024 additive points] + post) + SSAO scene + v0.11.0 card field (576 overlapping leaf cutout cards 4× MSAA `Rgba16f` + PostChain ACES-only, no-mip cutoff vs mip+Aniso8 cutoff vs mip+Aniso8+A2C) for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
+
+### Material v3: ORM, face-set env, detail, aerial, wind, backlight, contact AO (v0.13.0; `src/draw.blood`, `src/env_faces.blood`, `src/context.blood`, `src/ao.blood`, `src/shadow.blood`, `src/pack.blood`, `src/gpu3d_metal.m`)
+
+| Signature | Meaning |
+| --- | --- |
+| `MeshOpts.orm_texture: Option<Texture>` | ORM map (linear RGBA8, slot 5 / sampler 4, sampled with mesh UV through the texture's own mip/wrap sampler): R AO multiplies ambient + hemisphere only (never sun/specular/env/translucency/emissive); G multiplies `opts.roughness`; B adds to `opts.metallic` (clamped 0..1); A spare. `.None` (default) binds 1×1 white. Default `opts.roughness = 1.0`, `opts.metallic = 0.0` for mapped draws. |
+| `MeshOpts.detail_texture: Option<Texture>`, `detail_scale: f32`, `detail_strength: f32`, `detail_world_uv: bool` | Detail overlay at slot 9 / sampler 7 (default `.None`, 1.0, 0.25, false). `detail_scale` must be finite `> 0`; `detail_strength` in `[0,1]`; `dl = dot(sample.rgb, (0.2126,0.7152,0.0722))`, factor `max(1 + detail_strength*(2*dl - 1), 0)` multiplies albedo after tint/inst_tint and pre-light fog; UVs = `(world.x, world.z)*detail_scale` when `detail_world_uv`, else `in.uv*detail_scale`. Strength 0 or `.None` leaves albedo untouched (byte-identical). |
+| `Aerial { colour: [f32;3], density: f32, strength: f32, height_scale: f32, base_y: f32, sun_hint: f32 }` (`@derive(Copy)`), `Aerial.new(colour, density, strength, height_scale, base_y, sun_hint)` | Per-mesh aerial perspective in `g3d_mesh_fs` only (eye-distance `Fog` unchanged). Validation: finite colour ≥ 0, density ≥ 0, strength in `[0,1]`, height_scale ≥ 0 (0 disables height falloff), finite base_y, sun_hint in `[0,1]`. Shader: `hf = exp(-max(y - base_y, 0)/height_scale)` (1 if height_scale 0), `od = density*strength*0.5*(hf_frag + hf_eye)*eye_dist`, `af = 1 - exp(-od)`, `inscatter = colour*(1 + sun_hint*max(dot(normalize(wpos-eye), sun_dir),0)^4)`, `outc = mix(outc, inscatter, af)` after post-light fog; strength 0 or density 0 is byte-identical. |
+| `Wind { amp: f32, freq: f32, height: f32, dir: [f32;2] }` (`@derive(Copy)`), `Wind.new(amp, freq, height, dir)`, `wind_valid(w) -> bool` | Wind sway in all six vertex shaders (main, instanced, shadow, instanced shadow, AO depth, instanced AO depth): `amp >= 0`, `height > 0`, `freq` finite, `dir` finite non-zero XZ, all finite. `bend = clamp(local.y/height, 0, 1)^2`; `ph = fract(sin(dot(seed.xz, (12.9898, 78.233)))*43758.5453)*(2π)` where `seed = (u.model * im)(0,0,0,1)` (rigid uses `u.model` origin; instanced uses `u.model*im` so the 20-float instance record is unchanged); `gust = sin(t*freq + ph) + 0.35*sin(t*freq*2.3 + ph*1.7 + 1)`; world XZ displacement `normalize(dir) * (amp * bend * gust)`. `amp = 0` or `.None` takes the v0.12 path (byte-identical). Invalid wind fails `.BadInput` in draw_mesh, draw_mesh_instanced, ShadowMap.draw_mesh/_instanced (after `cast_shadow` gate) and draw_mesh_depth/_instanced. Backlight is unaffected; normals are not rotated. |
+| `MeshOpts.backlight_floor: f32` | Default 0.0, valid `[0,1]` (invalid `.BadInput` via `mat_params_valid`). In translucency only: `trans_vis = max(sun_vis, floor)`; unshadowed fragments unchanged, shadowed canopy keeps a warm minimum transmission. |
+| `GpuContext.set_time(ctx, t: f32) -> () fails { GpuError }`, `GpuContext.time(ctx) -> f32` | Context-wide wind time (default 0, finite only else `.BadInput`; stale context → `.BadHandle` / `time()` 0). Read by every draw wrapper for `mesh_uniform_floats` and by the AO depth wind array; one value per frame keeps main, shadow and AO attached. |
+| `EnvFaceSet { sharp: Texture, rough: Texture, face_px: u64 }` (`@derive(Copy)`), `EnvAtlas { w, h, face_px, blur, sharp: Vec<u8>, rough: Vec<u8> }`, `env_atlas_new(face_px, blur)`, `env_atlas_add(mut a, face, img: png.Image) -> ()`, `env_atlas_blur(mut a) -> ()` | Six-face 2D reflection atlas pair (sharp sRGB + box-blurred rough sRGB; `3*face_px × 2*face_px`, face order 0 +X, 1 −X, 2 +Y, 3 −Y, 4 +Z, 5 −Z). `ENV_FACE_COUNT = 6`. `env_atlas_add` ignores out-of-range faces / size mismatch; `env_atlas_blur` blurs each face cell in place (`blur` texels, two separable passes, clamp-to-cell-edge; `blur = 0` copies sharp to rough). |
+| `GpuContext.env_faces_upload(ctx, a: EnvAtlas) -> EnvFaceSet`, `set_env_faces(ctx, set)`, `clear_env_faces(ctx)`, `env_faces_enabled(ctx) -> bool` | Uploads both sRGB textures (clamp, no mips) and binds the face set context-wide (`env mode 2`, overrides analytic `set_env` gradient for all lit draws on every target). `.BadInput` for `face_px == 0` or atlas dims ≠ `(3*face_px, 2*face_px)`; `.BadHandle` on stale context/textures. Textures must stay alive while bound. In MSL: dominant reflection axis selects face; roughness linearly blends sharp → rough; Fresnel `F0 + (max(1 - roughness, F0) - F0)*(1-ndv)^5`, `F0 = mix(0.04*specular, albedo, metallic)`. |
+| `capture_env_atlas(ctx, zenith, horizon, ground, sun_dir, face_px) -> (EnvAtlas, f64) fails { GpuError }`, `capture_env_faces(...) -> (EnvFaceSet, f64) fails { GpuError }`, `env_face_basis(face) -> (Vec3, Vec3, Vec3)` | Reference capture helper: 6 face renders of the analytic dome via a runtime `CustomShader` into an `Srgba8` render target, readback, CPU atlas assembly, box blur (`blur = max(1, face_px/8)`) and upload (`capture_env_faces`). `face_px` 1..2048 (`.BadInput` outside); `ms` is wall ms of render+readback+atlas build (`capture_env_atlas`) or including the two texture uploads (`capture_env_faces`); 6×128² measured 2.8–3.4 ms dome-only; app ground/horizon adds ~5–8 ms one-time. `env_face_basis` returns (normal, U, V) for face 0..5. |
+| `Ao.full_res: bool` (v0.13.0; default `false`) | On `Ao`: full-resolution raw + blur AO textures (`w × h` instead of half) and the AO factor also multiplies the **sun** term (diffuse, sun specular, back-lit translucency) through extra flag bit 16; ambient/hemisphere scaling as before. Recommended `radius_m ≈ 0.5`, `bias_m ≈ 0.01–0.02`, `samples 8–12`, `strength ≈ 0.35`, day-only. Cost at 1280×880 (12 samples, crease bench): full pass 0.64–0.85 ms GPU / 1.01–1.22 ms wall vs half 0.21–0.38 ms GPU; +13.5 MB RGBA16F (`Rgba16f` raw+blur full res). Switching reallocates the pass's textures; half-res mode is byte-identical to v0.12. |
+| Texture slots (lit-mesh fragment) | 0 albedo, 1 emissive, 2 shadow, 3 AO, 4 normal, 5 ORM, 6 env sharp, 7 env rough, **8 reserved (interior mapping; NOT implemented)**, 9 detail. Samplers 0 albedo, 1 emissive/shadow, 2 AO, 3 normal, 4 ORM, 5 env faces (linear clamp), 6 unused/reserved, 7 detail; 8 samplers total (Metal allows 16 per stage). |
+| Mesh uniform block 152 → 160 floats (640 B) | `MESH_UNIFORM_FLOATS = 160`. 148..152 `mat_params4 = (wind amp, freq, height, time_s)`; 152..156 `mat_params5 = (wind dir x, y, backlight_floor, extra_flags)`; 156..160 `mat_params6 = (aerial r, g, b, density*strength)`. `extra_flags` bits: 1 ORM, 2 detail, 4 detail world-UV, 8 aerial, 16 ao_sun (staged by the C bridge from the bound `Ao.full_res`). Reclaimed v0.12 `.w` lanes: 75 `ambient.w = aerial_base_y`, 79 `emissive.w = detail_strength`, 87 `tint.w = aerial_height_scale`, 95 `fog_params.w = aerial_sun_hint`, 103 `hemi_ground.w = detail_scale` (0 when the feature is off; `mat_params2.z` is env mode 0/1/2). `mesh_uniform_floats` gained trailing `time_s: f32` and packs all v0.13 terms from `mat`. |
+| FFI (C bridge) changes | `gpu3d_draw_mesh(ch, tid, mid, albedo_id, emissive_id, normal_id, orm_id, detail_id, u, u_n, flags, alpha_cutoff)` and `gpu3d_draw_mesh_inst(..., inst_id, albedo_id, emissive_id, normal_id, orm_id, detail_id, u, u_n, flags, alpha_cutoff)` gained the two texture ids; `gpu3d_draw_mesh_depth` / `_inst` gained `const float *wind, size_t wind_n` (8 floats: amp, freq, height, time, dir.x, dir.y, 0, 0) and `G3DDepthU` is now 160 bytes (model 16 + view_proj 16 + wind 8 floats); `gpu3d_ao_compute` gained `uint64_t full_res` before `strength`; new `gpu3d_ctx_set_env_faces(ch, sharp_id, rough_id, face_px)`, `gpu3d_ctx_env_faces_info(ch, out4)`, `gpu3d_ctx_set_time(ch, t)`, `gpu3d_ctx_time(ch) -> f64`. Shadow depth draws use the same 160-float block (640 bytes) and `u_n >= 160`. |
+| Consumer-visible (KI-51) | `MeshOpts` +8 fields (struct literals must add them), `Ao` +`full_res` (struct literals must add it), `MESH_UNIFORM_FLOATS` 152 → 160, `mesh_uniform_floats` +`time_s`, new public types/functions above (plus `bench_v13`). Defaults are byte-identical to v0.12.0 (all existing pinned hashes unchanged; tail and reclaimed lanes are 0). |
 
 ### Material model v2 and instancing (v0.12.0; `src/draw.blood`, `src/context.blood`, `src/buffers.blood`, `src/pack.blood`, `src/gpu3d_metal.m`)
 
@@ -1314,6 +1419,42 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   AO depth passes). `alpha_to_coverage` and cutout still interact as v0.11.
   Instance tint is multiplied into albedo before lighting; depth passes ignore
   tint and material v2.
+- **Material v3 and contact AO (v0.13.0):** ORM is a linear RGBA8 map sampled in
+  mesh UV (R AO ambient+hemi only, G roughness multiplier, B metalness add, A
+  spare; neutral identity `(255,255,0)`); **no interior mapping / window
+  parallax** (spike 0b NO-GO; slot 8 stays reserved; app mask fallback). **AO
+  is density-limited for tiny mesh detail (KI-27)** — add a 512² detail-normal
+  tile via `normal_texture` + `normal_strength` for façade/terrain micro
+  detail. Face-set env is a two-texture 3×2 atlas pair (sharp + box-blurred
+  rough at `face_px/8`), face selection by dominant reflection axis (no
+  cross-face filtering/edge blending, no prefiltered GGX roughness levels, no
+  refraction/occlusion/bounce; roughness linearly blends sharp→rough); the
+  capture helper renders the analytic dome only (not the scene), 6×`face_px`
+  Srgba8 readbacks + upload (~2.8–3.4 ms wall at 128² dome-only, 5–8 ms with
+  app ground/horizon — spread 1 face/frame in the app). Detail overlay is a
+  scalar-luminance modulation ±`detail_strength` (after tint/inst_tint;
+  world-UV uses world x,z only — vertical faces should use mesh UV), no colour
+  detail or normal perturbation. Aerial perspective is per-fragment post-light
+  in-scatter in `g3d_mesh_fs` only (no points/quads/custom shaders, no
+  volumetric/crepuscular rays/sky occlusion; `strength=0`/`density=0` is
+  byte-identical). Wind is vertex-stage sway with `bend = (y/height)²` and a
+  single context `set_time`; normals are not rotated, no branch/twist, phase
+  comes from the model/instance world translation hash only (constant per
+  mesh; no seed override), and shadow/AO depth passes follow only when drawn
+  with the same `opts.wind` and context time. Backlight floor raises only the
+  shadowed translucency transmission (`max(sun_vis, floor)`), unshadowed
+  fragments unchanged. `Ao.full_res` contact shadows double the AO raw/blur
+  textures (~+13.5 MB RGBA16F at 1280×880), multiply sun diffuse, sun specular
+  and back-lit transmission by the AO factor (ambient/hemi scaled as before),
+  and cost ~0.64–0.85 ms GPU full pass / +0.42–0.64 ms delta at 12 samples in
+  the 1280×880 crease bench (day-only recommendation; the toggle reallocates
+  the pass textures). Texture/sampler budget: slots 0–9, samplers 0–7 (8 of
+  Metal's 16) — slot 8 reserved, sampler 6 unused; all slots bound per draw
+  (white 1×1 stand-ins when unset). `MeshOpts` +8 fields, `Ao` +`full_res`,
+  `MESH_UNIFORM_FLOATS` 152 → 160, `mesh_uniform_floats` +`time_s`; struct-
+  literal consumers and direct callers must update (`MeshOpts.default()`
+  unaffected; defaults byte-identical to v0.12.0). All limits are chronicled in
+  KI-46..KI-52.
 - No BGRA upload (use `draw_textured_quad` presentation through the bridge for
   UI composition; `readback_rgba8` is RGBA).
 - No cross-machine golden bit-exactness guarantee: same device + same input is
@@ -1551,6 +1692,37 @@ window):
   instanced forward works); `instanced draw validation, handle lifecycle and
   error typing` (singular model and invalid cutoff BadInput on forward/depth/
   shadow, double release and stale batch BadHandle).
+- `tests/material3_tests.blood` (9, v0.13.0; 1 pure + 8 headless Metal):
+  `v0.13.0 uniform 160 floats: wind/backlight/flags/aerial/detail lanes and
+  validation` (pure: default tail/reclaimed lanes zero, all-active wind/dir/
+  floor/flags=15/aerial/detail slots, mesh-UV flag, `mat_params_valid` and
+  `wind_valid` reject bad values; `Ao.full_res` default false); `ORM map: R AO
+  scales ambient and hemisphere only, G multiplies roughness, B adds
+  metalness` (ambient/hemi exact ratios, sun-only R=0 vs 255 byte-identical,
+  GGX roughness peak brighter, identity ORM ≤1 LSB, metallic blackout + add
+  clamp); `env face set: face selection, Fresnel, roughness blend, capture
+  and atlas size` (all 6 reflection axes × F0, 78° tilt Fresnel ≈ 0.339, sharp
+  red → rough blue blend, `capture_env_atlas` dimensions/length/blur/bytes and
+  determinism, `capture_env_faces` upload + clear); `wind sway: all VS paths,
+  t determinism, shadow and AO depth follow` (main/instanced frames at t=0 vs
+  1.5 differ, same-t byte-identical, None == amp 0, rigid vs instanced ≤1 LSB,
+  shadow attached vs detached differs, instanced shadow parity, AO depth
+  readback rigid+instanced moves with t and matches rigid); `backlight floor
+  keeps shadowed translucency above the floor and is a no-op unshadowed`
+  (shadowed floor 0 vs 0.35 luma +40, unshadowed byte-identical);
+  `aerial perspective: distance and height in-scatter toward horizon colour
+  with sun hint` (off/strength0/density0 byte-identical, distance formula,
+  exp(-2) height falloff, sun-side doubling, opposite sun = hint 0);
+  `detail overlay: world-UV and mesh-UV modulation, +-strength range, off
+  byte-identical` (dark/bright split at x=∓1 with ±0.25, UV mode reversed,
+  strength 0 byte-identical); `Ao.full_res contact shadows: full-res AO
+  multiplies the sun term; default is half-res ambient-only` (half-res
+  sun-only AO on/off byte-identical; recommended 0.5 m/0.35 visible; strong
+  params min ratio < 0.92/mean > 0.98; material v2 same; ambient-only still
+  scaled); `v0.13 validation: invalid wind/aerial/detail/backlight/time fail
+  typed errors` (BadInput for all invalid MeshOpts on main+instanced, wind on
+  shadow ×2 after cast_shadow gate and depth ×2, `set_time` NaN BadInput,
+  zero-px env atlas BadInput, stale `time()` 0 and `set_time` BadHandle).
 - `tests/bridge_tests.blood` (2, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
@@ -1626,7 +1798,7 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.12.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.13.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -1645,16 +1817,18 @@ gpu3d/
     context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, EnvSky/set_env, ShaderStage, GpuError, frame lifecycle
     buffers.blood          PointCloud, Mesh, Texture, InstanceBatch, MipMode, TextureOpts upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
-    pack.blood             pack_points/mesh, mesh_uniform_floats (152), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_* , ortho_projection, QuadTransform, sRGB helpers (pure)
-    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2), QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
-    shadow.blood           ShadowConfig, Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7)
+    pack.blood             pack_points/mesh, mesh_uniform_floats (160), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_*, ortho_projection, QuadTransform, sRGB helpers (pure)
+    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2/v3: ORM, detail, aerial, wind, backlight_floor), QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
+    env_faces.blood        EnvFaceSet, EnvAtlas, env_atlas_new/add/blur, env_faces_upload, set_env_faces/clear_env_faces/env_faces_enabled, capture_env_atlas/capture_env_faces, env_face_basis (v0.13)
+    shadow.blood           ShadowConfig, Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7; wind in shadow depth)
     post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7)
-    ao.blood               Ao, AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8)
+    ao.blood               Ao (full_res), AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8; wind in AO depth)
     custom_shader.blood    CustomShader, custom_shader, draw_custom_fullscreen (v0.7)
     readback.blood         readback_rgba8, readback_depth_f32, readback_png, readback_image
     ui_bridge.blood        image_id, present_to_window, unbind_window
     bench.blood            bench() + 1280x880 scenes (incl. HDR post+MSAA, SSAO) and 30 fps gate
     bench_material.blood   v0.12.0 material v2 studio vs Lambert and 200-tree instanced vs per-tree scenes
+    bench_v13.blood        v0.13.0 ORM+env/detail, wind, full-res AO, Pcf.Wide bench scenes (called by bench())
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
@@ -1667,6 +1841,7 @@ gpu3d/
     mip_tests.blood        10 mip/aniso/A2C tests (1 pure + 9 headless Metal, v0.11)
     material_tests.blood   10 material v2 tests (1 pure + 9 headless Metal, v0.12)
     instancing_tests.blood 4 instanced draw/shadow/AO parity tests (headless Metal, v0.12)
+    material3_tests.blood  9 material v3 tests (1 pure + 8 headless Metal, v0.13: ORM, env faces, wind, backlight, aerial, detail, Ao.full_res, validation)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

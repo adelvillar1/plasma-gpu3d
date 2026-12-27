@@ -144,9 +144,10 @@ test "mesh_uniform_floats packs 124 floats at the shader offsets" {
         MeshOpts.default(),
         [9.0, 8.0, 7.0],
         false,
+        0.0,
     )
-    assert u.len() == 152u64
-    assert MESH_UNIFORM_FLOATS == 152u64
+    assert u.len() == 160u64
+    assert MESH_UNIFORM_FLOATS == 160u64
     // v0.12.0 tail defaults: zeros from EnvSky.off(), MeshOpts.default(), cam_pos
     // at 144..147, spare zeros 148..152.
     assert u[124] == 0.0 && u[127] == 0.0 && u[136] == 1.0 && u[137] == 0.0 && u[138] == 0.0 && u[139] == 0.0
@@ -208,8 +209,9 @@ test "mesh_uniform_floats packs 124 floats at the shader offsets" {
         MeshOpts.default(),
         [0.0, 0.0, 0.0],
         false,
+        0.0,
     )
-    assert u2.len() == 152u64
+    assert u2.len() == 160u64
     assert u2[88] == 0.25 && u2[91] == 35.0 && u2[92] == 520.0 && u2[93] == 1.0 && u2[94] == 1.0 && u2[95] == 0.0
     assert u2[96] == 0.0 && u2[99] == 0.0 && u2[100] == 0.0 && u2[103] == 0.0
     // no shadow: zeros across 104..123 and enabled flag 0
@@ -234,8 +236,9 @@ test "mesh_uniform_floats packs 124 floats at the shader offsets" {
         MeshOpts.default(),
         [0.0, 0.0, 0.0],
         false,
+        0.0,
     )
-    assert u3.len() == 152u64
+    assert u3.len() == 160u64
     assert u3[88] == 0.0 && u3[91] == 0.0 && u3[92] == 0.0 && u3[93] == 0.0 && u3[94] == 0.0
     assert u3[96] == 0.0 && u3[99] == 0.0 && u3[120] == 0.0
 }
@@ -464,18 +467,21 @@ test "Pcf.Wide sets mesh uniform params.w and nothing else" {
         model, view, vp, nm, sun, [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0], .None, .None, 1.0, 1.0, .Some(base),
         EnvSky.off(), MeshOpts.default(), [0.0, 0.0, 0.0], false,
+        0.0,
     )
     let uw = mesh_uniform_floats(
         model, view, vp, nm, sun, [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0], .None, .None, 1.0, 1.0, .Some(wide),
         EnvSky.off(), MeshOpts.default(), [0.0, 0.0, 0.0], false,
+        0.0,
     )
     let u0 = mesh_uniform_floats(
         model, view, vp, nm, sun, [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0], .None, .None, 1.0, 1.0, .None,
         EnvSky.off(), MeshOpts.default(), [0.0, 0.0, 0.0], false,
+        0.0,
     )
-    assert un.len() == 152u64 && uw.len() == 152u64 && u0.len() == 152u64
+    assert un.len() == 160u64 && uw.len() == 160u64 && u0.len() == 160u64
     assert un[83] == 0.0 && uw[83] == 1.0 && u0[83] == 0.0
     // Shadow block present for both; only the params.w flag differs between Normal/Wide.
     assert un[120] == 1.0 && uw[120] == 1.0 && un[121] == -0.0004 && uw[121] == -0.0004

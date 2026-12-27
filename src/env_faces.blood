@@ -1,0 +1,369 @@
+/// 2D face-set environment (v0.13.0 spike): two 3x2 face atlases (sharp +
+/// pre-blurred rough) uploaded as 2D textures and selected per fragment by the
+/// reflection-dominant cube face. `capture_env_faces` renders the analytic sky
+/// into six small Srgba8 faces, reads them back and builds the set.
+namespace gpu3d
+
+/// Number of cube faces in an `EnvFaceSet` atlas (3 columns x 2 rows).
+pub const ENV_FACE_COUNT: u64 = 6
+
+/// A context-bound 2D face-set environment: `sharp` and `rough` are sRGB RGBA8
+/// 2D textures of `(3*face_px) x (2*face_px)` texels laid out as 3 columns x 2
+/// rows of `face_px`-square faces in the order 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z,
+/// 5 -Z. `set_env_faces` selects face-set reflection for every later lit draw.
+@derive(Copy, Eq, Show)
+pub struct EnvFaceSet {
+    /// Sharp face atlas (sRGB RGBA8, clamp, no mips).
+    pub sharp: Texture
+    /// Pre-blurred (box-blurred) face atlas for high roughness.
+    pub rough: Texture
+    /// Side length of one face in texels.
+    pub face_px: u64
+}
+
+/// CPU builder for an `EnvFaceSet` atlas pair (v0.13.0): accumulates the six
+/// sharp faces, then `env_atlas_blur` derives the rough copy with a box blur of
+/// radius `blur` texels (applied twice, separable, clamp-to-cell-edge).
+pub struct EnvAtlas {
+    /// Atlas width (`3 * face_px`).
+    pub w: u64
+    /// Atlas height (`2 * face_px`).
+    pub h: u64
+    /// Face side in texels.
+    pub face_px: u64
+    /// Box-blur radius in texels for the rough atlas (0 = copy sharp).
+    pub blur: u64
+    /// Sharp atlas bytes (row-major RGBA8, `w * h * 4`).
+    pub sharp: Vec<u8>
+    /// Rough atlas bytes (row-major RGBA8, `w * h * 4`).
+    pub rough: Vec<u8>
+}
+
+/// Allocates a zeroed atlas pair for `face_px`-square faces.
+pub fn env_atlas_new(face_px: u64, blur: u64) -> EnvAtlas {
+    let w = face_px * 3u64
+    let h = face_px * 2u64
+    let n = w * h * 4u64
+    let sharp = Vec.with_capacity<u8>(n)
+    let rough = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        sharp.push(0u8)
+        rough.push(0u8)
+        i += 1u64
+    }
+    EnvAtlas { w: w, h: h, face_px: face_px, blur: blur, sharp: sharp, rough: rough }
+}
+
+/// Copies one `face_px x face_px` image into atlas cell `face` (0 +X, 1 -X,
+/// 2 +Y, 3 -Y, 4 +Z, 5 -Z). Mismatched image size is ignored (no-op).
+pub fn env_atlas_add(mut a: EnvAtlas, face: u64, img: png.Image) -> () {
+    if face >= ENV_FACE_COUNT || img.w != a.face_px || img.h != a.face_px {
+        return
+    }
+    let col = face % 3u64
+    let row = face / 3u64
+    let y = 0u64
+    while y < a.face_px {
+        let x = 0u64
+        while x < a.face_px {
+            let s = (y * a.face_px + x) * 4u64
+            let d = ((row * a.face_px + y) * a.w + col * a.face_px + x) * 4u64
+            a.sharp[d] = img.rgba[s]
+            a.sharp[d + 1u64] = img.rgba[s + 1u64]
+            a.sharp[d + 2u64] = img.rgba[s + 2u64]
+            a.sharp[d + 3u64] = img.rgba[s + 3u64]
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+fn env_atlas_copy_rough(mut a: EnvAtlas) -> () {
+    let n = a.w * a.h * 4u64
+    let i = 0u64
+    while i < n {
+        a.rough[i] = a.sharp[i]
+        i += 1u64
+    }
+}
+
+/// Separable box blur of every face cell (radius `a.blur`, two iterations,
+/// clamp at each cell's edges) from `sharp` into `rough`. A zero radius copies
+/// the sharp faces unchanged.
+pub fn env_atlas_blur(mut a: EnvAtlas) -> () {
+    env_atlas_copy_rough(mut a)
+    let r = a.blur
+    if r == 0u64 {
+        return
+    }
+    let fp = a.face_px
+    let pn = fp * fp * 4u64
+    let tmp = Vec.with_capacity<u8>(pn)
+    let tmp2 = Vec.with_capacity<u8>(pn)
+    let i0 = 0u64
+    while i0 < pn {
+        tmp.push(0u8)
+        tmp2.push(0u8)
+        i0 += 1u64
+    }
+    let face = 0u64
+    while face < ENV_FACE_COUNT {
+        let col = face % 3u64
+        let row = face / 3u64
+        let ox = col * fp
+        let oy = row * fp
+        // extract cell into tmp
+        let y = 0u64
+        while y < fp {
+            let x = 0u64
+            while x < fp {
+                let s = ((oy + y) * a.w + ox + x) * 4u64
+                let d = (y * fp + x) * 4u64
+                tmp[d] = a.rough[s]
+                tmp[d + 1u64] = a.rough[s + 1u64]
+                tmp[d + 2u64] = a.rough[s + 2u64]
+                tmp[d + 3u64] = a.rough[s + 3u64]
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let iter = 0u64
+        while iter < 2u64 {
+            // horizontal pass: tmp -> tmp2
+            let y2 = 0u64
+            while y2 < fp {
+                let x2 = 0u64
+                while x2 < fp {
+                    let ch = 0u64
+                    while ch < 4u64 {
+                        let sum = 0u64
+                        let cnt = 0u64
+                        let k = -r.to_i64()
+                        while k <= r.to_i64() {
+                            let sx = x2.to_i64() + k
+                            let sx2 = if sx < 0i64 { 0i64 } else if sx >= fp.to_i64() { fp.to_i64() - 1i64 } else { sx }
+                            sum += tmp[(y2 * fp + sx2.to_u64()) * 4u64 + ch].to_u64()
+                            cnt += 1u64
+                            k += 1i64
+                        }
+                        let d2 = (y2 * fp + x2) * 4u64 + ch
+                        tmp2[d2] = (sum / cnt).to_u8()
+                        ch += 1u64
+                    }
+                    x2 += 1u64
+                }
+                y2 += 1u64
+            }
+            // vertical pass: tmp2 -> tmp
+            let y3 = 0u64
+            while y3 < fp {
+                let x3 = 0u64
+                while x3 < fp {
+                    let ch2 = 0u64
+                    while ch2 < 4u64 {
+                        let sum = 0u64
+                        let cnt = 0u64
+                        let k = -r.to_i64()
+                        while k <= r.to_i64() {
+                            let sy = y3.to_i64() + k
+                            let sy2 = if sy < 0i64 { 0i64 } else if sy >= fp.to_i64() { fp.to_i64() - 1i64 } else { sy }
+                            sum += tmp2[(sy2.to_u64() * fp + x3) * 4u64 + ch2].to_u64()
+                            cnt += 1u64
+                            k += 1i64
+                        }
+                        let d3 = (y3 * fp + x3) * 4u64 + ch2
+                        tmp[d3] = (sum / cnt).to_u8()
+                        ch2 += 1u64
+                    }
+                    x3 += 1u64
+                }
+                y3 += 1u64
+            }
+            iter += 1u64
+        }
+        // write back
+        let y4 = 0u64
+        while y4 < fp {
+            let x4 = 0u64
+            while x4 < fp {
+                let s4 = ((oy + y4) * a.w + ox + x4) * 4u64
+                let d4 = (y4 * fp + x4) * 4u64
+                a.rough[s4] = tmp[d4]
+                a.rough[s4 + 1u64] = tmp[d4 + 1u64]
+                a.rough[s4 + 2u64] = tmp[d4 + 2u64]
+                a.rough[s4 + 3u64] = tmp[d4 + 3u64]
+                x4 += 1u64
+            }
+            y4 += 1u64
+        }
+        face += 1u64
+    }
+}
+
+/// Uploads an `EnvAtlas` pair as two sRGB clamp textures and returns the
+/// `EnvFaceSet` (pass it to `GpuContext.set_env_faces`).
+pub fn GpuContext.env_faces_upload(ctx: GpuContext, a: EnvAtlas) -> EnvFaceSet needs { gpu3d.GpuMetal } fails { GpuError } {
+    if a.face_px == 0u64 {
+        fail .BadInput
+    }
+    let sharp = ctx.texture(a.sharp.view_of(), a.w, a.h, true)?
+    let rough = ctx.texture(a.rough.view_of(), a.w, a.h, true)?
+    EnvFaceSet { sharp: sharp, rough: rough, face_px: a.face_px }
+}
+
+/// Binds a 2D face-set environment on this context (v0.13.0): every subsequent
+/// lit-mesh draw on every target reflects into these faces (`env mode 2`),
+/// taking precedence over the analytic `set_env` gradient. The face textures
+/// must stay alive (not released) while bound. Fails `.BadInput` when the
+/// atlas dimensions are not `(3 * face_px) x (2 * face_px)`, `.BadHandle` on a
+/// stale context or texture.
+pub fn GpuContext.set_env_faces(ctx: GpuContext, set: EnvFaceSet) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if set.face_px == 0u64 || set.sharp.w != set.face_px * 3u64 || set.sharp.h != set.face_px * 2u64
+        || set.rough.w != set.sharp.w || set.rough.h != set.sharp.h {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_env_faces(ctx.handle, set.sharp.id, set.rough.id, set.face_px)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Clears the context face-set environment back to the analytic sky path
+/// (`EnvSky` / `set_env`), or off when no analytic env is enabled.
+pub fn GpuContext.clear_env_faces(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ctx_set_env_faces(ctx.handle, 0u64, 0u64, 0u64)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// True when a face-set environment is bound on this context.
+pub fn GpuContext.env_faces_enabled(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    let info = Vec.with_capacity<f32>(4u64)
+    for _ in 0..4u64 {
+        info.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_ctx_env_faces_info(ctx.handle, mut info)
+    rc == 1i64 && info[0] > 0.5
+}
+
+fn env_capture_msl() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    float fp = max(U[4].w, 1.0);\n    float2 c = in.pos.xy / fp * 2.0 - 1.0;\n    float3 d = normalize(U[4].xyz + c.x * U[5].xyz + c.y * U[6].xyz);\n    float t = clamp(d.y, -1.0, 1.0);\n    float3 col;\n    if (t >= 0.0) { col = mix(U[1].rgb, U[0].rgb, pow(t, 0.5)); }\n    else { col = mix(U[1].rgb, U[2].rgb, pow(-t, 0.6)); }\n    float sl = dot(U[3].xyz, U[3].xyz);\n    if (sl > 1e-12) {\n        float sd = max(dot(d, U[3].xyz * rsqrt(sl)), 0.0);\n        col += U[0].rgb * (pow(sd, 64.0) * 0.5);\n    }\n    return float4(col, 1.0);\n}\n"
+}
+
+pub fn env_face_basis(face: u64) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    // (N, U, V): d = normalize(N + cu * U + cv * V), cu right, cv down.
+    match face {
+        0u64 => ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0])
+        1u64 => ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0])
+        2u64 => ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        3u64 => ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0])
+        4u64 => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+        _ => ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+    }
+}
+
+/// Captures a 2D face set from the analytic sky gradient (v0.13.0): renders six
+/// `face_px`-square Srgba8 faces with a runtime MSL shader sampling the same
+/// zenith/horizon/ground + sun-lobe formula as the analytic env, reads each
+/// back, boxes-blurs a rough copy (`blur = max(1, face_px / 8)`) and uploads
+/// both 3x2 atlases. Returns `(EnvFaceSet, wall_ms)` where `wall_ms` is the
+/// wall-clock time of the six renders + readbacks + atlas build + uploads.
+/// This is the generic capture path; an app with its own sky dome/terrain can
+/// instead render six faces itself and call `env_atlas_new` / `env_atlas_add`
+/// / `env_atlas_blur` / `env_faces_upload`.
+pub fn capture_env_atlas(
+    ctx: GpuContext,
+    zenith: [f32; 3],
+    horizon: [f32; 3],
+    ground: [f32; 3],
+    sun_dir: [f32; 3],
+    face_px: u64,
+) -> (EnvAtlas, f64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    if face_px == 0u64 || face_px > 2048u64 {
+        fail .BadInput
+    }
+    let t0 = std.perf.now_ns()
+    let sh = ctx.custom_shader(env_capture_msl(), 28u64)?
+    let rt = ctx.target(face_px, face_px)?
+    let blur: u64 = if face_px / 8u64 < 1u64 { 1u64 } else { face_px / 8u64 }
+    let a = env_atlas_new(face_px, blur)
+    let face = 0u64
+    while face < ENV_FACE_COUNT {
+        let (n, u, v) = env_face_basis(face)
+        let fp: f32 = face_px.to_f32()
+        let uf = Vec.with_capacity<f32>(28u64)
+        // U[0] zenith + 0
+        uf.push(zenith[0])
+        uf.push(zenith[1])
+        uf.push(zenith[2])
+        uf.push(0.0)
+        // U[1] horizon + 0
+        uf.push(horizon[0])
+        uf.push(horizon[1])
+        uf.push(horizon[2])
+        uf.push(0.0)
+        // U[2] ground + 0
+        uf.push(ground[0])
+        uf.push(ground[1])
+        uf.push(ground[2])
+        uf.push(0.0)
+        // U[3] sun + 0
+        uf.push(sun_dir[0])
+        uf.push(sun_dir[1])
+        uf.push(sun_dir[2])
+        uf.push(0.0)
+        // U[4] N + face_px
+        uf.push(n[0])
+        uf.push(n[1])
+        uf.push(n[2])
+        uf.push(fp)
+        // U[5] U basis + 0
+        uf.push(u[0])
+        uf.push(u[1])
+        uf.push(u[2])
+        uf.push(0.0)
+        // U[6] V basis + 0
+        uf.push(v[0])
+        uf.push(v[1])
+        uf.push(v[2])
+        uf.push(0.0)
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, uf.view_of())?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        env_atlas_add(mut a, face, img)
+        face += 1u64
+    }
+    sh.release(ctx)?
+    rt.release()?
+    env_atlas_blur(mut a)
+    let t1 = std.perf.now_ns()
+    let ms = t1.to_f64() / 1000000.0 - t0.to_f64() / 1000000.0
+    (a, ms)
+}
+
+/// Captures a 2D face set from the analytic sky gradient (v0.13.0): renders six
+/// `face_px`-square Srgba8 faces with a runtime MSL shader sampling the same
+/// zenith/horizon/ground + sun-lobe formula as the analytic env, reads each
+/// back, boxes-blurs a rough copy (`blur = max(1, face_px / 8)`), uploads both
+/// 3x2 atlases and returns `(EnvFaceSet, wall_ms)` where `wall_ms` is the
+/// wall-clock time of the six renders + readbacks + atlas build + uploads.
+/// An app with its own sky dome/terrain can instead render six faces itself
+/// and call `env_atlas_new` / `env_atlas_add` / `env_atlas_blur` /
+/// `env_faces_upload`.
+pub fn capture_env_faces(
+    ctx: GpuContext,
+    zenith: [f32; 3],
+    horizon: [f32; 3],
+    ground: [f32; 3],
+    sun_dir: [f32; 3],
+    face_px: u64,
+) -> (EnvFaceSet, f64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let t0 = std.perf.now_ns()
+    let (a, _ms) = capture_env_atlas(ctx, zenith, horizon, ground, sun_dir, face_px)?
+    let set = ctx.env_faces_upload(a)?
+    let t1 = std.perf.now_ns()
+    (set, t1.to_f64() / 1000000.0 - t0.to_f64() / 1000000.0)
+}

@@ -56,6 +56,108 @@ pub fn PointOpts.default() -> PointOpts {
     }
 }
 
+/// Wind sway settings for `MeshOpts.wind` (v0.13.0): vertex-stage sway applied
+/// identically in the main mesh, instanced mesh, shadow-depth and AO-depth
+/// vertex shaders, so shadows/AO stay attached as time plays.
+///
+/// Per-vertex displacement in world space:
+/// `bend = clamp(local.y / height, 0, 1)^2`;
+/// `phase = fract(sin(dot(world_translation.xz, vec2(12.9898, 78.233))) * 43758.5453) * 2π`
+/// (hash of the instance/model translation — **no change to the 20-float
+/// instance record**);
+/// `gust = sin(time*freq + phase) + 0.35*sin(time*freq*2.3 + phase*1.7 + 1)`;
+/// `world.xz += dir_normalized * amp * bend * gust`.
+///
+/// Time comes from `GpuContext.set_time` (one context-wide value read by all
+/// four passes so the shadow and colour cannot disagree). The base
+/// (`local.y = 0`) does not move; `height` is the local-space mesh height the
+/// bend weight normalises to (so `amp` is world metres at the crown top
+/// regardless of instance scale). Normals are not rotated by the sway.
+@derive(Copy)
+pub struct Wind {
+    /// Peak horizontal sway at the top (`local.y >= height`) in world metres
+    /// (`>= 0`, finite; 0 = no sway).
+    pub amp: f32
+    /// Temporal angular frequency in rad/s (finite).
+    pub freq: f32
+    /// Local-space mesh height the bend weight is normalised to (`> 0`, finite).
+    pub height: f32
+    /// World XZ wind direction (finite, non-zero; normalised in the shader).
+    pub dir: [f32; 2]
+}
+
+/// Builds a `Wind` from `(amp, freq, height, dir)`; see `Wind` for the formula.
+pub fn Wind.new(amp: f32, freq: f32, height: f32, dir: [f32; 2]) -> Wind {
+    Wind { amp: amp, freq: freq, height: height, dir: dir }
+}
+
+/// True when `w` is a valid `Wind`: all fields finite, `amp >= 0`, `height > 0`,
+/// `dir` non-zero. Invalid wind fails `.BadInput` before GPU work in the main
+/// mesh, instanced, shadow and AO depth draw paths.
+pub fn wind_valid(w: Wind) -> bool {
+    let fin = w.amp - w.amp == 0.0
+    let fin = fin && w.freq - w.freq == 0.0
+    let fin = fin && w.height - w.height == 0.0
+    let fin = fin && w.dir[0] - w.dir[0] == 0.0 && w.dir[1] - w.dir[1] == 0.0
+    fin && w.amp >= 0.0 && w.height > 0.0 && (w.dir[0] != 0.0 || w.dir[1] != 0.0)
+}
+
+/// Per-mesh aerial-perspective in-scatter for `MeshOpts.aerial` (v0.13.0;
+/// separate from `Fog`, which stays eye-distance only). The fragment adds a
+/// horizon-coloured in-scatter toward the distance with an exponential height
+/// falloff and a sun-side hint:
+///
+/// `hf(y) = height_scale > 0 ? exp(-max(y - base_y, 0) / height_scale) : 1`
+/// `od = density * strength * 0.5 * (hf(eye.y) + hf(wpos.y)) * eye_dist`
+/// `f = 1 - exp(-od)`
+/// `sun_side = pow(max(dot(normalize(wpos - eye), normalize(sun_dir)), 0), 4)`
+/// `inscatter = colour * (1 + sun_hint * sun_side)`
+/// `outc = mix(outc, inscatter, f)` (applied after lighting and post-light fog)
+///
+/// `strength == 0` (or `density == 0`, or `.None`) skips the term entirely and
+/// keeps v0.12 output byte-identical. `colour` is linear RGB; `density` is
+/// extinction per metre at `base_y`; `height_scale` is the atmospheric scale
+/// height in world metres (0 = no height falloff); `base_y` is the world Y
+/// where the density is unscaled; `sun_hint` (`[0, 1]`) adds sun-side
+/// brightening along the existing `MeshOpts.sun_dir`. Validated
+/// (`.BadInput` on non-finite/negative values or out-of-range strength/hint).
+@derive(Copy)
+pub struct Aerial {
+    /// Horizon in-scatter colour, linear RGB (each component finite, `>= 0`).
+    pub colour: [f32; 3]
+    /// Extinction scale in `[0, 1]` (0 = off; `density * strength` is packed).
+    pub strength: f32
+    /// Extinction coefficient per metre at `base_y` (finite, `>= 0`).
+    pub density: f32
+    /// Exponential height-falloff scale in world metres (finite, `>= 0`;
+    /// 0 = density independent of height).
+    pub height_scale: f32
+    /// World Y where the density equals `density` (finite).
+    pub base_y: f32
+    /// Sun-side in-scatter brightening weight in `[0, 1]`.
+    pub sun_hint: f32
+}
+
+/// Builds an `Aerial` in-scatter from `(colour, strength, density,
+/// height_scale, base_y, sun_hint)`; see `Aerial` for the exact formula.
+pub fn Aerial.new(
+    colour: [f32; 3],
+    strength: f32,
+    density: f32,
+    height_scale: f32,
+    base_y: f32,
+    sun_hint: f32,
+) -> Aerial {
+    Aerial {
+        colour: colour,
+        strength: strength,
+        density: density,
+        height_scale: height_scale,
+        base_y: base_y,
+        sun_hint: sun_hint,
+    }
+}
+
 /// Options for `rt.draw_mesh(...)`.
 pub struct MeshOpts {
     /// Model matrix (column-major f32). Its upper-left 3x3 must be invertible
@@ -204,6 +306,53 @@ pub struct MeshOpts {
     /// `albedo * sun * sun_vis * max(dot(-N, L), 0) * translucency` (shadowed,
     /// not AO-scaled). Combine with `double_sided` for leaf cards. Validated.
     pub translucency: f32
+    /// Optional ORM map (v0.13.0; `.None` default): linear RGBA8 sampled at the
+    /// mesh UV (`srgb = false`). R = ambient occlusion (scales ambient +
+    /// hemisphere only, multiplied with SSAO when both are active, never the
+    /// sun/specular/env/translucency/emissive terms); G = roughness multiplier
+    /// (`roughness = clamp(opts.roughness * g, 0, 1)`; keep `opts.roughness`
+    /// 1.0 on mapped draws so the map value drives it); B = metalness added to
+    /// `opts.metallic` (`metallic = clamp(opts.metallic + b, 0, 1)`; keep
+    /// `opts.metallic` 0 on mapped draws); A is spare (unused). An ORM map
+    /// enables the material-v2 branch (so AO/roughness/metalness apply);
+    /// `.None` keeps the v0.12 path.
+    pub orm_texture: Option<Texture>
+    /// Optional detail-overlay texture at slot 9 (v0.13.0; `.None` default):
+    /// a linear RGBA8 modulation map uploaded with mips + repeat
+    /// (`texture_mip(..., srgb=false, wrap=true)` / `TextureOpts { srgb: false,
+    /// wrap: true, mip: .Aniso8 }`). RGB luminance is decoded as a signed delta
+    /// `d = luma(rgb) * 2 - 1` (neutral byte 128 = 0.5 → 0) and multiplies the
+    /// albedo once: `albedo.rgb *= max(1 + detail_strength * d, 0)`
+    /// (macro + micro variation, ±`detail_strength` around 1). Off when
+    /// `.None` (byte-identical v0.12).
+    pub detail_texture: Option<Texture>
+    /// Detail-overlay UV scale (v0.13.0; default `1.0`, finite `> 0`). With
+    /// `detail_world_uv = true` the overlay is sampled at world-space
+    /// `(wpos.x, wpos.z) * detail_scale` (tiles per metre, e.g. `1/32` for a
+    /// 32 m tile — terrain overlay); with `false` at mesh `uv * detail_scale`.
+    /// Validated in `mat_params_valid`.
+    pub detail_scale: f32
+    /// Detail-overlay amplitude in `[0, 1]` (v0.13.0; default `0.25` = ±25 %
+    /// albedo variation at full texture swing). Validated in `mat_params_valid`.
+    pub detail_strength: f32
+    /// `true` (default): sample the detail overlay with world-space XZ UV
+    /// (terrain). `false`: mesh UV × `detail_scale`.
+    pub detail_world_uv: bool
+    /// Optional per-mesh aerial perspective (v0.13.0; `.None` default). See
+    /// `Aerial` for the in-scatter formula; `Fog` stays eye-distance only and
+    /// can be used together. Strength 0 / `.None` is byte-identical v0.12.
+    pub aerial: Option<Aerial>
+    /// Optional wind sway (v0.13.0; `.None` default). The same displacement is
+    /// evaluated in the main mesh VS, the instanced VS, both shadow-depth VSs
+    /// and both AO-depth VSs so shadows/AO stay attached while time plays.
+    /// Time comes from `GpuContext.set_time`. Validated (`wind_valid`).
+    pub wind: Option<Wind>
+    /// Minimum sun visibility for the back-lit translucency term in `[0, 1]`
+    /// (v0.13.0; default `0.0`). The transmission term uses
+    /// `max(sun_vis, backlight_floor)` instead of `sun_vis`, so shadowed leaf
+    /// cards keep a warm rim glow (~0.35 recommended). `0.0` is exact v0.12.
+    /// Validated; only active when `translucency > 0`.
+    pub backlight_floor: f32
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -300,16 +449,28 @@ pub fn MeshOpts.default() -> MeshOpts {
         metallic: 0.0,
         env_reflect: 0.0,
         translucency: 0.0,
+        orm_texture: .None,
+        detail_texture: .None,
+        detail_scale: 1.0,
+        detail_strength: 0.25,
+        detail_world_uv: true,
+        aerial: .None,
+        wind: .None,
+        backlight_floor: 0.0,
     }
 }
 
-/// True when the material v2 fields of `opts` are valid (v0.12.0):
+/// True when the material fields of `opts` are valid (v0.12.0 + v0.13.0):
 /// `normal_strength` finite and `>= 0`, `roughness`/`specular`/`metallic`/
-/// `translucency` finite and in `[0, 1]`, `env_reflect` finite and `>= 0`.
-/// NaN fails every comparison. The forward lit-mesh draw paths
-/// (`RenderTarget.draw_mesh`, `RenderTarget.draw_mesh_instanced`) reject
+/// `translucency`/`backlight_floor`/`detail_strength` finite and in `[0, 1]`,
+/// `env_reflect` finite and `>= 0`, `detail_scale` finite and `> 0`, any
+/// `Aerial` colours finite `>= 0` with finite `strength`/`sun_hint` in
+/// `[0, 1]`, `density`/`height_scale` `>= 0`, `base_y` finite, and any `Wind`
+/// passing `wind_valid`. NaN fails every comparison. The forward lit-mesh draw
+/// paths (`RenderTarget.draw_mesh`, `RenderTarget.draw_mesh_instanced`) reject
 /// invalid settings with `.BadInput` before any GPU work; shadow/depth passes
-/// ignore material v2 fields and do not validate them.
+/// ignore material fields (except `wind`, validated in those paths) and do not
+/// validate the rest.
 pub fn mat_params_valid(opts: MeshOpts) -> bool {
     let ok = opts.normal_strength - opts.normal_strength == 0.0
     let ok = ok && opts.normal_strength >= 0.0
@@ -318,7 +479,33 @@ pub fn mat_params_valid(opts: MeshOpts) -> bool {
     let ok = ok && opts.metallic >= 0.0 && opts.metallic <= 1.0
     let ok = ok && opts.env_reflect - opts.env_reflect == 0.0
     let ok = ok && opts.env_reflect >= 0.0
-    ok && opts.translucency >= 0.0 && opts.translucency <= 1.0
+    let ok = ok && opts.translucency >= 0.0 && opts.translucency <= 1.0
+    let ok = ok && opts.backlight_floor - opts.backlight_floor == 0.0
+    let ok = ok && opts.backlight_floor >= 0.0 && opts.backlight_floor <= 1.0
+    let ok = ok && opts.detail_scale - opts.detail_scale == 0.0 && opts.detail_scale > 0.0
+    let ok = ok && opts.detail_strength - opts.detail_strength == 0.0
+    let ok = ok && opts.detail_strength >= 0.0 && opts.detail_strength <= 1.0
+    match opts.aerial {
+        .Some(a) => {
+            let a_ok = a.colour[0] - a.colour[0] == 0.0 && a.colour[0] >= 0.0
+            let a_ok = a_ok && a.colour[1] - a.colour[1] == 0.0 && a.colour[1] >= 0.0
+            let a_ok = a_ok && a.colour[2] - a.colour[2] == 0.0 && a.colour[2] >= 0.0
+            let a_ok = a_ok && a.strength - a.strength == 0.0 && a.strength >= 0.0 && a.strength <= 1.0
+            let a_ok = a_ok && a.density - a.density == 0.0 && a.density >= 0.0
+            let a_ok = a_ok && a.height_scale - a.height_scale == 0.0 && a.height_scale >= 0.0
+            let a_ok = a_ok && a.base_y - a.base_y == 0.0
+            let a_ok = a_ok && a.sun_hint - a.sun_hint == 0.0 && a.sun_hint >= 0.0 && a.sun_hint <= 1.0
+            ok = ok && a_ok
+        }
+        .None => {}
+    }
+    match opts.wind {
+        .Some(w) => {
+            ok = ok && wind_valid(w)
+        }
+        .None => {}
+    }
+    ok
 }
 
 /// True when `cutoff` is a valid alpha-test threshold (v0.10.0): finite and
@@ -498,6 +685,7 @@ priv fn mesh_uniforms_for(
     }
     let shadow_opt: Option<ShadowConfig> = draw_shadow_opt(rt, opts)
     let env = rt.ctx.env()
+    let time_s = rt.ctx.time()
     let cam_pos: [f32; 3] = [cam.eye.x.to_f32(), cam.eye.y.to_f32(), cam.eye.z.to_f32()]
     mesh_uniform_floats(
         opts.model,
@@ -518,6 +706,7 @@ priv fn mesh_uniforms_for(
         opts,
         cam_pos,
         instanced,
+        time_s,
     )
 }
 
@@ -600,6 +789,14 @@ pub fn RenderTarget.draw_mesh(
         .Some(t) => t.id
         .None => 0u64
     }
+    let orm_id: u64 = match opts.orm_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let detail_id: u64 = match opts.detail_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
@@ -615,6 +812,8 @@ pub fn RenderTarget.draw_mesh(
         albedo_id,
         emissive_id,
         normal_id,
+        orm_id,
+        detail_id,
         uniforms.view_of(),
         flags,
         opts.alpha_cutoff,
@@ -676,6 +875,14 @@ pub fn RenderTarget.draw_mesh_instanced(
         .Some(t) => t.id
         .None => 0u64
     }
+    let orm_id: u64 = match opts.orm_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let detail_id: u64 = match opts.detail_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
@@ -692,6 +899,8 @@ pub fn RenderTarget.draw_mesh_instanced(
         albedo_id,
         emissive_id,
         normal_id,
+        orm_id,
+        detail_id,
         uniforms.view_of(),
         flags,
         opts.alpha_cutoff,

@@ -552,3 +552,70 @@ gate: PASS (all scenes >= 30 fps wall at 1280x880)
   non-uniform scale, `uv_flip`, and instanced vs per-draw shadow map frames;
   AO depth arrays max abs diff 0.0 (< 1e-4). Thresholds assert ≤ 2 LSB / ≤ 4 px
   headroom for driver rounding.
+
+## v0.13.0 results — material/lighting v3 (material 3 bench scenes)
+
+v0.13.0 adds four bench scenes in `src/bench_v13.blood` (called from
+`bench()`), 1280×880 `Srgba8`, 30 frames + 3 warm-ups, Apple M4 / macOS 27.2.1 /
+Blood 0.0.19 (2026-12-27):
+
+- **ORM + face-set env + detail overlay** (`mat3_orm_env`) — one full-screen
+  lit textured quad (2 tris, 1.13 M fragments; sun + hemi + ambient, specular
+  0.6, roughness 0.45, env_reflect 0.8, albedo 64²): v0.12 material v2 with
+  analytic env gradient vs v0.13 + ORM 64² + 6×64² face-set atlas vs + detail
+  overlay 64² (mesh UV, scale 8, strength 0.2).
+- **Wind sway** (`mat3_wind`) — 320,000-triangle / 160,801-vertex UV sphere
+  (r 1.6), material v2 lit, `set_time(1.25)`, wind off vs `Wind.new(0.35, 1.4,
+  3.0, [1.0, 0.2])`.
+- **Full-res contact AO** (`mat3_ao_fullres`) — crease scene (ground + box at
+  1280×880 `depth_readable`, `samples = 12`, `radius_m = 0.5`, `strength =
+  0.35`, `bias_m = 0.02`), `AoPass.compute` only (no prepass/forward), half-res
+  vs `full_res = true`.
+- **Pcf.Wide** (`mat3_pcf`) — full-screen lit quad + 1024² shadow map, 9-tap
+  `Pcf.Normal` vs 25-tap `Pcf.Wide` (shader shadow visibility lookup).
+
+### Raw output (v0.13.0, canonical gpu3d, release, 120 frames)
+
+```
+mat3_orm_env target=1280x880 frames=120 draws_per_frame=8 v012_wall_ms=0.6066965083333333 v012_gpu_ms=0.3037791611859575 ormenv_wall_ms=0.6482445 ormenv_gpu_ms=0.33672986707339686 detail_wall_ms=0.6653795250000001 detail_gpu_ms=0.35408159407476586 delta_ormenv_gpu_ms_per_draw=0.004118838235929921 delta_detail_gpu_ms_per_draw=0.002168965875171125 fps=1648.2705706467927 gate_30fps=true
+mat3_wind tris=320000 verts=160801 target=1280x880 frames=120 off_wall_ms=0.98399925 off_gpu_ms=0.6182649231050164 on_wall_ms=0.950962525 on_gpu_ms=0.5916802076778064 delta_wall_ms=-0.03303672499999999 delta_gpu_ms=-0.02658471542720997 fps_off=1016.2609371907549 gate_30fps=true
+mat3_ao_fullres target=1280x880 frames=120 samples=12 half_wall_ms=0.5429416416666667 half_gpu_ms=0.2756951376795769 full_wall_ms=1.1543138083333335 full_gpu_ms=0.7924885401735082 delta_wall_ms=0.6113721666666668 delta_gpu_ms=0.5167934024939314 full_fps=866.3155484935756 gate_30fps=true
+mat3_pcf target=1280x880 frames=120 draws_per_frame=4 map=1024 normal_wall_ms=0.5427639000000001 normal_gpu_ms=0.2581888916514193 wide_wall_ms=0.6543298416666666 wide_gpu_ms=0.3615927154896781 delta_gpu_ms_per_draw=0.0258509559595647 delta_wall_ms_per_draw=0.02789148541666664 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+### Reading (v0.13.0; 3 repeated release runs at 120 frames, plus earlier 30-frame runs)
+
+- **ORM + face-set env + detail overlay** (8 full-screen draws/frame, 1.13 M
+  fragments each): per-draw GPU deltas across the 3 stable runs —
+  ORM+face-set **−0.0002 / +0.0038 / +0.0041 ms** (≈ **+0.004 ms per draw**,
+  +0.03 ms per 8-draw frame), detail overlay **+0.0058 / +0.0026 / +0.0022 ms**
+  per draw (≈ **+0.003–0.006 ms**). Far under the ≤ ~0.05 ms target; wall
+  frame totals 0.60–0.65 ms (v0.12) vs 0.61–0.65 ms (+env/ORM) vs 0.67 ms
+  (+detail), 1,640–1,660 fps. (The earlier 30-frame runs at 0.16–0.25 ms GPU
+  were near the timer/DVFS noise floor; 120 frames + 30 warm-ups stabilise the
+  measurement.)
+- **Wind sway** on 320k tris / 160k verts: repeated `delta_gpu` −0.036 /
+  −0.003 / −0.027 ms (30-frame earlier runs: −0.005 / +0.045 / 0.000 / −0.014
+  ms) — **within noise at this geometry**; spike 0d measured ≈ **+0.03–0.04 ms
+  GPU at ~1M tris** (SE 0.14–0.18), and the app's ~145k-tri tree batch scales
+  to ~0.005–0.06 ms. Host was otherwise idle. Gate PASS (~1,000 fps).
+- **`Ao.full_res`** at 1280×880, 12 samples, `AoPass.compute` only, 120 frames:
+  half-res **0.266–0.276 ms GPU** / 0.530–0.543 ms wall; full-res
+  **0.792–0.795 ms GPU** / 1.152–1.160 ms wall; delta **+0.517–0.529 ms GPU /
+  +0.611–0.630 ms wall** (full pass range across all runs 0.64–0.85 ms GPU).
+  The spike's 0.8–2.8 ms + headroom estimate covered app-scale geometry; this
+  isolated crease pass sits at the low end. Memory: full-res raw+blur RGBA16F
+  at 1280×880 adds ~13.5 MB (total ~27 MB). Day-only use keeps the app's ~5 ms
+  day GPU headroom comfortable (full chain = prepass + AO + forward).
+- **Pcf.Wide** full-screen lit quad, 1024² shadow map, 4 draws/frame: per-draw
+  GPU delta **+0.016 / +0.026 / +0.027 ms** (≈ **+0.023 ms/draw**, +0.09 ms
+  for the 4-draw frame; wall +0.018–0.029 ms/draw). The spike's app-scale
+  measurement (4096² map, real shadowed geometry, day scene 2.6 → 2.9 ms GPU)
+  measured **+0.3 ms GPU**; dusk/night are 0 because the shadow pass and
+  shader lookup are gated off. Gate PASS.
+- All four scenes gate PASS (≥ 30 fps wall); the complete bench (v0.1–v0.13)
+  ends `gate: PASS (all scenes >= 30 fps wall at 1280x880)`.
+- Synthetic caveat: these micro-scenes isolate shader/compute cost; the app's
+  day/dusk/night wall times are dominated by scene geometry, CPU sky/terrain
+  build and sync overhead (Wave 10 spike 0e), not by these deltas.

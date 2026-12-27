@@ -6,9 +6,12 @@ namespace gpu3d
 pub const POINT_FLOATS: u64 = 8
 /// Floats per packed mesh vertex in the GPU vertex buffer.
 pub const MESH_VERTEX_FLOATS: u64 = 8
-/// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`, v0.12.0):
-/// 124-float v0.11 prefix + 7 appended float4s = 152 floats / 608 bytes.
-pub const MESH_UNIFORM_FLOATS: u64 = 152
+/// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`, v0.13.0):
+/// 152-float v0.12 block + 2 appended float4s (mat_params5/6) = 160 floats /
+/// 640 bytes. Five always-zero `.w` lanes of the v0.12 prefix are reclaimed for
+/// v0.13 scalar parameters (ambient.w, emissive.w, tint.w, fog_params.w,
+/// hemi_ground.w); defaults write 0.0 there, so v0.12 output stays byte-identical.
+pub const MESH_UNIFORM_FLOATS: u64 = 160
 /// Floats per instance record in an `InstanceBatch` (v0.12.0): 16-float
 /// column-major model matrix + tint RGB + uv_flip.
 pub const INSTANCE_FLOATS: u64 = 20
@@ -294,19 +297,20 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 /// - `64..68`: `sun_dir.xyz`, `0` (`sun_dir` is the world-space direction
 ///   **toward** the sun; the shader normalizes it)
 /// - `68..72`: `sun_color.rgb`, `0`
-/// - `72..76`: `ambient.rgb`, `0`
-/// - `76..80`: `emissive.rgb`, `0`
+/// - `72..76`: `ambient.rgb`, **`aerial_base_y` (slot 75, v0.13; 0 when no aerial)**
+/// - `76..80`: `emissive.rgb`, **`detail_strength` (slot 79, v0.13; 0 when no detail)**
 /// - `80..84`: `emissive_map_strength`, `alpha`, **`ao_strength` (slot 82,
 ///   overwritten per target by the bridge when `MeshOpts.ao` is active; keep
 ///   `0.0` here)**, `pcf_wide` (1.0 when `shadow` is `.Some` with
 ///   `pcf = .Wide`, v0.7.0; 0.0 otherwise)
-/// - `84..88`: `tint.rgb`, `0` (linear albedo multiplier; `[1,1,1]` = none)
+/// - `84..88`: `tint.rgb`, **`aerial_height_scale` (slot 87, v0.13; 0 when no aerial)**
 /// - `88..92`: `fog_colour.rgb`, `fog.near` (0 when no fog)
 /// - `92..96`: `fog.far`, `fog_enabled` (1.0 with a `Fog`, else 0.0),
-///   `fog_pre_light` (1.0 when `Fog.pre_light`, v0.5.0), `0`
+///   `fog_pre_light` (1.0 when `Fog.pre_light`, v0.5.0),
+///   **`aerial_sun_hint` (slot 95, v0.13; 0 when no aerial)**
 /// - `96..100`: `hemi_sky.rgb`, `hemi_enabled` (1.0 with a `Hemi`, else 0.0;
 ///   v0.5.0)
-/// - `100..104`: `hemi_ground.rgb`, `0`
+/// - `100..104`: `hemi_ground.rgb`, **`detail_scale` (slot 103, v0.13; 0 when no detail)**
 /// - `104..120`: `light_view_proj` (world → light clip, orthographic shadow
 ///   camera; v0.6.0)
 /// - `120..124`: `shadow_params`: x = shadow enabled (1.0 when `shadow` is
@@ -329,14 +333,28 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 /// - `144..148`: `cam_pos` = (`cam_x`, `cam_y`, `cam_z`, `has_normal_map`):
 ///   world-space eye position used by the view vector / env reflection, and
 ///   `1.0` when `mat.normal_texture` is `.Some` else `0.0`
-/// - `148..152`: spare zeros (reserved for future material terms).
+/// - `148..152` (v0.13): `mat_params4` = `wind_params` = (`amp`, `freq`,
+///   `height_local`, `time_s`); all zeros when `mat.wind` is `.None` (or
+///   `amp == 0`), so the vertex shader skips wind (v0.12 path)
+/// - `152..156` (v0.13): `mat_params5` = (`wind_dir.x`, `wind_dir.y`,
+///   `backlight_floor`, `extra_flags`): wind XZ direction (unit, normalized in
+///   the shader), the translucency back-light floor, and a float-encoded bit
+///   mask: bit 0 `orm_on`, bit 1 `detail_on`, bit 2 `detail_world_uv`,
+///   bit 3 `aerial_on`, bit 4 `ao_sun` (contact shadows; staged by the bridge
+///   from `Ao.full_res`). All zeros when the features are off.
+/// - `156..160` (v0.13): `mat_params6` = (`aerial_colour.r`, `.g`, `.b`,
+///   `aerial_density_eff`): horizon in-scatter colour and
+///   `density * strength` (0 when no aerial). Aerial height scale lives at
+///   slot 87, base height at slot 75 and sun hint at slot 95.
 ///
 /// `env` is the context sky state (`GpuContext.env()`; `EnvSky.off()` zeroes
 /// the tail), `mat` supplies the material v2 fields of `MeshOpts` (defaults
 /// `normal_strength 0`, `roughness 1`, `specular/metallic/env_reflect/
-/// translucency 0` leave every v2 term inactive so the shader takes the exact
-/// v0.11 path), and `cam_pos` is the eye world position. `instanced` is true
-/// only for instanced draws.
+/// translucency 0`, no ORM/detail/aerial/wind, `backlight_floor 0` leave
+/// EVERY v0.13 term inactive, so the shader takes the exact v0.12 arithmetic
+/// path), and `cam_pos` is the eye world position. `instanced` is true only
+/// for instanced draws; `time_s` is `GpuContext.time()` (packed into
+/// `wind_params.w` only when wind is `.Some`).
 pub fn mesh_uniform_floats(
     model: geom.Mat4,
     view: geom.Mat4,
@@ -356,7 +374,47 @@ pub fn mesh_uniform_floats(
     mat: MeshOpts,
     cam_pos: [f32; 3],
     instanced: bool,
+    time_s: f32,
 ) -> Vec<f32> {
+    // ---- v0.13.0 derived parameters (all neutral on MeshOpts.default()) ----
+    let orm_on: bool = match mat.orm_texture {
+        .Some(_) => true,
+        .None => false
+    }
+    let detail_on: bool = match mat.detail_texture {
+        .Some(_) => true,
+        .None => false
+    }
+    let detail_scale: f32 = if detail_on { mat.detail_scale } else { 0.0 }
+    let detail_strength: f32 = if detail_on { mat.detail_strength } else { 0.0 }
+    let aerial_on = false
+    let aerial_c0 = 0.0
+    let aerial_c1 = 0.0
+    let aerial_c2 = 0.0
+    let aerial_density = 0.0
+    let aerial_height = 0.0
+    let aerial_base = 0.0
+    let aerial_hint = 0.0
+    match mat.aerial {
+        .Some(a) => {
+            if a.strength > 0.0 && a.density > 0.0 {
+                aerial_on = true
+                aerial_c0 = a.colour[0]
+                aerial_c1 = a.colour[1]
+                aerial_c2 = a.colour[2]
+                aerial_density = a.density * a.strength
+                aerial_height = a.height_scale
+                aerial_base = a.base_y
+                aerial_hint = a.sun_hint
+            }
+        }
+        .None => {}
+    }
+    let extra_bits: u64 =
+        (if orm_on { 1u64 } else { 0u64 })
+        + (if detail_on { 2u64 } else { 0u64 })
+        + (if detail_on && mat.detail_world_uv { 4u64 } else { 0u64 })
+        + (if aerial_on { 8u64 } else { 0u64 })
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
     for i in 0..16u64 {
         out.push(model.m[i])
@@ -381,11 +439,11 @@ pub fn mesh_uniform_floats(
     out.push(ambient[0])
     out.push(ambient[1])
     out.push(ambient[2])
-    out.push(0.0)
+    out.push(aerial_base)
     out.push(emissive[0])
     out.push(emissive[1])
     out.push(emissive[2])
-    out.push(0.0)
+    out.push(detail_strength)
     out.push(emissive_map_strength)
     out.push(alpha)
     out.push(0.0)
@@ -400,7 +458,7 @@ pub fn mesh_uniform_floats(
     out.push(tint[0])
     out.push(tint[1])
     out.push(tint[2])
-    out.push(0.0)
+    out.push(aerial_height)
     match fog {
         .Some(f) => {
             out.push(f.colour[0])
@@ -410,7 +468,7 @@ pub fn mesh_uniform_floats(
             out.push(f.far)
             out.push(1.0)
             if f.pre_light { out.push(1.0) } else { out.push(0.0) }
-            out.push(0.0)
+            out.push(aerial_hint)
         }
         .None => {
             out.push(0.0)
@@ -420,7 +478,7 @@ pub fn mesh_uniform_floats(
             out.push(0.0)
             out.push(0.0)
             out.push(0.0)
-            out.push(0.0)
+            out.push(aerial_hint)
         }
     }
     match hemi {
@@ -432,7 +490,7 @@ pub fn mesh_uniform_floats(
             out.push(h.ground[0])
             out.push(h.ground[1])
             out.push(h.ground[2])
-            out.push(0.0)
+            out.push(detail_scale)
         }
         .None => {
             out.push(0.0)
@@ -442,7 +500,7 @@ pub fn mesh_uniform_floats(
             out.push(0.0)
             out.push(0.0)
             out.push(0.0)
-            out.push(0.0)
+            out.push(detail_scale)
         }
     }
     match shadow {
@@ -493,10 +551,31 @@ pub fn mesh_uniform_floats(
     out.push(cam_pos[1])
     out.push(cam_pos[2])
     out.push(has_normal)
-    // spare
-    for _ in 0..4u64 {
-        out.push(0.0)
+    // ---- v0.13.0 wind / backlight / aerial tail (floats 148..160) ----
+    // mat_params4: wind_params = (amp, freq, height_local, time_s)
+    // mat_params5: (wind_dir.x, wind_dir.y, backlight_floor, extra_flags)
+    // mat_params6: (aerial_colour.rgb, aerial_density_eff)
+    match mat.wind {
+        .Some(w) => {
+            out.push(w.amp)
+            out.push(w.freq)
+            out.push(w.height)
+            out.push(time_s)
+            out.push(w.dir[0])
+            out.push(w.dir[1])
+        }
+        .None => {
+            for _ in 0..6u64 {
+                out.push(0.0)
+            }
+        }
     }
+    out.push(mat.backlight_floor)
+    out.push(extra_bits.to_f32())
+    out.push(aerial_c0)
+    out.push(aerial_c1)
+    out.push(aerial_c2)
+    out.push(aerial_density)
     out
 }
 

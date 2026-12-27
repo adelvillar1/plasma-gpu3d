@@ -300,15 +300,16 @@ test "v0.12.0 material v2 uniform tail packing, material validation and instance
         geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None,
         env, o, [4.0, 5.0, 6.0], true,
+        0.0,
     )
-    assert u0.len() == 152u64 && MESH_UNIFORM_FLOATS == 152u64
+    assert u0.len() == 160u64 && MESH_UNIFORM_FLOATS == 160u64
     assert u0[124] == 0.11 && u0[125] == 0.22 && u0[126] == 0.33 && u0[127] == 0.3
     assert u0[128] == 0.44 && u0[129] == 0.55 && u0[130] == 0.66 && u0[131] == 0.4
     assert u0[132] == 0.77 && u0[133] == 0.88 && u0[134] == 0.99 && u0[135] == 0.5
     assert u0[136] == 0.35 && u0[137] == 0.65 && u0[138] == 0.2 && u0[139] == 0.45
     assert u0[140] == 1.25 && u0[141] == 0.9 && u0[142] == 1.0 && u0[143] == 1.0
     assert u0[144] == 4.0 && u0[145] == 5.0 && u0[146] == 6.0 && u0[147] == 0.0
-    for i in 148..152u64 {
+    for i in 148..160u64 {
         assert u0[i] == 0.0
     }
     // Defaults: env off flags 0, instanced flag 0, normal_strength 0, roughness 1.
@@ -317,6 +318,7 @@ test "v0.12.0 material v2 uniform tail packing, material validation and instance
         geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None,
         EnvSky.off(), MeshOpts.default(), [0.0, 0.0, 0.0], false,
+        0.0,
     )
     assert u1[124] == 0.0 && u1[135] == 0.0 && u1[136] == 1.0 && u1[137] == 0.0 && u1[138] == 0.0 && u1[139] == 0.0
     assert u1[140] == 0.0 && u1[141] == 0.0 && u1[142] == 0.0 && u1[143] == 0.0 && u1[147] == 0.0

@@ -80,6 +80,12 @@ enum {
     float env_ground[3];
     float env_sun[3];
     uint32_t env_enabled;
+    // v0.13.0 2D face-set environment: texture object ids + face px (0 = off).
+    uint64_t env_faces_sharp_id;
+    uint64_t env_faces_rough_id;
+    uint32_t env_faces_px;
+    // v0.13.0 wind time (seconds) set by GpuContext.set_time.
+    float time_s;
 }
 @end
 
@@ -193,6 +199,7 @@ enum {
     id<MTLTexture> ao_blur;
     id<MTLTexture> ao_full;
     float strength;
+    uint32_t full_res; // v0.13.0: 1 = full-res AO + sun-term multiply (contact shadows)
     double gpu_ms;
 }
 @end
@@ -350,10 +357,28 @@ static NSString *const kG3DMslSource =
     "    float4 env_horizon;  // rgb = horizon radiance, w = env sun_dir.y\n"
     "    float4 env_ground;   // rgb = ground radiance, w = env sun_dir.z\n"
     "    float4 mat_params;   // x = roughness, y = specular, z = metallic, w = translucency\n"
-    "    float4 mat_params2;  // x = normal_strength, y = env_reflect, z = env flags (1 = enabled), w = instanced_tint (1 = apply instance tint)\n"
+    "    float4 mat_params2;  // x = normal_strength, y = env_reflect, z = env mode (0 off, 1 analytic, 2 face set), w = instanced_tint\n"
     "    float4 mat_params3;  // xyz = world-space camera eye, w = has_normal_map\n"
-    "    float4 mat_params4;  // spare (0)\n"
+    "    float4 mat_params4;  // v0.13 wind_params = (amp, freq, height_local, time_s); zeros when wind off\n"
+    "    float4 mat_params5;  // v0.13 wind_dir.xy, backlight_floor, extra_flags bitmask (1 orm, 2 detail, 4 detail_world_uv, 8 aerial, 16 ao_sun)\n"
+    "    float4 mat_params6;  // v0.13 aerial_colour.rgb, aerial_density_eff (density*strength)\n"
     "};\n"
+    "// v0.13 reclaimed always-zero .w lanes of the v0.12 prefix:\n"
+    "//   ambient.w = aerial_base_y, emissive.w = detail_strength,\n"
+    "//   tint.w = aerial_height_scale, fog_params.w = aerial_sun_hint,\n"
+    "//   hemi_ground.w = detail_scale (all 0 when the feature is off).\n"
+    "// v0.13.0 wind: vertex-stage sway. wind_params = (amp m, freq rad/s, height local, time s);\n"
+    "// wind_dir.xy = unit world XZ direction. Height weight = clamp(local.y / height,0,1)^2.\n"
+    "// Phase = hash of the instance's world translation (no instance-record layout change).\n"
+    "static inline float3 g3d_wind_disp(float3 local_p, float3 seed, float4 wpar, float2 wdir) {\n"
+    "    float height = max(wpar.z, 1e-4);\n"
+    "    float h = clamp(local_p.y / height, 0.0, 1.0);\n"
+    "    float bend = h * h;\n"
+    "    float ph = fract(sin(dot(seed.xz, float2(12.9898, 78.233))) * 43758.5453) * 6.28318530718;\n"
+    "    float gust = sin(wpar.w * wpar.y + ph) + 0.35 * sin(wpar.w * wpar.y * 2.3 + ph * 1.7 + 1.0);\n"
+    "    float2 wd = wdir * rsqrt(max(dot(wdir, wdir), 1e-12));\n"
+    "    return float3(wd.x, 0.0, wd.y) * (wpar.x * bend * gust);\n"
+    "}\n"
     "struct G3DMeshOut {\n"
     "    float4 pos [[position]];\n"
     "    float3 nrm;\n"
@@ -371,6 +396,10 @@ static NSString *const kG3DMslSource =
     "    float3 n = float3(verts[b + 3u], verts[b + 4u], verts[b + 5u]);\n"
     "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
     "    float4 world = u.model * float4(p, 1.0);\n"
+    "    if (u.mat_params4.x != 0.0) {\n"
+    "        float3 seed = (u.model * float4(0.0, 0.0, 0.0, 1.0)).xyz;\n"
+    "        world.xyz += g3d_wind_disp(p, seed, u.mat_params4, u.mat_params5.xy);\n"
+    "    }\n"
     "    G3DMeshOut o;\n"
     "    o.pos = u.view_proj * world;\n"
     "    o.nrm = (u.normal_mat * float4(n, 0.0)).xyz;\n"
@@ -410,6 +439,10 @@ static NSString *const kG3DMslSource =
     "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
     "    float4x4 m = u.model * im;\n"
     "    float4 world = m * float4(p, 1.0);\n"
+    "    if (u.mat_params4.x != 0.0) {\n"
+    "        float3 seed = (m * float4(0.0, 0.0, 0.0, 1.0)).xyz;\n"
+    "        world.xyz += g3d_wind_disp(p, seed, u.mat_params4, u.mat_params5.xy);\n"
+    "    }\n"
     "    float3 n_inst = (r0 * n.x + r1 * n.y + r2 * n.z) * inv_det;\n"
     "    float flip = inst[ib + 19u];\n"
     "    G3DMeshOut o;\n"
@@ -438,6 +471,38 @@ static NSString *const kG3DMslSource =
     "        c += u.env_zenith.rgb * (pow(sd, 64.0) * 0.5);\n"
     "    }\n"
     "    return c;\n"
+    "}\n"
+    "// v0.13.0 2D face-set environment: two 3x2 atlases (sharp + pre-blurred rough)\n"
+    "// of face_px-square faces. Face order: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z.\n"
+    "static inline float3 g3d_env_face_sample(float3 d, float roughness,\n"
+    "                                         texture2d<float> sharp_tex,\n"
+    "                                         texture2d<float> rough_tex,\n"
+    "                                         sampler s) {\n"
+    "    float3 a = abs(d);\n"
+    "    float m = max(a.x, max(a.y, a.z));\n"
+    "    float m2 = max(m, 1e-6);\n"
+    "    float face = 0.0;\n"
+    "    float2 uv = float2(0.0, 0.0);\n"
+    "    if (a.x >= a.y && a.x >= a.z) {\n"
+    "        if (d.x > 0.0) { face = 0.0; uv = float2(-d.z, -d.y); }\n"
+    "        else { face = 1.0; uv = float2(d.z, -d.y); }\n"
+    "    } else if (a.y >= a.z) {\n"
+    "        if (d.y > 0.0) { face = 2.0; uv = float2(d.x, d.z); }\n"
+    "        else { face = 3.0; uv = float2(d.x, -d.z); }\n"
+    "    } else {\n"
+    "        if (d.z > 0.0) { face = 4.0; uv = float2(d.x, -d.y); }\n"
+    "        else { face = 5.0; uv = float2(-d.x, -d.y); }\n"
+    "    }\n"
+    "    uv = uv / m2 * 0.5 + 0.5;\n"
+    "    float fp = max(float(sharp_tex.get_width()) / 3.0, 1.0);\n"
+    "    float col = fmod(face, 3.0);\n"
+    "    float row = floor(face / 3.0);\n"
+    "    float2 inset = float2(0.75, 0.75) / fp;\n"
+    "    uv = clamp(uv, inset, float2(1.0) - inset);\n"
+    "    float2 auv = (float2(col, row) + uv) / float2(3.0, 2.0);\n"
+    "    float3 c0 = sharp_tex.sample(s, auv).rgb;\n"
+    "    float3 c1 = rough_tex.sample(s, auv).rgb;\n"
+    "    return mix(c0, c1, clamp(roughness, 0.0, 1.0));\n"
     "}\n"
     "float g3d_shadow_visibility(float3 wpos, float3 n, constant G3DMeshUniforms &u,\n"
     "                            texture2d<float> shadow_tex, sampler shadow_samp) {\n"
@@ -481,9 +546,12 @@ static NSString *const kG3DMslSource =
     "    }\n"
     "    return lit / 9.0;\n"
     "}\n"
-    "// v0.12.0 material model v2 (defaults take the exact v0.11 arithmetic path):\n"
+    "// v0.12.0 material model v2 (defaults take the exact v0.11 arithmetic path);\n"
+    "// v0.13.0 adds slot 5 ORM, slots 6/7 env sharp/rough, slot 9 detail overlay\n"
+    "// (slot 8 reserved for the deferred interior atlas; not bound).\n"
     "// mf = [alpha_test, alpha_cutoff, double_sided, a2c].\n"
     "// texture(4)/sampler(3) = normal map (linear; RGB = n*0.5+0.5).\n"
+    "// samplers: 0 albedo/emissive, 1 shadow, 2 ao, 3 normal, 4 orm, 5 env, 6 reserved, 7 detail.\n"
     "fragment float4 g3d_mesh_fs(G3DMeshOut in [[stage_in]],\n"
     "                            bool is_front [[front_facing]],\n"
     "                            constant G3DMeshUniforms &u [[buffer(1)]],\n"
@@ -493,10 +561,17 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> shadow_tex [[texture(2)]],\n"
     "                            texture2d<float> ao_tex [[texture(3)]],\n"
     "                            texture2d<float> normal_tex [[texture(4)]],\n"
+    "                            texture2d<float> orm_tex [[texture(5)]],\n"
+    "                            texture2d<float> env_sharp_tex [[texture(6)]],\n"
+    "                            texture2d<float> env_rough_tex [[texture(7)]],\n"
+    "                            texture2d<float> detail_tex [[texture(9)]],\n"
     "                            sampler samp [[sampler(0)]],\n"
     "                            sampler shadow_samp [[sampler(1)]],\n"
     "                            sampler ao_samp [[sampler(2)]],\n"
-    "                            sampler normal_samp [[sampler(3)]]) {\n"
+    "                            sampler normal_samp [[sampler(3)]],\n"
+    "                            sampler orm_samp [[sampler(4)]],\n"
+    "                            sampler env_samp [[sampler(5)]],\n"
+    "                            sampler detail_samp [[sampler(7)]]) {\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
     "    if (mf.w < 0.5 && mf.x > 0.5 && albedo.a < mf.y) { discard_fragment(); }\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
@@ -516,6 +591,15 @@ static NSString *const kG3DMslSource =
     "    }\n"
     "    albedo.rgb *= u.tint.rgb;\n"
     "    if (u.mat_params2.w > 0.5) { albedo.rgb *= in.inst_tint; }\n"
+    "    int xflags = int(u.mat_params5.w + 0.5);\n"
+    "    if ((xflags & 2) != 0) {\n"
+    "        // v0.13 detail overlay (slot 9): linear modulation map, neutral 0.5.\n"
+    "        float2 duv = ((xflags & 4) != 0) ? float2(in.wpos.x, in.wpos.z) * u.hemi_ground.w : in.uv * u.hemi_ground.w;\n"
+    "        float3 ds = detail_tex.sample(detail_samp, duv).rgb;\n"
+    "        float dl = dot(ds, float3(0.2126, 0.7152, 0.0722));\n"
+    "        float dfac = max(1.0 + u.emissive.w * (dl * 2.0 - 1.0), 0.0);\n"
+    "        albedo.rgb *= dfac;\n"
+    "    }\n"
     "    float nl2 = dot(in.nrm, in.nrm);\n"
     "    float3 n = in.nrm * rsqrt(max(nl2, 1e-12));\n"
     "    if (mf.z > 0.5 && !is_front) { n = -n; }\n"
@@ -528,8 +612,12 @@ static NSString *const kG3DMslSource =
     "    float translucency = max(u.mat_params.w, 0.0);\n"
     "    float env_reflect = max(u.mat_params2.y, 0.0);\n"
     "    bool env_on = u.mat_params2.z > 0.5;\n"
+    "    bool env_faces = u.mat_params2.z > 1.5;\n"
+    "    bool has_orm = (xflags & 1) != 0;\n"
+    "    bool aerial_on = (xflags & 8) != 0;\n"
+    "    bool ao_contact = (xflags & 16) != 0;\n"
     "    bool has_nmap = u.mat_params3.w > 0.5 && u.mat_params2.x != 0.0;\n"
-    "    bool mat2 = has_nmap || specular > 0.0 || metallic > 0.0 || (env_reflect > 0.0 && env_on) || translucency > 0.0;\n"
+    "    bool mat2 = has_nmap || specular > 0.0 || metallic > 0.0 || (env_reflect > 0.0 && env_on) || translucency > 0.0 || has_orm;\n"
     "    float3 outc;\n"
     "    if (!mat2) {\n"
     "        // exact v0.11 arithmetic path (byte-identical defaults)\n"
@@ -552,6 +640,7 @@ static NSString *const kG3DMslSource =
     "                amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
     "            }\n"
     "            float3 sun_light = u.sun_color.rgb * ndl * sun_vis;\n"
+    "            if (ao_contact) { sun_light *= aof; }\n"
     "            light = amb_light * aof + sun_light;\n"
     "        }\n"
     "        float3 lit = albedo.rgb * light;\n"
@@ -587,14 +676,25 @@ static NSString *const kG3DMslSource =
     "        if (u.hemi_sky.a > 0.5) {\n"
     "            amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n_shade.y * 0.5 + 0.5);\n"
     "        }\n"
+    "        float aof = 1.0;\n"
     "        if (u.params.z > 0.0) {\n"
     "            float2 full = float2(ao_tex.get_width(), ao_tex.get_height());\n"
     "            float2 uv_ao = in.pos.xy / full;\n"
     "            float ao = ao_tex.sample(ao_samp, uv_ao).r;\n"
-    "            float aof = mix(1.0, ao, clamp(u.params.z, 0.0, 1.0));\n"
+    "            aof = mix(1.0, ao, clamp(u.params.z, 0.0, 1.0));\n"
     "            amb_light *= aof;\n"
     "        }\n"
+    "        if (has_orm) {\n"
+    "            float4 o = orm_tex.sample(orm_samp, in.uv);\n"
+    "            float orm_ao = clamp(o.r, 0.0, 1.0);\n"
+    "            float orm_g = clamp(o.g, 0.0, 1.0);\n"
+    "            float orm_b = clamp(o.b, 0.0, 1.0);\n"
+    "            amb_light *= orm_ao;\n"
+    "            roughness = clamp(roughness * orm_g, 0.0, 1.0);\n"
+    "            metallic = clamp(metallic + orm_b, 0.0, 1.0);\n"
+    "        }\n"
     "        float3 sun_term = u.sun_color.rgb * sun_vis;\n"
+    "        if (ao_contact) { sun_term *= aof; }\n"
     "        float3 diffuse = albedo.rgb * (1.0 - metallic) * (amb_light + sun_term * ndl);\n"
     "        float3 spec_c = float3(0.0);\n"
     "        float3 V = normalize(u.mat_params3.xyz - in.wpos);\n"
@@ -616,15 +716,25 @@ static NSString *const kG3DMslSource =
     "        float3 trans_c = float3(0.0);\n"
     "        if (translucency > 0.0) {\n"
     "            float back = max(dot(-n_shade, l), 0.0);\n"
-    "            trans_c = albedo.rgb * sun_term * (back * translucency);\n"
+    "            // v0.13 backlight floor: transmission keeps a minimum sun visibility.\n"
+    "            float floor_t = clamp(u.mat_params5.z, 0.0, 1.0);\n"
+    "            float trans_vis = max(sun_vis, floor_t);\n"
+    "            float3 trans_sun = u.sun_color.rgb * trans_vis;\n"
+    "            if (ao_contact) { trans_sun *= aof; }\n"
+    "            trans_c = albedo.rgb * trans_sun * (back * translucency);\n"
     "        }\n"
     "        float3 env_c = float3(0.0);\n"
     "        if (env_reflect > 0.0 && env_on) {\n"
     "            float ndv = max(dot(n_shade, V), 0.0);\n"
     "            float3 R = reflect(-V, n_shade);\n"
-    "            float3 sky = g3d_env_gradient(R, u);\n"
-    "            float3 env_avg = (u.env_zenith.rgb + u.env_horizon.rgb * 2.0 + u.env_ground.rgb) * 0.25;\n"
-    "            sky = mix(sky, env_avg, roughness);\n"
+    "            float3 sky;\n"
+    "            if (env_faces) {\n"
+    "                sky = g3d_env_face_sample(R, roughness, env_sharp_tex, env_rough_tex, env_samp);\n"
+    "            } else {\n"
+    "                sky = g3d_env_gradient(R, u);\n"
+    "                float3 env_avg = (u.env_zenith.rgb + u.env_horizon.rgb * 2.0 + u.env_ground.rgb) * 0.25;\n"
+    "                sky = mix(sky, env_avg, roughness);\n"
+    "            }\n"
     "            float3 Fenv = F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(1.0 - ndv, 5.0);\n"
     "            env_c = sky * Fenv * env_reflect;\n"
     "        }\n"
@@ -632,6 +742,26 @@ static NSString *const kG3DMslSource =
     "    }\n"
     "    if (has_fog && !pre_light) {\n"
     "        outc = mix(outc, u.fog_color.rgb, fogf);\n"
+    "    }\n"
+    "    if (aerial_on) {\n"
+    "        // v0.13 aerial perspective: horizon in-scatter, exponential height falloff,\n"
+    "        // sun-side hint via the existing normalized sun direction l.\n"
+    "        float den = max(u.mat_params6.w, 0.0);\n"
+    "        float hs = max(u.tint.w, 0.0);\n"
+    "        float base = u.ambient.w;\n"
+    "        float3 eye = u.mat_params3.xyz;\n"
+    "        float hf_f = 1.0;\n"
+    "        float hf_e = 1.0;\n"
+    "        if (hs > 0.0) {\n"
+    "            hf_f = exp(-max(in.wpos.y - base, 0.0) / hs);\n"
+    "            hf_e = exp(-max(eye.y - base, 0.0) / hs);\n"
+    "        }\n"
+    "        float od = den * 0.5 * (hf_f + hf_e) * in.vdist;\n"
+    "        float af = 1.0 - exp(-od);\n"
+    "        float3 vd = normalize(in.wpos - eye);\n"
+    "        float sun_side = pow(max(dot(vd, l), 0.0), 4.0);\n"
+    "        float3 inscatter = u.mat_params6.rgb * (1.0 + clamp(u.fog_params.w, 0.0, 1.0) * sun_side);\n"
+    "        outc = mix(outc, inscatter, af);\n"
     "    }\n"
     "    return float4(outc, alpha);\n"
     "}\n"
@@ -646,6 +776,10 @@ static NSString *const kG3DMslSource =
     "    uint b = vid * 8u;\n"
     "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
     "    float4 world = u.model * float4(p, 1.0);\n"
+    "    if (u.mat_params4.x != 0.0) {\n"
+    "        float3 seed = (u.model * float4(0.0, 0.0, 0.0, 1.0)).xyz;\n"
+    "        world.xyz += g3d_wind_disp(p, seed, u.mat_params4, u.mat_params5.xy);\n"
+    "    }\n"
     "    G3DShadowOut o;\n"
     "    o.pos = u.light_view_proj * world;\n"
     "    o.uv = float2(verts[b + 6u], verts[b + 7u]);\n"
@@ -665,7 +799,12 @@ static NSString *const kG3DMslSource =
     "        float4(inst[ib + 8u], inst[ib + 9u], inst[ib + 10u], inst[ib + 11u]),\n"
     "        float4(inst[ib + 12u], inst[ib + 13u], inst[ib + 14u], inst[ib + 15u]));\n"
     "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
-    "    float4 world = (u.model * im) * float4(p, 1.0);\n"
+    "    float4x4 m = u.model * im;\n"
+    "    float4 world = m * float4(p, 1.0);\n"
+    "    if (u.mat_params4.x != 0.0) {\n"
+    "        float3 seed = (m * float4(0.0, 0.0, 0.0, 1.0)).xyz;\n"
+    "        world.xyz += g3d_wind_disp(p, seed, u.mat_params4, u.mat_params5.xy);\n"
+    "    }\n"
     "    float flip = inst[ib + 19u];\n"
     "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
     "    G3DShadowOut o;\n"
@@ -823,14 +962,19 @@ static NSString *const kG3DMslSource =
     "\n"
     "// ---- v0.8.0 depth pre-pass (depth-only mesh draw, colour writes masked); v0.10.0 cutout ----\n"
     "struct G3DDepthOut { float4 pos [[position]]; float2 uv; };\n"
-    "struct G3DDepthU { float4x4 model; float4x4 view_proj; };\n"
+    "struct G3DDepthU { float4x4 model; float4x4 view_proj; float4 wind_params; float4 wind_extra; };\n"
     "vertex G3DDepthOut g3d_depth_vs(uint vid [[vertex_id]],\n"
     "                                device const float *verts [[buffer(0)]],\n"
     "                                constant G3DDepthU &u [[buffer(1)]]) {\n"
     "    uint b = vid * 8u;\n"
     "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
+    "    float4 world = u.model * float4(p, 1.0);\n"
+    "    if (u.wind_params.x != 0.0) {\n"
+    "        float3 seed = (u.model * float4(0.0, 0.0, 0.0, 1.0)).xyz;\n"
+    "        world.xyz += g3d_wind_disp(p, seed, u.wind_params, u.wind_extra.xy);\n"
+    "    }\n"
     "    G3DDepthOut o;\n"
-    "    o.pos = u.view_proj * (u.model * float4(p, 1.0));\n"
+    "    o.pos = u.view_proj * world;\n"
     "    o.uv = float2(verts[b + 6u], verts[b + 7u]);\n"
     "    return o;\n"
     "}\n"
@@ -848,7 +992,12 @@ static NSString *const kG3DMslSource =
     "        float4(inst[ib + 8u], inst[ib + 9u], inst[ib + 10u], inst[ib + 11u]),\n"
     "        float4(inst[ib + 12u], inst[ib + 13u], inst[ib + 14u], inst[ib + 15u]));\n"
     "    float3 p = float3(verts[b], verts[b + 1u], verts[b + 2u]);\n"
-    "    float4 world = (u.model * im) * float4(p, 1.0);\n"
+    "    float4x4 m = u.model * im;\n"
+    "    float4 world = m * float4(p, 1.0);\n"
+    "    if (u.wind_params.x != 0.0) {\n"
+    "        float3 seed = (m * float4(0.0, 0.0, 0.0, 1.0)).xyz;\n"
+    "        world.xyz += g3d_wind_disp(p, seed, u.wind_params, u.wind_extra.xy);\n"
+    "    }\n"
     "    float flip = inst[ib + 19u];\n"
     "    float2 uv = float2(verts[b + 6u], verts[b + 7u]);\n"
     "    G3DDepthOut o;\n"
@@ -1590,6 +1739,57 @@ int64_t gpu3d_ctx_env_info(uint64_t ch, float *out, size_t out_n) {
     return G3D_OK;
 }
 
+// v0.13.0: bind / clear the context 2D face-set environment (two 3x2 atlas
+// textures: sharp + pre-blurred rough; sharp_id == 0 clears).
+int64_t gpu3d_ctx_set_env_faces(uint64_t ch, uint64_t sharp_id, uint64_t rough_id, uint64_t face_px) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (sharp_id == 0u) {
+        c->env_faces_sharp_id = 0u;
+        c->env_faces_rough_id = 0u;
+        c->env_faces_px = 0u;
+        return G3D_OK;
+    }
+    if (rough_id == 0u || face_px == 0u || face_px > 4096u) return G3D_E_INPUT;
+    id so = g3d_obj_get(c, sharp_id);
+    id ro = g3d_obj_get(c, rough_id);
+    if (![so isKindOfClass:[G3DTextureObj class]] || ![ro isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+    G3DTextureObj *st = (G3DTextureObj *)so;
+    G3DTextureObj *rtx = (G3DTextureObj *)ro;
+    if (st->w != (uint32_t)(3u * face_px) || st->h != (uint32_t)(2u * face_px)) return G3D_E_INPUT;
+    if (rtx->w != st->w || rtx->h != st->h) return G3D_E_INPUT;
+    c->env_faces_sharp_id = sharp_id;
+    c->env_faces_rough_id = rough_id;
+    c->env_faces_px = (uint32_t)face_px;
+    return G3D_OK;
+}
+
+// out[0] = enabled (0/1), out[1] = face_px, out[2] = sharp object id, out[3] = rough object id.
+int64_t gpu3d_ctx_env_faces_info(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 4u) return G3D_E_INPUT;
+    out[0] = c->env_faces_px > 0u ? 1.0f : 0.0f;
+    out[1] = (float)c->env_faces_px;
+    out[2] = (float)c->env_faces_sharp_id;
+    out[3] = (float)c->env_faces_rough_id;
+    return G3D_OK;
+}
+
+// v0.13.0 wind time (seconds). Blood validates too; bridge re-checks finite.
+int64_t gpu3d_ctx_set_time(uint64_t ch, float t) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!isfinite(t)) return G3D_E_INPUT;
+    c->time_s = t;
+    return G3D_OK;
+}
+
+double gpu3d_ctx_time(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    return c ? (double)c->time_s : 0.0;
+}
+
 // --- targets -----------------------------------------------------------------------------------
 
 int64_t gpu3d_target_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind, uint64_t samples, uint64_t depth_readable) {
@@ -2063,6 +2263,7 @@ int64_t gpu3d_inst_free(uint64_t ch, uint64_t iid) {
 
 static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
                                     uint64_t albedo_id, uint64_t emissive_id, uint64_t normal_id,
+                                    uint64_t orm_id, uint64_t detail_id,
                                     const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
@@ -2072,7 +2273,7 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 152u) return G3D_E_INPUT;
+    if (!u || u_n < 160u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     G3DInstObj *inst = nil;
     if (inst_id != 0u) {
@@ -2147,6 +2348,73 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
         nsamp = normal_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
     }
     if (!nsamp) return G3D_E_ALLOC;
+    // v0.13.0 ORM map at texture(5) / sampler(4) (linear RGBA8; 1x1 white stand-in).
+    id<MTLTexture> orm_tex = nil;
+    BOOL orm_wrap = NO;
+    uint32_t orm_mip = 0u;
+    if (orm_id == 0) {
+        orm_tex = g3d_white_tex(c);
+    } else {
+        id oo = g3d_obj_get(c, orm_id);
+        if ([oo isKindOfClass:[G3DTextureObj class]]) {
+            G3DTextureObj *to = (G3DTextureObj *)oo;
+            orm_tex = to->tex;
+            orm_wrap = to->wrap != 0u;
+            orm_mip = to->mip_mode;
+        }
+    }
+    if (!orm_tex) return G3D_E_HANDLE;
+    id<MTLSamplerState> osamp = nil;
+    if (orm_mip >= 1u) {
+        osamp = g3d_sampler_mip(c, orm_mip, orm_wrap);
+    } else {
+        osamp = orm_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    }
+    if (!osamp) return G3D_E_ALLOC;
+    // v0.13.0 detail overlay at texture(9) / sampler(7) (1x1 white stand-in).
+    id<MTLTexture> detail_tex = nil;
+    BOOL detail_wrap = NO;
+    uint32_t detail_mip = 0u;
+    if (detail_id == 0) {
+        detail_tex = g3d_white_tex(c);
+    } else {
+        id do_ = g3d_obj_get(c, detail_id);
+        if ([do_ isKindOfClass:[G3DTextureObj class]]) {
+            G3DTextureObj *to = (G3DTextureObj *)do_;
+            detail_tex = to->tex;
+            detail_wrap = to->wrap != 0u;
+            detail_mip = to->mip_mode;
+        }
+    }
+    if (!detail_tex) return G3D_E_HANDLE;
+    id<MTLSamplerState> dsamp = nil;
+    if (detail_mip >= 1u) {
+        dsamp = g3d_sampler_mip(c, detail_mip, detail_wrap);
+    } else {
+        dsamp = detail_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    }
+    if (!dsamp) return G3D_E_ALLOC;
+    // v0.13.0 2D face-set environment at texture(6) sharp / texture(7) rough /
+    // sampler(5). When the context has no face set bound, bind 1x1 white.
+    id<MTLTexture> env_sharp_tex = nil;
+    id<MTLTexture> env_rough_tex = nil;
+    float env_mode = 0.0f;
+    if (c->env_faces_px > 0u) {
+        id so = g3d_obj_get(c, c->env_faces_sharp_id);
+        id ro = g3d_obj_get(c, c->env_faces_rough_id);
+        if ([so isKindOfClass:[G3DTextureObj class]] && [ro isKindOfClass:[G3DTextureObj class]]) {
+            env_sharp_tex = ((G3DTextureObj *)so)->tex;
+            env_rough_tex = ((G3DTextureObj *)ro)->tex;
+            env_mode = 2.0f;
+        }
+    }
+    if (!env_sharp_tex || !env_rough_tex) {
+        env_sharp_tex = g3d_white_tex(c);
+        env_rough_tex = g3d_white_tex(c);
+        env_mode = 0.0f;
+    }
+    id<MTLSamplerState> esamp = g3d_sampler(c);
+    if (!esamp) return G3D_E_ALLOC;
     BOOL depth_test = (flags & 2u) != 0;
     BOOL blend_alpha = (flags & 4u) != 0;
     BOOL cull_back = (flags & 1u) != 0;
@@ -2163,10 +2431,19 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
         && t->ao->w == t->w && t->ao->h == t->h && t->ao->strength > 0.0f;
     // v0.8.0: fill the reserved mesh uniform slot params.z (index 82) with the
     // bound AO strength when enabled; 0.0 keeps the AO-off path exact.
-    // v0.12.0: the block is 152 floats / 608 bytes (124-float prefix + 7 float4s).
-    float uu[152];
-    memcpy(uu, u, 152u * sizeof(float));
+    // v0.13.0: the block is 160 floats / 640 bytes (152-float v0.12 prefix + 2 float4s).
+    float uu[160];
+    memcpy(uu, u, 160u * sizeof(float));
     uu[82] = use_ao ? t->ao->strength : 0.0f;
+    // v0.13.0: a bound context face set selects face-set env reflection (env mode 2).
+    if (env_mode > 1.5f) uu[142] = 2.0f;
+    // v0.13.0 extra flags (slot 155): ORM/detail from the draw ids, ao_sun from
+    // the bound full-res contact AO.
+    int xflags = (int)(uu[155] + 0.5f);
+    if (orm_id != 0u) xflags |= 1;
+    if (detail_id != 0u) xflags |= 2;
+    if (use_ao && t->ao->full_res) xflags |= 16;
+    uu[155] = (float)xflags;
     id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples,
                                                   alpha_test, double_sided, a2c, inst != nil);
     if (!pso) return G3D_E_PIPELINE;
@@ -2177,8 +2454,8 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:uu length:608 atIndex:1];
-    [t->enc setFragmentBytes:uu length:608 atIndex:1];
+    [t->enc setVertexBytes:uu length:640 atIndex:1];
+    [t->enc setFragmentBytes:uu length:640 atIndex:1];
     if (inst) [t->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, a2c ? 1.0f : 0.0f };
     [t->enc setFragmentBytes:mf length:16 atIndex:2];
@@ -2200,10 +2477,17 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     if (!aosamp) return G3D_E_ALLOC;
     [t->enc setFragmentTexture:ao_tex atIndex:3];
     [t->enc setFragmentTexture:normal_tex atIndex:4];
+    [t->enc setFragmentTexture:orm_tex atIndex:5];
+    [t->enc setFragmentTexture:env_sharp_tex atIndex:6];
+    [t->enc setFragmentTexture:env_rough_tex atIndex:7];
+    [t->enc setFragmentTexture:detail_tex atIndex:9];
     [t->enc setFragmentSamplerState:samp atIndex:0];
     [t->enc setFragmentSamplerState:ssamp atIndex:1];
     [t->enc setFragmentSamplerState:aosamp atIndex:2];
     [t->enc setFragmentSamplerState:nsamp atIndex:3];
+    [t->enc setFragmentSamplerState:osamp atIndex:4];
+    [t->enc setFragmentSamplerState:esamp atIndex:5];
+    [t->enc setFragmentSamplerState:dsamp atIndex:7];
     if (inst) {
         [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
                             indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0
@@ -2216,15 +2500,17 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
 }
 
 int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id, uint64_t emissive_id,
-                        uint64_t normal_id, const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
-    return g3d_draw_mesh_common(ch, tid, mid, 0u, albedo_id, emissive_id, normal_id, u, u_n, flags, alpha_cutoff);
+                        uint64_t normal_id, uint64_t orm_id, uint64_t detail_id,
+                        const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
+    return g3d_draw_mesh_common(ch, tid, mid, 0u, albedo_id, emissive_id, normal_id, orm_id, detail_id, u, u_n, flags, alpha_cutoff);
 }
 
 int64_t gpu3d_draw_mesh_inst(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
                              uint64_t albedo_id, uint64_t emissive_id, uint64_t normal_id,
+                             uint64_t orm_id, uint64_t detail_id,
                              const float *u, size_t u_n, uint64_t flags, float alpha_cutoff) {
     if (inst_id == 0u) return G3D_E_INPUT;
-    return g3d_draw_mesh_common(ch, tid, mid, inst_id, albedo_id, emissive_id, normal_id, u, u_n, flags, alpha_cutoff);
+    return g3d_draw_mesh_common(ch, tid, mid, inst_id, albedo_id, emissive_id, normal_id, orm_id, detail_id, u, u_n, flags, alpha_cutoff);
 }
 
 int64_t gpu3d_draw_quad(uint64_t ch, uint64_t tid, uint64_t texid, const float *t, size_t t_n,
@@ -2401,7 +2687,7 @@ static int64_t g3d_shadow_draw_common(uint64_t ch, uint64_t sid, uint64_t mid, u
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 152u) return G3D_E_INPUT;
+    if (!u || u_n < 160u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     G3DInstObj *inst = nil;
     if (inst_id != 0u) {
@@ -2443,7 +2729,7 @@ static int64_t g3d_shadow_draw_common(uint64_t ch, uint64_t sid, uint64_t mid, u
     [s->enc setCullMode:(double_sided || !cull) ? MTLCullModeNone : MTLCullModeBack];
     [s->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [s->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [s->enc setVertexBytes:u length:608 atIndex:1];
+    [s->enc setVertexBytes:u length:640 atIndex:1];
     if (inst) [s->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
     [s->enc setFragmentBytes:mf length:16 atIndex:2];
@@ -2856,7 +3142,8 @@ int64_t gpu3d_post_process(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t
 // sharing MeshOpts.alpha_cutoff and the albedo texture with the forward pass.
 static int64_t g3d_draw_mesh_depth_common(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
                                           uint64_t albedo_id, const float *model, size_t model_n,
-                                          const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
+                                          const float *vp, size_t vp_n, const float *wind, size_t wind_n,
+                                          uint64_t flags, float alpha_cutoff) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     int64_t err = G3D_OK;
@@ -2866,6 +3153,7 @@ static int64_t g3d_draw_mesh_depth_common(uint64_t ch, uint64_t tid, uint64_t mi
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
     if (!model || model_n < 16u || !vp || vp_n < 16u) return G3D_E_INPUT;
+    if (!wind || wind_n < 8u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     G3DInstObj *inst = nil;
     if (inst_id != 0u) {
@@ -2900,15 +3188,17 @@ static int64_t g3d_draw_mesh_depth_common(uint64_t ch, uint64_t tid, uint64_t mi
     // alpha_to_coverage flag is not forwarded here.
     id<MTLRenderPipelineState> pso = g3d_depth_pso(c, t->fmt_kind, t->samples, alpha_test, double_sided, inst != nil);
     if (!pso) return G3D_E_PIPELINE;
-    float du[32];
+    // v0.13.0: depth uniform = model(16) + view_proj(16) + wind_params(4) + wind_extra(4) = 160 bytes.
+    float du[40];
     memcpy(du, model, 16u * sizeof(float));
     memcpy(du + 16, vp, 16u * sizeof(float));
+    memcpy(du + 32, wind, 8u * sizeof(float));
     [t->enc setRenderPipelineState:pso];
     [t->enc setDepthStencilState:g3d_depth_state(c, depth_test ? YES : NO)];
     [t->enc setCullMode:(double_sided || !cull) ? MTLCullModeNone : MTLCullModeBack];
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:du length:128 atIndex:1];
+    [t->enc setVertexBytes:du length:160 atIndex:1];
     if (inst) [t->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
     [t->enc setFragmentBytes:mf length:16 atIndex:2];
@@ -2927,15 +3217,17 @@ static int64_t g3d_draw_mesh_depth_common(uint64_t ch, uint64_t tid, uint64_t mi
 
 int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo_id,
                               const float *model, size_t model_n,
-                              const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
-    return g3d_draw_mesh_depth_common(ch, tid, mid, 0u, albedo_id, model, model_n, vp, vp_n, flags, alpha_cutoff);
+                              const float *vp, size_t vp_n, const float *wind, size_t wind_n,
+                              uint64_t flags, float alpha_cutoff) {
+    return g3d_draw_mesh_depth_common(ch, tid, mid, 0u, albedo_id, model, model_n, vp, vp_n, wind, wind_n, flags, alpha_cutoff);
 }
 
 int64_t gpu3d_draw_mesh_depth_inst(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t inst_id,
                                    uint64_t albedo_id, const float *model, size_t model_n,
-                                   const float *vp, size_t vp_n, uint64_t flags, float alpha_cutoff) {
+                                   const float *vp, size_t vp_n, const float *wind, size_t wind_n,
+                                   uint64_t flags, float alpha_cutoff) {
     if (inst_id == 0u) return G3D_E_INPUT;
-    return g3d_draw_mesh_depth_common(ch, tid, mid, inst_id, albedo_id, model, model_n, vp, vp_n, flags, alpha_cutoff);
+    return g3d_draw_mesh_depth_common(ch, tid, mid, inst_id, albedo_id, model, model_n, vp, vp_n, wind, wind_n, flags, alpha_cutoff);
 }
 
 static id<MTLTexture> g3d_ao_tex(G3DContextObj *c, uint64_t w, uint64_t h) {
@@ -2955,6 +3247,7 @@ int64_t gpu3d_ao_new(uint64_t ch) {
     p->aw = 0;
     p->ah = 0;
     p->strength = 0.0f;
+    p->full_res = 0u;
     return (int64_t)g3d_obj_put(c, p);
 }
 
@@ -3016,7 +3309,8 @@ static void g3d_encode_ao_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<M
 // frame (the depth pre-pass). Binds the pass to the target on success.
 int64_t gpu3d_ao_compute(uint64_t ch, uint64_t aid, uint64_t tid,
                          const float *proj, size_t proj_n, const float *inv_proj, size_t inv_n,
-                         float radius, float bias, uint64_t samples, uint64_t edge_guard, float strength) {
+                         float radius, float bias, uint64_t samples, uint64_t edge_guard,
+                         uint64_t full_res, float strength) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     id ao = g3d_obj_get(c, aid);
@@ -3029,20 +3323,23 @@ int64_t gpu3d_ao_compute(uint64_t ch, uint64_t aid, uint64_t tid,
     if (!(radius > 0.0f) || radius != radius) return G3D_E_INPUT;
     if (!(bias >= 0.0f) || bias != bias) return G3D_E_INPUT;
     if (samples < 1u || samples > 16u) return G3D_E_INPUT;
+    if (full_res > 1u) return G3D_E_INPUT;
     if (!(strength >= 0.0f && strength <= 1.0f)) return G3D_E_INPUT;
     if (t->open || !t->has_frame) return G3D_E_FRAME;
     if (!t->depth_readable) return G3D_E_FORMAT;
     id<MTLTexture> depth_tex = (t->samples > 1u) ? t->depth_res : t->depth;
     if (!depth_tex) return G3D_E_FORMAT;
     @autoreleasepool {
-        if (p->w != t->w || p->h != t->h || !p->ao_full || !p->ao_blur || !p->ao_raw) {
+        uint32_t want_full = full_res ? 1u : 0u;
+        if (p->w != t->w || p->h != t->h || !p->ao_full || !p->ao_blur || !p->ao_raw || p->full_res != want_full) {
             p->ao_raw = nil;
             p->ao_blur = nil;
             p->ao_full = nil;
             p->w = 0;
             p->h = 0;
-            uint64_t aw = ((uint64_t)t->w + 1u) / 2u;
-            uint64_t ah = ((uint64_t)t->h + 1u) / 2u;
+            p->full_res = want_full;
+            uint64_t aw = want_full ? (uint64_t)t->w : (((uint64_t)t->w + 1u) / 2u);
+            uint64_t ah = want_full ? (uint64_t)t->h : (((uint64_t)t->h + 1u) / 2u);
             id<MTLTexture> raw = g3d_ao_tex(c, aw, ah);
             id<MTLTexture> blur = g3d_ao_tex(c, aw, ah);
             id<MTLTexture> full = g3d_ao_tex(c, t->w, t->h);

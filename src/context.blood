@@ -472,3 +472,25 @@ pub fn GpuContext.env(ctx: GpuContext) -> EnvSky needs { gpu3d.GpuMetal } {
 pub fn GpuContext.gpu_ms_last(ctx: GpuContext) -> f64 needs { gpu3d.GpuMetal } {
     GpuMetal.gpu3d_ctx_gpu_ms_last(ctx.handle)
 }
+
+/// Sets the context-wide wind time in seconds (v0.13.0; default 0.0), read by
+/// every wind-enabled draw (`MeshOpts.wind`): main mesh, instanced mesh,
+/// shadow-depth and AO-depth passes all read the same value so shadows and AO
+/// stay attached when time advances. Set it once per frame before the shadow
+/// pass (a frozen `SKY_WIND_T` for captures/bench, the live tick otherwise).
+/// Fails `.BadInput` for NaN/inf, `.BadHandle` on a stale context.
+pub fn GpuContext.set_time(ctx: GpuContext, t: f32) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if t - t != 0.0 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_time(ctx.handle, t)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Returns the context's wind time in seconds (`0.0` when unset or stale).
+pub fn GpuContext.time(ctx: GpuContext) -> f32 needs { gpu3d.GpuMetal } {
+    let t = GpuMetal.gpu3d_ctx_time(ctx.handle)
+    t.to_f32()
+}

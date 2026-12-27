@@ -66,17 +66,28 @@ pub struct Ao {
     /// normal (recommended on; raises pole-edge AO and removes the behind-pole
     /// halo in the spike).
     pub edge_guard: bool
+    /// Full-resolution contact-shadow mode (v0.13.0; default `false`). When
+    /// `true` the AO raw + bilateral-blur textures are allocated at the full
+    /// target size (`w × h`) instead of half (`ceil(w/2) × ceil(h/2)`) and the
+    /// AO factor also multiplies the **sun** term (diffuse, specular,
+    /// translucency) of `MeshOpts.ao = true` draws, giving short-range contact
+    /// shadows: use `radius_m ≈ 0.5`, `bias_m ≈ 0.01–0.02`, `samples 8–12`,
+    /// `strength ≈ 0.35`, day-only. Cost at 1280×880: ~0.8–2.8 ms GPU and
+    /// +13.5 MiB (`Rgba16f` raw + blur at full res). `false` keeps the half-res
+    /// ambient/hemisphere-only AO untouched (v0.8–v0.12 behaviour).
+    pub full_res: bool
 }
 
 /// Default AO settings: radius 2.0, strength 0.6, bias 0.03, 12 samples,
-/// edge guard `true`.
+/// edge guard `true`, `full_res = false`.
 pub fn Ao.new() -> Ao {
     Ao {
         radius_m: AO_DEFAULT_RADIUS_M,
         strength: AO_DEFAULT_STRENGTH,
         bias_m: AO_DEFAULT_BIAS_M,
         samples: AO_DEFAULT_SAMPLES,
-        edge_guard: true
+        edge_guard: true,
+        full_res: false
     }
 }
 
@@ -181,6 +192,7 @@ pub fn AoPass.compute(
         .None => fail .BadInput
     }
     let eg: u64 = if ao.edge_guard { 1u64 } else { 0u64 }
+    let fr: u64 = if ao.full_res { 1u64 } else { 0u64 }
     let rc = GpuMetal.gpu3d_ao_compute(
         rt.ctx.handle,
         pass.id,
@@ -191,6 +203,7 @@ pub fn AoPass.compute(
         ao.bias_m,
         ao.samples,
         eg,
+        fr,
         ao.strength,
     )
     if rc < 0i64 {
@@ -251,12 +264,33 @@ pub fn RenderTarget.draw_mesh_depth(
     if !alpha_cutoff_valid(opts.alpha_cutoff) {
         fail .BadInput
     }
+    match opts.wind {
+        .Some(w) => {
+            if !wind_valid(w) {
+                fail .BadInput
+            }
+        }
+        .None => {}
+    }
     let aspect = rt.w.to_f32() / rt.h.to_f32()
     let vp = cam.view_projection(aspect)
     let albedo_id: u64 = match opts.albedo {
         .Some(t) => t.id
         .None => 0u64
     }
+    let w8: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    match opts.wind {
+        .Some(w) => {
+            w8[0] = w.amp
+            w8[1] = w.freq
+            w8[2] = w.height
+            w8[3] = rt.ctx.time()
+            w8[4] = w.dir[0]
+            w8[5] = w.dir[1]
+        }
+        .None => {}
+    }
+    let wind8 = w8
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
@@ -269,6 +303,7 @@ pub fn RenderTarget.draw_mesh_depth(
         albedo_id,
         opts.model.m,
         vp.m,
+        wind8,
         flags,
         opts.alpha_cutoff,
     )
@@ -302,12 +337,33 @@ pub fn RenderTarget.draw_mesh_depth_instanced(
     if !alpha_cutoff_valid(opts.alpha_cutoff) {
         fail .BadInput
     }
+    match opts.wind {
+        .Some(w) => {
+            if !wind_valid(w) {
+                fail .BadInput
+            }
+        }
+        .None => {}
+    }
     let aspect = rt.w.to_f32() / rt.h.to_f32()
     let vp = cam.view_projection(aspect)
     let albedo_id: u64 = match opts.albedo {
         .Some(t) => t.id
         .None => 0u64
     }
+    let w8: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    match opts.wind {
+        .Some(w) => {
+            w8[0] = w.amp
+            w8[1] = w.freq
+            w8[2] = w.height
+            w8[3] = rt.ctx.time()
+            w8[4] = w.dir[0]
+            w8[5] = w.dir[1]
+        }
+        .None => {}
+    }
+    let wind8 = w8
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
@@ -321,6 +377,7 @@ pub fn RenderTarget.draw_mesh_depth_instanced(
         albedo_id,
         opts.model.m,
         vp.m,
+        wind8,
         flags,
         opts.alpha_cutoff,
     )
