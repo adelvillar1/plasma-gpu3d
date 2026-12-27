@@ -1,0 +1,1142 @@
+/// v0.11.0 texture quality tests: MipMode/TextureOpts uploads with full mip
+/// chains and anisotropic samplers, minified high-frequency energy probes,
+/// grazing-angle anisotropy, 4x MSAA alpha-to-coverage edge coverage, the
+/// samples=1 cutoff fallback, A2C pipeline cache separation, shadow/AO cutoff
+/// parity, per-draw mip sampler selection and v0.10.0 default byte-identity
+/// hashes.
+namespace gpu3d
+
+priv fn mt_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn mt_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn mt_near(got: [u8; 4], r: u8, g: u8, b: u8, a: u8, tol: u64) -> bool {
+    mt_adiff(got[0], r) <= tol && mt_adiff(got[1], g) <= tol && mt_adiff(got[2], b) <= tol && mt_adiff(got[3], a) <= tol
+}
+
+/// Camera at (0, 0, dist) looking at the origin, fov 90, aspect 1.
+priv fn mt_cam_z(dist: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, dist.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        std.f32.PI / 2.0,
+        0.1,
+        100.0,
+    )
+}
+
+/// Plane in the z plane, normal +Z, UV 0..1, front CCW seen from +Z.
+priv fn mt_plane(ctx: GpuContext, z: f32, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// 1-texel checkerboard RGB 0/255, alpha 255; `side` x `side`.
+priv fn mt_checker(side: u64) -> Vec<u8> {
+    mt_checker_wh(side, side)
+}
+
+/// 1-texel checkerboard of arbitrary `w` x `h`.
+priv fn mt_checker_wh(w: u64, h: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let c = (x + y) % 2u64
+            let b: u8 = if c == 0u64 { 0u8 } else { 255u8 }
+            v.push(b)
+            v.push(b)
+            v.push(b)
+            v.push(255u8)
+        }
+    }
+    v
+}
+
+/// Solid white RGB with constant alpha byte; `side` x `side`.
+priv fn mt_solid_alpha(side: u64, alpha: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for _ in 0..side * side {
+        v.push(255u8)
+        v.push(255u8)
+        v.push(255u8)
+        v.push(alpha)
+    }
+    v
+}
+
+/// 4x4 sRGB pattern (opaque), the v0.9/v0.10 fixture.
+priv fn mt_pattern4() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(64u64)
+    for j in 0..4u64 {
+        for i in 0..4u64 {
+            v.push((40u64 + 50u64 * i + 7u64 * j).to_u8())
+            v.push((30u64 + 11u64 * i + 55u64 * j).to_u8())
+            v.push((25u64 + 9u64 * i + 17u64 * j).to_u8())
+            v.push(255u8)
+        }
+    }
+    v
+}
+
+/// Horizontal high-frequency energy: mean |g(x+1,y) - g(x,y)| + |g(x,y+1) - g(x,y)|
+/// in integer bytes over [x0, x1) x [y0, y1).
+priv fn mt_hf(img: png.Image, x0: u64, y0: u64, x1: u64, y1: u64) -> f64 {
+    let sum: u64 = 0
+    let cnt: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let at = (y * img.w + x) * 4u64 + 1u64
+            let a = img.rgba[at].to_u64()
+            let r = img.rgba[at + 4u64].to_u64()
+            let d = img.rgba[at + img.w * 4u64].to_u64()
+            let dx = if a > r { a - r } else { r - a }
+            let dy = if a > d { a - d } else { d - a }
+            sum += dx + dy
+            cnt += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    sum.to_f64() / cnt.to_f64()
+}
+
+/// Horizontal-only (x-direction) HF energy: mean |g(x+1,y) - g(x,y)|.
+priv fn mt_hf_x(img: png.Image, x0: u64, y0: u64, x1: u64, y1: u64) -> f64 {
+    let sum: u64 = 0
+    let cnt: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let at = (y * img.w + x) * 4u64 + 1u64
+            let a = img.rgba[at].to_u64()
+            let r = img.rgba[at + 4u64].to_u64()
+            let dx = if a > r { a - r } else { r - a }
+            sum += dx
+            cnt += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    sum.to_f64() / cnt.to_f64()
+}
+
+/// Count pixels whose green channel differs by > `tol` from both `bg` and `full`.
+priv fn mt_intermediate(img: png.Image, bg: u8, full: u8, tol: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < img.w * img.h {
+        let g = img.rgba[i * 4u64 + 1u64]
+        if mt_adiff(g, bg) > tol && mt_adiff(g, full) > tol {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Green byte of the centre pixel.
+priv fn mt_center_g(img: png.Image) -> u8 {
+    mt_px(img, img.w / 2u64, img.h / 2u64)[1]
+}
+
+/// Post settings used by the 4x MSAA probes: ACES-only (bloom off), SceneAlpha.
+priv fn mt_post_off() -> PostSettings {
+    PostSettings {
+        exposure: 1.0,
+        bloom_enabled: false,
+        bloom_strength: 0.0,
+        bloom_radius: 0.8,
+        bloom_threshold: 0.85,
+        alpha_mode: .SceneAlpha,
+    }
+}
+
+/// Orthographic light view-projection (same recipe as the shadow tests).
+priv fn mt_light_vp(sun_dir: geom.Vec3, focus: geom.Vec3, half: f32, dist: f64, near: f32, far: f32) -> geom.Mat4 {
+    let d = sun_dir.normalize()
+    let eye = focus.add(d.scale(dist))
+    let up = if std.f64.abs(d.y) > 0.99 { geom.Vec3.new(0.0, 0.0, -1.0) } else { geom.Vec3.new(0.0, 1.0, 0.0) }
+    geom.Mat4.mul(ortho_projection(half, half, near, far), geom.Mat4.look_at(eye, focus, up))
+}
+
+/// Ground quad in y = 0, normal +Y, CCW from above.
+priv fn mt_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Horizontal caster at y, normal +Y, UV u along +X, v along +Z, CCW from above.
+priv fn mt_hquad(ctx: GpuContext, y: f32, hx: f32, hz: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    pos.push(-hx)
+    pos.push(y)
+    pos.push(-hz)
+    pos.push(-hx)
+    pos.push(y)
+    pos.push(hz)
+    pos.push(hx)
+    pos.push(y)
+    pos.push(-hz)
+    pos.push(hx)
+    pos.push(y)
+    pos.push(hz)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+test "v0.11.0 MipMode, TextureOpts and alpha_to_coverage defaults" {
+    let o = TextureOpts.new(64u64, 16u64)
+    assert o.w == 64u64
+    assert o.h == 16u64
+    assert o.srgb
+    assert !o.wrap
+    match o.mip {
+        .None => {}
+        _ => assert false
+    }
+    assert mip_levels_for(1u64, 1u64) == 1u64
+    assert mip_levels_for(2u64, 2u64) == 2u64
+    assert mip_levels_for(4u64, 4u64) == 3u64
+    assert mip_levels_for(16u64, 16u64) == 5u64
+    assert mip_levels_for(64u64, 16u64) == 7u64
+    assert mip_levels_for(128u64, 32u64) == 8u64
+    assert mip_levels_for(1024u64, 1024u64) == 11u64
+    assert mip_levels_for(0u64, 5u64) == 1u64
+    let m = MeshOpts.default()
+    assert !m.alpha_to_coverage
+    assert !m.alpha_test
+    assert !m.double_sided
+    assert m.alpha_cutoff == 0.5
+}
+
+test "mipmapped upload builds the full mip chain and records mode and levels" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let c64 = mt_checker(64u64)
+        let modes: [MipMode; 3] = [.Linear, .Aniso4, .Aniso8]
+        for mi in 0..3u64 {
+            let o = TextureOpts.new(64u64, 64u64)
+            o.mip = modes[mi]
+            let oo = o
+            let t = ctx.texture_opts(c64.view_of(), oo)?
+            assert t.mip_levels == 7u64
+            assert t.w == 64u64 && t.h == 64u64
+            assert t.srgb
+            match t.mip_mode {
+                .Linear => assert mi == 0u64
+                .Aniso4 => assert mi == 1u64
+                .Aniso8 => assert mi == 2u64
+                .None => assert false
+            }
+            t.release(ctx)?
+        }
+        // 64x16 -> max dim 64 -> 7 levels; 1x1 -> 1 level.
+        let c16 = mt_checker_wh(64u64, 16u64)
+        let o16 = TextureOpts.new(64u64, 16u64)
+        o16.mip = .Linear
+        let oo16 = o16
+        let t16 = ctx.texture_opts(c16.view_of(), oo16)?
+        assert t16.mip_levels == 7u64
+        t16.release(ctx)?
+
+        let o1 = TextureOpts.new(1u64, 1u64)
+        o1.mip = .Aniso8
+        let oo1 = o1
+        let px1: [u8] = [255u8, 0u8, 0u8, 255u8]
+        let t1 = ctx.texture_opts(px1, oo1)?
+        assert t1.mip_levels == 1u64
+        match t1.mip_mode {
+            .Aniso8 => {}
+            _ => assert false
+        }
+        t1.release(ctx)?
+
+        // texture_mip convenience = Aniso8 + full chain, wrap flag accepted.
+        let tm = ctx.texture_mip(c64.view_of(), 64u64, 64u64, true, true)?
+        assert tm.mip_levels == 7u64
+        match tm.mip_mode {
+            .Aniso8 => {}
+            _ => assert false
+        }
+        tm.release(ctx)?
+
+        // Existing texture()/texture_wrapped() keep MipMode.None and 1 level.
+        let tn = ctx.texture(c64.view_of(), 64u64, 64u64, true)?
+        assert tn.mip_levels == 1u64
+        match tn.mip_mode {
+            .None => {}
+            _ => assert false
+        }
+        tn.release(ctx)?
+        let tw = ctx.texture_wrapped(c64.view_of(), 64u64, 64u64, true)?
+        assert tw.mip_levels == 1u64
+        match tw.mip_mode {
+            .None => {}
+            _ => assert false
+        }
+        tw.release(ctx)?
+
+        // Validation: zero dimension / wrong byte count BadInput, too large TooLarge.
+        let bad1 = TextureOpts.new(0u64, 4u64)
+        let r1 = try {
+            let _ = ctx.texture_opts(c64.view_of(), bad1)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert r1 == 1u64
+        let bad2 = TextureOpts.new(4u64, 4u64)
+        bad2.mip = .Linear
+        let r2 = try {
+            let _ = ctx.texture_opts(c64.view_of(), bad2)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert r2 == 1u64
+        let empty: [u8] = []
+        let big = TextureOpts.new(16385u64, 1u64)
+        big.mip = .Aniso8
+        let r3 = try {
+            let _ = ctx.texture_opts(empty, big)?
+            0u64
+        } catch {
+            GpuError.TooLarge { .. } => 1u64
+            _ => 2u64
+        }
+        assert r3 == 1u64
+
+        ctx.drop()
+    }
+}
+
+test "mipmapping reduces minified checker high-frequency energy" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(32u64, 32u64)?
+        let cam = mt_cam_z(2.0)
+        let mesh = mt_plane(ctx, 0.0, 1.9)?
+        let rgba = mt_checker(64u64)
+
+        // (a) no mips: 64-texel checker minified onto ~30 px -> moire/HF energy.
+        let tn = ctx.texture(rgba.view_of(), 64u64, 64u64, true)?
+        let mn = MeshOpts.default()
+        mn.albedo = .Some(tn)
+        mn.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        mn.sun_color = [1.0, 1.0, 1.0]
+        mn.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, mn)?
+        rt.end_frame()?
+        let img_none = rt.readback_rgba8()?
+        let hf_none = mt_hf(img_none, 2u64, 2u64, 30u64, 30u64)
+
+        // (b) mip Linear.
+        let ol = TextureOpts.new(64u64, 64u64)
+        ol.mip = .Linear
+        let ool = ol
+        let tl = ctx.texture_opts(rgba.view_of(), ool)?
+        let ml = MeshOpts.default()
+        ml.albedo = .Some(tl)
+        ml.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        ml.sun_color = [1.0, 1.0, 1.0]
+        ml.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, ml)?
+        rt.end_frame()?
+        let img_lin = rt.readback_rgba8()?
+        let hf_lin = mt_hf(img_lin, 2u64, 2u64, 30u64, 30u64)
+
+        // (c) mip Aniso8.
+        let oa = TextureOpts.new(64u64, 64u64)
+        oa.mip = .Aniso8
+        let ooa = oa
+        let ta = ctx.texture_opts(rgba.view_of(), ooa)?
+        let ma = MeshOpts.default()
+        ma.albedo = .Some(ta)
+        ma.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        ma.sun_color = [1.0, 1.0, 1.0]
+        ma.ambient = [0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, ma)?
+        rt.end_frame()?
+        let img_aniso = rt.readback_rgba8()?
+        let hf_aniso = mt_hf(img_aniso, 2u64, 2u64, 30u64, 30u64)
+
+        // Minified 1-px checker aliases without mips; trilinear averaging drops
+        // the high-frequency energy to ~0 (uniform mean level).
+        assert hf_none > 10.0
+        assert hf_lin < 2.0
+        assert hf_aniso < 2.0
+        assert hf_none > hf_lin + 5.0
+        assert hf_none > hf_aniso + 5.0
+        assert std.hash.fnv1a(img_lin.rgba) != std.hash.fnv1a(img_none.rgba)
+        // Deterministic: re-render the mip Linear frame -> identical bytes.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, ml)?
+        rt.end_frame()?
+        let img_lin2 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_lin2.rgba) == std.hash.fnv1a(img_lin.rgba)
+
+        // 1:1 magnification: trilinear at LOD 0 matches the no-mip bilinear
+        // texture byte-for-byte on the 4x4 fixture.
+        let rt4 = ctx.target(4u64, 4u64)?
+        let mesh4 = mt_plane(ctx, 0.0, 2.0)?
+        let p4 = mt_pattern4()
+        let t4n = ctx.texture(p4.view_of(), 4u64, 4u64, true)?
+        let o4 = TextureOpts.new(4u64, 4u64)
+        o4.mip = .Aniso8
+        let oo4 = o4
+        let t4m = ctx.texture_opts(p4.view_of(), oo4)?
+        let m4n = MeshOpts.default()
+        m4n.albedo = .Some(t4n)
+        m4n.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        m4n.sun_color = [1.0, 1.0, 1.0]
+        m4n.ambient = [0.0, 0.0, 0.0]
+        rt4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt4.draw_mesh(mesh4, cam, m4n)?
+        rt4.end_frame()?
+        let i4n = rt4.readback_rgba8()?
+        let m4m = MeshOpts.default()
+        m4m.albedo = .Some(t4m)
+        m4m.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        m4m.sun_color = [1.0, 1.0, 1.0]
+        m4m.ambient = [0.0, 0.0, 0.0]
+        rt4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt4.draw_mesh(mesh4, cam, m4m)?
+        rt4.end_frame()?
+        let i4m = rt4.readback_rgba8()?
+        assert std.hash.fnv1a(i4n.rgba) == 12066949743100275125u64
+        assert std.hash.fnv1a(i4m.rgba) == std.hash.fnv1a(i4n.rgba)
+
+        tn.release(ctx)?
+        tl.release(ctx)?
+        ta.release(ctx)?
+        t4n.release(ctx)?
+        t4m.release(ctx)?
+        mesh.release(ctx)?
+        mesh4.release(ctx)?
+        rt4.release()?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "anisotropic filtering preserves grazing-angle detail better than trilinear" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        // Wide plane tilted into depth (grazing view); u tiled 16x with a
+        // repeat-mipmapped 64-texel checker, v spans 0..1.
+        let pos = Vec.with_capacity<f32>(12u64)
+        let nrm = Vec.with_capacity<f32>(12u64)
+        let uv = Vec.with_capacity<f32>(8u64)
+        pos.push(-6.0)
+        pos.push(-3.0)
+        pos.push(-0.15)
+        pos.push(-6.0)
+        pos.push(3.0)
+        pos.push(-0.15)
+        pos.push(6.0)
+        pos.push(-3.0)
+        pos.push(0.15)
+        pos.push(6.0)
+        pos.push(3.0)
+        pos.push(0.15)
+        for _ in 0..4u64 {
+            nrm.push(0.0)
+            nrm.push(0.0)
+            nrm.push(1.0)
+        }
+        uv.push(0.0)
+        uv.push(0.0)
+        uv.push(0.0)
+        uv.push(1.0)
+        uv.push(16.0)
+        uv.push(0.0)
+        uv.push(16.0)
+        uv.push(1.0)
+        let idx = Vec.with_capacity<u32>(6u64)
+        idx.push(0u32)
+        idx.push(1u32)
+        idx.push(3u32)
+        idx.push(0u32)
+        idx.push(3u32)
+        idx.push(2u32)
+        let mesh = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+        let cam = mt_cam_z(2.0)
+        let rgba = mt_checker(64u64)
+        let modes: [MipMode; 4] = [.None, .Linear, .Aniso4, .Aniso8]
+        let hfs: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let hashes: [u64; 4] = [0, 0, 0, 0]
+        for mi in 0..4u64 {
+            let o = TextureOpts.new(64u64, 64u64)
+            o.wrap = true
+            o.mip = modes[mi]
+            let oo = o
+            let t = ctx.texture_opts(rgba.view_of(), oo)?
+            let m = MeshOpts.default()
+            m.albedo = .Some(t)
+            m.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+            m.sun_color = [1.0, 1.0, 1.0]
+            m.ambient = [0.0, 0.0, 0.0]
+            m.cull_back = false
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt.draw_mesh(mesh, cam, m)?
+            rt.end_frame()?
+            let img = rt.readback_rgba8()?
+            // Direction along the less-minified (vertical) axis of the strip.
+            hfs[mi] = mt_hf_x(img, 8u64, 20u64, 55u64, 44u64)
+            hashes[mi] = std.hash.fnv1a(img.rgba)
+            t.release(ctx)?
+        }
+        // Isotropic trilinear picks the minified LOD for the whole footprint
+        // (heavily blurred); 4x/8x anisotropy restores the in-focus direction.
+        assert hfs[1] < 1.0
+        assert hfs[2] > 4.0
+        assert hfs[3] > 4.0
+        assert hfs[3] > hfs[1] + 4.0
+        assert hfs[0] > hfs[3]
+        assert hashes[1] != hashes[2]
+        assert hashes[2] != hashes[3]
+        // Determinism: re-render Aniso8 -> identical hash.
+        let o = TextureOpts.new(64u64, 64u64)
+        o.wrap = true
+        o.mip = .Aniso8
+        let oo = o
+        let t = ctx.texture_opts(rgba.view_of(), oo)?
+        let m = MeshOpts.default()
+        m.albedo = .Some(t)
+        m.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        m.sun_color = [1.0, 1.0, 1.0]
+        m.ambient = [0.0, 0.0, 0.0]
+        m.cull_back = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, m)?
+        rt.end_frame()?
+        let img2 = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img2.rgba) == hashes[3]
+        t.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "A2C at 4x MSAA resolves intermediate coverage, monotonic and deterministic" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let out = ctx.target(16u64, 16u64)?
+        let chain = ctx.post_chain()?
+        let settings = mt_post_off()
+        let cam = mt_cam_z(2.0)
+        let mesh = mt_plane(ctx, 0.0, 2.0)?
+
+        // (1) Opaque reference (alpha 255, no A2C): full drawn value F.
+        let r255 = mt_solid_alpha(4u64, 255u8)
+        let t255 = ctx.texture(r255.view_of(), 4u64, 4u64, true)?
+        let mo = MeshOpts.default()
+        mo.albedo = .Some(t255)
+        mo.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        mo.sun_color = [1.0, 1.0, 1.0]
+        mo.ambient = [0.0, 0.0, 0.0]
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_mesh(mesh, cam, mo)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let i_full = out.readback_rgba8()?
+        let full_g = mt_center_g(i_full)
+
+        // (2) A2C at alpha 64 / 128 / 192: progressively higher resolved coverage.
+        let alphas: [u8; 3] = [64u8, 128u8, 192u8]
+        let gs: [u8; 3] = [0u8, 0u8, 0u8]
+        for ai in 0..3u64 {
+            let rgba = mt_solid_alpha(4u64, alphas[ai])
+            let t = ctx.texture(rgba.view_of(), 4u64, 4u64, true)?
+            let ma = MeshOpts.default()
+            ma.albedo = .Some(t)
+            ma.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+            ma.sun_color = [1.0, 1.0, 1.0]
+            ma.ambient = [0.0, 0.0, 0.0]
+            ma.alpha_to_coverage = true
+            hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            hdr.draw_mesh(mesh, cam, ma)?
+            hdr.end_frame()?
+            chain.process(hdr, out, settings)?
+            let ia = out.readback_rgba8()?
+            gs[ai] = mt_center_g(ia)
+            if ai == 1u64 {
+                // alpha 128 (0.502) at 4x: every pixel is a 2-of-4 coverage mix
+                // between background and full colour (intermediate bytes),
+                // deterministic across a repeated render.
+                let inter_a2c = mt_intermediate(ia, 0u8, full_g, 3u64)
+                assert inter_a2c == 256u64
+                hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+                hdr.draw_mesh(mesh, cam, ma)?
+                hdr.end_frame()?
+                chain.process(hdr, out, settings)?
+                let ia2 = out.readback_rgba8()?
+                assert std.hash.fnv1a(ia2.rgba) == std.hash.fnv1a(ia.rgba)
+
+                // Cutoff control on the same 4x target: alpha 0.502 >= 0.5 keeps
+                // the whole pixel -> binary result (0 intermediate pixels).
+                let mc = MeshOpts.default()
+                mc.albedo = .Some(t)
+                mc.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+                mc.sun_color = [1.0, 1.0, 1.0]
+                mc.ambient = [0.0, 0.0, 0.0]
+                mc.alpha_test = true
+                mc.alpha_cutoff = 0.5
+                hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+                hdr.draw_mesh(mesh, cam, mc)?
+                hdr.end_frame()?
+                chain.process(hdr, out, settings)?
+                let ic = out.readback_rgba8()?
+                assert mt_center_g(ic) == full_g
+                assert mt_intermediate(ic, 0u8, full_g, 3u64) == 0u64
+            }
+            t.release(ctx)?
+        }
+        // Coverage monotonic: 0.25 < 0.5 < 0.75 < 1.0.
+        assert gs[0] > 40u8
+        assert gs[1] > gs[0] + 10u8
+        assert gs[2] > gs[1] + 5u8
+        assert mt_adiff(gs[2], full_g) >= 4u64
+        assert gs[2] < full_g
+
+        // (3) alpha 64 cutoff control: 0.251 < 0.5 -> discarded (background).
+        let r64 = mt_solid_alpha(4u64, 64u8)
+        let t64 = ctx.texture(r64.view_of(), 4u64, 4u64, true)?
+        let mc64 = MeshOpts.default()
+        mc64.albedo = .Some(t64)
+        mc64.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        mc64.sun_color = [1.0, 1.0, 1.0]
+        mc64.ambient = [0.0, 0.0, 0.0]
+        mc64.alpha_test = true
+        mc64.alpha_cutoff = 0.5
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_mesh(mesh, cam, mc64)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let ic64 = out.readback_rgba8()?
+        assert mt_center_g(ic64) == 0u8
+        assert mt_intermediate(ic64, 0u8, full_g, 3u64) == 0u64
+
+        t255.release(ctx)?
+        t64.release(ctx)?
+        mesh.release(ctx)?
+        chain.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+test "A2C at samples=1 falls back to the v0.10 cutoff byte for byte" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt1 = ctx.target(16u64, 16u64)?
+        let cam = mt_cam_z(2.0)
+        let mesh = mt_plane(ctx, 0.0, 2.0)?
+        let alphas: [u8; 3] = [64u8, 128u8, 255u8]
+
+        for ai in 0..3u64 {
+            let rgba = mt_solid_alpha(4u64, alphas[ai])
+            let t = ctx.texture(rgba.view_of(), 4u64, 4u64, true)?
+            // (a) v0.10 cutoff baseline: alpha_test true, cutoff 0.5.
+            let base = MeshOpts.default()
+            base.albedo = .Some(t)
+            base.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+            base.sun_color = [1.0, 1.0, 1.0]
+            base.ambient = [0.0, 0.0, 0.0]
+            base.alpha_test = true
+            base.alpha_cutoff = 0.5
+            rt1.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt1.draw_mesh(mesh, cam, base)?
+            rt1.end_frame()?
+            let i_base = rt1.readback_rgba8()?
+            let h_base = std.hash.fnv1a(i_base.rgba)
+
+            // (b) alpha_to_coverage true at samples=1 with alpha_test true ->
+            // identical to baseline.
+            let fb1 = MeshOpts.default()
+            fb1.albedo = .Some(t)
+            fb1.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+            fb1.sun_color = [1.0, 1.0, 1.0]
+            fb1.ambient = [0.0, 0.0, 0.0]
+            fb1.alpha_test = true
+            fb1.alpha_cutoff = 0.5
+            fb1.alpha_to_coverage = true
+            rt1.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt1.draw_mesh(mesh, cam, fb1)?
+            rt1.end_frame()?
+            let i_fb1 = rt1.readback_rgba8()?
+            assert std.hash.fnv1a(i_fb1.rgba) == h_base
+
+            // (c) alpha_to_coverage true with alpha_test false at samples=1:
+            // the fallback forces alpha_test on with alpha_cutoff (0.5), so it
+            // is also byte-identical to the baseline.
+            let fb2 = MeshOpts.default()
+            fb2.albedo = .Some(t)
+            fb2.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+            fb2.sun_color = [1.0, 1.0, 1.0]
+            fb2.ambient = [0.0, 0.0, 0.0]
+            fb2.alpha_test = false
+            fb2.alpha_cutoff = 0.5
+            fb2.alpha_to_coverage = true
+            rt1.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt1.draw_mesh(mesh, cam, fb2)?
+            rt1.end_frame()?
+            let i_fb2 = rt1.readback_rgba8()?
+            assert std.hash.fnv1a(i_fb2.rgba) == h_base
+
+            // Expected cutoff outcome: alpha 0.251 discarded, 0.502/1.0 drawn.
+            let g = mt_center_g(i_base)
+            if alphas[ai] == 64u8 {
+                assert g == 0u8
+            } else {
+                assert g == 255u8
+            }
+            t.release(ctx)?
+        }
+
+        // (d) On 4x MSAA with A2C active, alpha_test discard is suppressed:
+        // a2c+alpha_test and a2c-only render identically (intermediate alpha).
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let out = ctx.target(16u64, 16u64)?
+        let chain = ctx.post_chain()?
+        let settings = mt_post_off()
+        let rgba = mt_solid_alpha(4u64, 128u8)
+        let t = ctx.texture(rgba.view_of(), 4u64, 4u64, true)?
+        let m1 = MeshOpts.default()
+        m1.albedo = .Some(t)
+        m1.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        m1.sun_color = [1.0, 1.0, 1.0]
+        m1.ambient = [0.0, 0.0, 0.0]
+        m1.alpha_test = false
+        m1.alpha_to_coverage = true
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_mesh(mesh, cam, m1)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let i1 = out.readback_rgba8()?
+        let m2 = MeshOpts.default()
+        m2.albedo = .Some(t)
+        m2.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        m2.sun_color = [1.0, 1.0, 1.0]
+        m2.ambient = [0.0, 0.0, 0.0]
+        m2.alpha_test = true
+        m2.alpha_cutoff = 0.5
+        m2.alpha_to_coverage = true
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_mesh(mesh, cam, m2)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let i2 = out.readback_rgba8()?
+        assert std.hash.fnv1a(i2.rgba) == std.hash.fnv1a(i1.rgba)
+        // and it is genuinely intermediate (not the full opaque value)
+        assert mt_center_g(i1) > 40u8 && mt_center_g(i1) < 255u8
+
+        t.release(ctx)?
+        mesh.release(ctx)?
+        chain.release(ctx)?
+        out.release()?
+        hdr.release()?
+        rt1.release()?
+        ctx.drop()
+    }
+}
+
+test "pipeline cache separates A2C variants within one frame at 4x MSAA" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let out = ctx.target(16u64, 16u64)?
+        let chain = ctx.post_chain()?
+        let settings = mt_post_off()
+        let cam = mt_cam_z(2.0)
+        let mesh = mt_plane(ctx, 0.0, 0.9)?
+        let rgba = mt_solid_alpha(4u64, 128u8)
+        let t = ctx.texture(rgba.view_of(), 4u64, 4u64, true)?
+
+        let lo = MeshOpts.default()
+        lo.albedo = .Some(t)
+        lo.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        lo.sun_color = [1.0, 1.0, 1.0]
+        lo.ambient = [0.0, 0.0, 0.0]
+        lo.model = geom.Mat4.translation(geom.Vec3.new(-1.0, 0.0, 0.0))
+        lo.alpha_to_coverage = false
+        let ro = MeshOpts.default()
+        ro.albedo = .Some(t)
+        ro.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        ro.sun_color = [1.0, 1.0, 1.0]
+        ro.ambient = [0.0, 0.0, 0.0]
+        ro.model = geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))
+        ro.alpha_to_coverage = true
+
+        // Frame A: left half opaque (a2c off -> full), right half a2c on
+        // (intermediate). Same mesh + texture in one frame.
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_mesh(mesh, cam, lo)?
+        hdr.draw_mesh(mesh, cam, ro)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let ia = out.readback_rgba8()?
+        let left = mt_px(ia, 3u64, 8u64)[1]
+        let right = mt_px(ia, 12u64, 8u64)[1]
+        assert left > 180u8
+        assert right > 60u8 && right.to_u64() + 15u64 < left.to_u64()
+
+        // Frame B: reverse draw order -> identical bytes (both pipelines cached
+        // separately; the second draw of each variant does not reuse the other).
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_mesh(mesh, cam, ro)?
+        hdr.draw_mesh(mesh, cam, lo)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let ib = out.readback_rgba8()?
+        assert std.hash.fnv1a(ib.rgba) == std.hash.fnv1a(ia.rgba)
+
+        t.release(ctx)?
+        mesh.release(ctx)?
+        chain.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+test "shadow and AO depth passes keep the binary cutoff when alpha_to_coverage is set" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        // AO depth pre-pass on a 4x MSAA depth_readable target.
+        let rt = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?
+        let cam = mt_cam_z(2.0)
+        let front = mt_plane(ctx, 0.0, 2.0)?
+        let back = mt_plane(ctx, -1.0, 2.0)?
+        // 4x4 texture: left half (texels 0,1) alpha 0, right half (texels 2,3)
+        // alpha 128 (0.502 >= cutoff 0.5) so A2C coverage would be partial.
+        let tv = Vec.with_capacity<u8>(64u64)
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                let a: u8 = if x < 2u64 { 0u8 } else { 128u8 }
+                tv.push(255u8)
+                tv.push(255u8)
+                tv.push(255u8)
+                tv.push(a)
+            }
+        }
+        let tex = ctx.texture(tv.view_of(), 4u64, 4u64, true)?
+
+        let no_a2c = MeshOpts.default()
+        no_a2c.albedo = .Some(tex)
+        no_a2c.alpha_test = true
+        no_a2c.alpha_cutoff = 0.5
+        no_a2c.alpha_to_coverage = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front, cam, no_a2c)?
+        rt.draw_mesh_depth(back, cam, MeshOpts.default())?
+        rt.end_frame()?
+        let d_no = rt.readback_depth_f32()?
+
+        let with_a2c = MeshOpts.default()
+        with_a2c.albedo = .Some(tex)
+        with_a2c.alpha_test = true
+        with_a2c.alpha_cutoff = 0.5
+        with_a2c.alpha_to_coverage = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_depth(front, cam, with_a2c)?
+        rt.draw_mesh_depth(back, cam, MeshOpts.default())?
+        rt.end_frame()?
+        let d_yes = rt.readback_depth_f32()?
+        // Depth pre-pass ignores A2C: identical resolved depths everywhere.
+        for i in 0..256u64 {
+            let d = d_yes[i] - d_no[i]
+            assert d < 0.00001 && d > -0.00001
+        }
+        // Left half discarded (back depth), right half kept (front depth < back).
+        let left = d_no[8u64 * 16u64 + 2u64]
+        let right = d_no[8u64 * 16u64 + 13u64]
+        assert right < left - 0.0001
+
+        // Shadow depth pass: same binary cutoff with alpha_to_coverage set.
+        let rt2 = ctx.target(64u64, 64u64)?
+        let scam = Camera.new(geom.Vec3.new(0.0, 3.0, 5.0), geom.Vec3.new(0.0, 0.4, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 60.0)
+        let ground = mt_ground(ctx, 6.0)?
+        let caster = mt_hquad(ctx, 1.3, 1.0, 0.5)?
+        let sun_up = geom.Vec3.new(0.0, 1.0, 0.0)
+        let cfg = ShadowConfig {
+            light_view_proj: mt_light_vp(sun_up, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0),
+            map_size: 64u64,
+            bias: 0.0,
+            normal_bias: 0.0,
+            slope_bias: 0.0,
+            pcf: .Normal,
+        }
+        let sm = ctx.shadow_map(cfg)?
+        rt2.set_shadow(.Some(sm))?
+
+        // Caster texture: left half alpha 0, right half alpha 128 (0.502).
+        let cast_tex = ctx.texture(tv.view_of(), 4u64, 4u64, true)?
+        let sc0 = MeshOpts.default()
+        sc0.cast_shadow = true
+        sc0.albedo = .Some(cast_tex)
+        sc0.alpha_test = true
+        sc0.alpha_cutoff = 0.5
+        sc0.alpha_to_coverage = false
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, caster, sc0)?
+        sm.end(ctx)?
+        rt2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let og = MeshOpts.default()
+        og.sun_dir = sun_up
+        og.sun_color = [1.0, 1.0, 1.0]
+        og.ambient = [0.05, 0.05, 0.05]
+        og.cull_back = false
+        rt2.draw_mesh(ground, scam, og)?
+        rt2.end_frame()?
+        let i0 = rt2.readback_rgba8()?
+        let sc1 = MeshOpts.default()
+        sc1.cast_shadow = true
+        sc1.albedo = .Some(cast_tex)
+        sc1.alpha_test = true
+        sc1.alpha_cutoff = 0.5
+        sc1.alpha_to_coverage = true
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, caster, sc1)?
+        sm.end(ctx)?
+        rt2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt2.draw_mesh(ground, scam, og)?
+        rt2.end_frame()?
+        let i1 = rt2.readback_rgba8()?
+        assert std.hash.fnv1a(i1.rgba) == std.hash.fnv1a(i0.rgba)
+
+        rt2.set_shadow(.None)?
+        sm.release(ctx)?
+        cast_tex.release(ctx)?
+        ground.release(ctx)?
+        caster.release(ctx)?
+        rt2.release()?
+        tex.release(ctx)?
+        front.release(ctx)?
+        back.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "v0.10.0 default scenes keep their pinned FNV-1a hashes and MipMode.None equals texture()" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let cam = mt_cam_z(2.0)
+        let mesh = mt_plane(ctx, 0.0, 2.0)?
+        let p4 = mt_pattern4()
+        let t4 = ctx.texture(p4.view_of(), 4u64, 4u64, true)?
+
+        // (1) Literal MeshOpts.default() on the plane: 16x16, clear black.
+        let rt = ctx.target(16u64, 16u64)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, MeshOpts.default())?
+        rt.end_frame()?
+        let img_def = rt.readback_rgba8()?
+        assert std.hash.fnv1a(img_def.rgba) == 9517241556650670885u64
+
+        // (2) Lit textured 4x4 scene via texture_opts MipMode.None (srgb true,
+        // clamp): byte-identical to the v0.9/v0.10 pinned hash.
+        let on = TextureOpts.new(4u64, 4u64)
+        let ton = ctx.texture_opts(p4.view_of(), on)?
+        assert ton.mip_levels == 1u64
+        let rt4 = ctx.target(4u64, 4u64)?
+        let o = MeshOpts.default()
+        o.albedo = .Some(ton)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.emissive = [0.0, 0.0, 0.0]
+        rt4.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt4.draw_mesh(mesh, cam, o)?
+        rt4.end_frame()?
+        let img_tex = rt4.readback_rgba8()?
+        assert std.hash.fnv1a(img_tex.rgba) == 12066949743100275125u64
+
+        // (3) Rich scene with wrapped texture_opts MipMode.None (wrap true):
+        // byte-identical to the v0.9/v0.10 pinned hash.
+        let ow = TextureOpts.new(4u64, 4u64)
+        ow.wrap = true
+        let tow = ctx.texture_opts(p4.view_of(), ow)?
+        let rt16 = ctx.target(16u64, 16u64)?
+        let or_ = MeshOpts.default()
+        or_.albedo = .Some(tow)
+        or_.sun_dir = geom.Vec3.new(0.4, 0.6, 0.7)
+        or_.sun_color = [1.0, 0.95, 0.9]
+        or_.ambient = [0.12, 0.12, 0.15]
+        or_.tint = [0.8, 0.9, 1.0]
+        or_.fog = .Some(Fog.new_pre_light([0.6, 0.7, 0.8], 1.0, 4.0))
+        or_.hemi = .Some(Hemi.new([0.3, 0.32, 0.36], [0.08, 0.08, 0.09]))
+        or_.emissive_map = .Some(t4)
+        or_.emissive_strength = 0.25
+        rt16.begin_frame([0.05, 0.1, 0.15, 1.0], 1.0)?
+        rt16.draw_mesh(mesh, cam, or_)?
+        rt16.end_frame()?
+        let img_rich = rt16.readback_rgba8()?
+        assert std.hash.fnv1a(img_rich.rgba) == 2795121053291852358u64
+
+        t4.release(ctx)?
+        ton.release(ctx)?
+        tow.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        rt4.release()?
+        rt16.release()?
+        ctx.drop()
+    }
+}
+
+test "per-draw mip sampler selection within one frame is order independent" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(32u64, 32u64)?
+        let cam = mt_cam_z(2.0)
+        let mesh = mt_plane(ctx, 0.0, 0.9)?
+        let rgba = mt_checker(64u64)
+        let t_none = ctx.texture(rgba.view_of(), 64u64, 64u64, true)?
+        let om = TextureOpts.new(64u64, 64u64)
+        om.mip = .Aniso8
+        let t_mip = ctx.texture_opts(rgba.view_of(), om)?
+
+        let lo = MeshOpts.default()
+        lo.albedo = .Some(t_none)
+        lo.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        lo.sun_color = [1.0, 1.0, 1.0]
+        lo.ambient = [0.0, 0.0, 0.0]
+        lo.model = geom.Mat4.translation(geom.Vec3.new(-1.0, 0.0, 0.0))
+        let ro = MeshOpts.default()
+        ro.albedo = .Some(t_mip)
+        ro.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        ro.sun_color = [1.0, 1.0, 1.0]
+        ro.ambient = [0.0, 0.0, 0.0]
+        ro.model = geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))
+
+        // Frame A: left half no-mip (aliases, high HF), right half mip Aniso8
+        // (trilinear average, low HF), same mesh pipeline in one frame.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, lo)?
+        rt.draw_mesh(mesh, cam, ro)?
+        rt.end_frame()?
+        let ia = rt.readback_rgba8()?
+        let hf_left = mt_hf(ia, 2u64, 10u64, 14u64, 22u64)
+        let hf_right = mt_hf(ia, 18u64, 10u64, 30u64, 22u64)
+        assert hf_left > 8.0
+        assert hf_right < 3.0
+        assert hf_left > hf_right + 5.0
+
+        // Frame B: reverse draw order -> identical bytes.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, ro)?
+        rt.draw_mesh(mesh, cam, lo)?
+        rt.end_frame()?
+        let ib = rt.readback_rgba8()?
+        assert std.hash.fnv1a(ib.rgba) == std.hash.fnv1a(ia.rgba)
+
+        t_none.release(ctx)?
+        t_mip.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

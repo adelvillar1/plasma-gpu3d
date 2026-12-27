@@ -5,7 +5,8 @@ window framework**: offscreen render targets (RGBA8 sRGB or HDR RGBA16F, 1× or
 4× MSAA with resolve and optional readable depth), additive/lit point clouds
 (per-draw model transform and optional cylindrical differential spin for
 animated point patterns without re-uploading), lit textured meshes (with
-alpha-tested cutout and double-sided material for foliage/cards), affine
+alpha-tested cutout + alpha-to-coverage and double-sided material for
+foliage/cards, and mipmapped + anisotropic textures), affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
 ambient occlusion from a depth pre-pass (half-res hemisphere AO + bilateral
@@ -13,10 +14,43 @@ blur, sampled by lit meshes for ambient/hemisphere only), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.10.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.11.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.11.0 adds **texture quality** (mipmaps + anisotropic filtering + 4× MSAA
+alpha-to-coverage):
+- **Mipmapped + anisotropic textures:** `MipMode { None, Linear, Aniso4,
+  Aniso8 }`, `TextureOpts { w, h, srgb, wrap, mip }` / `TextureOpts.new(w, h)`
+  (`srgb = true`, `wrap = false`, `mip = .None`), `GpuContext.texture_opts(rgba,
+  opts)` and the shorthand `GpuContext.texture_mip(rgba, w, h, srgb, wrap)`
+  (Aniso8). A mip upload allocates `mip_levels_for(w, h) =
+  floor(log2(max(w, h))) + 1` levels (`+≈33 %` memory), uploads level 0, then
+  generates the full chain on the GPU with a blit encoder
+  (`generateMipmapsForTexture`); draws select a per-texture trilinear sampler
+  with `maxAnisotropy` 1 (`Linear`) / 4 (`Aniso4`) / 8 (`Aniso8`) and the
+  texture's clamp/repeat addressing. `Texture` gained `mip_levels` and
+  `mip_mode` fields for inspection. Existing `texture` / `texture_wrapped` /
+  `texture_from_png` stay `MipMode.None` with 1 level and identical sampling —
+  defaults are byte-identical to v0.10.0 (three pinned hashes + a `MipMode.None`
+  `texture_opts` scene equals the v0.10 `texture` hash byte for byte).
+- **Alpha-to-coverage:** `MeshOpts.alpha_to_coverage: bool` (default `false`).
+  On a 4× MSAA target (`TargetOpts.samples = 4`, `Rgba16f`) the mesh pipeline
+  sets `MTLRenderPipelineDescriptor.alphaToCoverageEnabled = YES`, the fragment
+  shader suppresses the alpha-test discard and writes `alpha = albedo.a *
+  MeshOpts.alpha`, and hardware turns that alpha into per-sample coverage
+  (resolved pixels hold intermediate coverage instead of binary cut edges). On
+  a 1× target the request degrades to the v0.10 `alpha_test`/`alpha_cutoff`
+  cutoff (forces `alpha_test` on; byte-identical to cutoff); shadow and AO
+  depth passes always keep the binary cutoff. Pipeline cache keys include the
+  effective A2C flag + sample count; per-draw flags still ride the v0.10
+  `float4` at fragment buffer 2 (`mf = [alpha_test, alpha_cutoff, double_sided,
+  a2c]`) — the 124-float uniform block and v0.10 `MeshOpts` layouts are
+  untouched (struct-literal consumers must add `alpha_to_coverage`).
+- 10 new tests in `tests/mip_tests.blood` (1 pure + 9 headless Metal); the
+  release bench gate adds a 576-card cutout field comparing no-mip vs
+  mip+Aniso8 vs mip+Aniso8+A2C (all ≥ 30 fps; see BENCH.md).
 
 v0.10.0 adds an **alpha-tested cutout + double-sided lit-mesh material**
 (needed for textured foliage cards and bark): `MeshOpts.alpha_test` (default
@@ -212,6 +246,11 @@ centres keep their exact v0.1 colour.
   50 %-cutout cards, 1280×880, 30 frames, scratch release probe not in the
   gate): opaque vs alpha-tested differs within run-to-run noise (0.42–1.05 vs
   0.31–0.67 ms GPU across five runs, both >540 fps wall; see BENCH.md).
+  v0.11.0 mip/aniso/A2C bench (576-card leaf cutout field, 4× MSAA Rgba16f +
+  PostChain ACES-only, 1280×880, release, 30 frames + 3 warm-up, fresh
+  workspace copy): no-mip cutoff 0.88 ms wall / 0.37 ms GPU (1,139 fps),
+  mip+Aniso8 cutoff 0.90 ms / 0.37 ms GPU (1,115 fps), mip+Aniso8+A2C 1.00 ms
+  / 0.48 ms GPU (1,000 fps) — gate PASS (see BENCH.md for the full run).
 - Known limits and the defect ledger: [docs/known-issues.md](docs/known-issues.md).
 
 ## Consumer requirements (FFI + providers)
@@ -285,8 +324,13 @@ objects.
 | `GpuContext.texture(ctx, rgba: [u8], w: u64, h: u64, srgb: bool) -> Texture fails { GpuError }` | Upload row-major RGBA8 (`w*h*4` bytes) as 2D texture. `srgb = true` → `RGBA8Unorm_sRGB` (samples decode to linear); `false` → `RGBA8Unorm` (raw). |
 | `GpuContext.texture_from_png(ctx, img: png.Image, srgb: bool) -> Texture fails { GpuError }` | Upload a decoded RGBA8 image. |
 | `GpuContext.texture_wrapped(ctx, rgba: [u8], w: u64, h: u64, srgb: bool) -> Texture fails { GpuError }` (v0.4) | Same as `texture` but the mesh sampler uses **repeat** addressing on both axes (UVs beyond `[0,1]` tile the texture). Used as albedo or emissive map; mesh draws pick the repeat sampler when either bound map is wrapped. |
+| `MipMode { None, Linear, Aniso4, Aniso8 }` (`@derive(Copy, Eq, Show)`, v0.11.0) | Texture filtering mode: `None` = 1 level + v0.10 linear clamp/repeat sampler (default, byte-identical); `Linear` = full mip chain + trilinear (`maxAnisotropy` 1); `Aniso4` / `Aniso8` = full mip chain + anisotropic filtering 4× / 8×. |
+| `mip_levels_for(w: u64, h: u64) -> u64` (v0.11.0, pure) | `floor(log2(max(w, h))) + 1` mip levels for a `w × h` texture (1×1 → 1, 4×4 → 3, 16×16 → 5, 64×16 → 7, 1024² → 11); returns 1 for a zero dimension. Matches the upload path (`mip_levels` on `Texture`). |
+| `TextureOpts { w, h, srgb, wrap, mip: MipMode }` (`@derive(Copy)`), `TextureOpts.new(w, h)` (v0.11.0) | Upload options for `texture_opts`. `TextureOpts.new(w, h)` = `srgb = true`, `wrap = false`, `mip = .None` (same as `texture(rgba, w, h, true)`). |
+| `GpuContext.texture_opts(ctx, rgba: [u8], opts: TextureOpts) -> Texture fails { GpuError }` (v0.11.0) | Upload from `TextureOpts`: same validation as `texture` (`.BadInput` zero dims / wrong byte count, `.TooLarge { w, h }`). `mip = .None` routes to the v0.10 upload unchanged; a mip mode allocates `mip_levels_for(w, h)` levels (`OGpu3d` bridge `gpu3d_tex_new_mip`, `+≈33 %` memory), uploads level 0, then generates the chain with a blit encoder (`generateMipmapsForTexture`, committed + waited). |
+| `GpuContext.texture_mip(ctx, rgba: [u8], w: u64, h: u64, srgb: bool, wrap: bool) -> Texture fails { GpuError }` (v0.11.0) | Shorthand for `texture_opts` with `mip = .Aniso8` (full mip chain + trilinear + 8× anisotropy, `wrap` selects repeat vs clamp). |
 | `Texture.release(tex, ctx) fails { GpuError }` | Free the texture. |
-| `PointCloud { id, count }`, `Mesh { id, vertex_count, index_count }`, `Texture { id, w, h, srgb }` | Handle structs (`@derive(Copy, Eq, Show)`). |
+| `PointCloud { id, count }`, `Mesh { id, vertex_count, index_count }`, `Texture { id, w, h, srgb, mip_levels, mip_mode }` | Handle structs (`@derive(Copy, Eq, Show)`). `Texture` gained `mip_levels: u64` (1 for non-mip textures) and `mip_mode: MipMode` in v0.11.0 (struct-literal consumers must add both). |
 
 ### Camera and orbit (pure; `src/camera.blood`)
 
@@ -320,7 +364,7 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section). |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×). |
 | `alpha_cutoff_valid(cutoff: f32) -> bool` (v0.10.0, pure) | True when `cutoff` is finite and in `[0, 1]` (NaN/±Inf/out-of-range false). `draw_mesh`, `ShadowMap.draw_mesh` and `draw_mesh_depth` fail `.BadInput` for an invalid `alpha_cutoff` before any GPU work. |
 | `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. **v0.10.0:** when `alpha_test` is true the fragment is discarded if sampled texture alpha `< alpha_cutoff` (raw straight alpha; before lighting); when `double_sided` is true back-face culling is disabled and back-facing fragments negate the shading normal (`[[front_facing]]`). `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces unless `double_sided`; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write (stored alpha is `albedo.a * alpha`, so an alpha-0 texel with `alpha_test = false` writes RGB with alpha 0). |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
@@ -468,12 +512,93 @@ rt.draw_mesh(card_mesh, cam, o)?
 // AO pre-pass: rt.draw_mesh_depth(card_mesh, cam, o)? matches the same cutout
 ```
 
-Limits: `alpha_test` is a binary cutout (no blend, no alpha-to-coverage, no
-SSAA, no mipmaps → hard edges / minification shimmer on distant cards);
-`double_sided` flips the shading normal only (no separate back-face material,
-no thin-film/transmission); `alpha_cutoff` is one per draw; the alpha test
-reads only the albedo texture, not `emissive_map` or `MeshOpts.alpha`; shadow
-and AO passes ignore `MeshOpts.alpha` (cutout is purely texture alpha).
+Limits: `alpha_test` is a binary cutout (no blend, no SSAA; **v0.11.0 adds
+mipmapped/anisotropic textures and `alpha_to_coverage`** — see the v0.11.0
+section); `double_sided` flips the shading normal only (no separate back-face
+material); `alpha_cutoff` is one per draw; the alpha test reads only the albedo
+texture, not `emissive_map` or `MeshOpts.alpha`; shadow and AO passes ignore
+`MeshOpts.alpha` (cutout is purely texture alpha).
+
+### Texture quality: mips, anisotropy and alpha-to-coverage (v0.11.0; `src/buffers.blood`, `src/draw.blood`, `src/gpu3d_metal.m`)
+
+**Mipmapped + anisotropic textures.** Existing `GpuContext.texture`,
+`texture_wrapped` and `texture_from_png` are unchanged (`MipMode.None`, one
+level, v0.10 linear clamp/repeat sampler, byte-identical output). New upload
+options:
+
+| Item | Meaning |
+| --- | --- |
+| `MipMode { None, Linear, Aniso4, Aniso8 }` | `None` = v0.10 path; `Linear` = full mip chain + trilinear (`minFilter`/`magFilter`/`mipFilter` linear, `maxAnisotropy` 1); `Aniso4` / `Aniso8` = same with `maxAnisotropy` 4 / 8. |
+| `TextureOpts { w, h, srgb, wrap, mip }`, `TextureOpts.new(w, h)` | Upload options; new defaults `srgb = true`, `wrap = false`, `mip = .None`. |
+| `GpuContext.texture_opts(rgba, opts)` | Same validation as `texture` (`.BadInput` zero dims / wrong byte count, `.TooLarge { w, h }`). `mip = .None` calls the v0.10 upload path; a mip mode calls the bridge `gpu3d_tex_new_mip` (mode 1/2/3). |
+| `GpuContext.texture_mip(rgba, w, h, srgb, wrap)` | Shorthand for `texture_opts` with `mip = .Aniso8` (the Wave 9 spike's `texture_mip`). |
+| `mip_levels_for(w, h)` (pure), `Texture.mip_levels`, `Texture.mip_mode` | Levels = `floor(log2(max(w, h))) + 1`; the handle records the uploaded mode and level count for tests/diagnostics. |
+
+Upload path: the bridge allocates a mipmapped `MTLTextureDescriptor`
+(`mipmapped:YES`, `mipmapLevelCount = levels`, `usage = ShaderRead |
+RenderTarget`, `storageMode = Shared`), uploads level 0 with `replaceRegion`,
+then for `levels > 1` commits a blit encoder with
+`generateMipmapsForTexture:` and waits. Memory overhead is the geometric chain
+sum `≈ +33 %` (e.g. 256² RGBA8 256 KiB → 341 KiB; 1024² 4 MiB → 5.33 MiB).
+Sampling: the context lazily caches six sampler states keyed by `(mip_mode,
+wrap)` — trilinear, `maxAnisotropy` 1/4/8, clamp or repeat — and each draw
+picks the sampler from the texture handle. The lit-mesh pipeline has one
+sampler at `sampler(0)` shared by albedo + emissive: the albedo's mip mode wins
+when it has mips, else the emissive's, else the v0.10 clamp/repeat sampler.
+Cutout shadow and AO depth passes sample a mipmapped albedo with the same mip
+sampler (so cutout masks match the forward pass at minification). Textured
+quads always use the linear clamp sampler and ignore mip levels. `MipMode` is
+sampler/encoder state, not a pipeline variant (no new pipeline cache entry);
+`RenderTarget.draw_mesh` selects it per draw, so mixed mip/non-mip draws in one
+frame and either order produce identical pixels (tested).
+
+**Alpha-to-coverage.** `MeshOpts.alpha_to_coverage: bool` (default `false`):
+- On a 4× MSAA target (`TargetOpts { format: .Rgba16f, samples: 4 }`) the mesh
+  pipeline is built with `MTLRenderPipelineDescriptor.alphaToCoverageEnabled =
+  YES`; the fragment shader suppresses `alpha_test` discard and writes
+  `alpha = albedo.a * MeshOpts.alpha`. Hardware uses that alpha as per-sample
+  coverage, so the MSAA resolve (or `PostChain.process`) yields intermediate
+  pixel values instead of binary cut edges (probe: alpha 0.251/0.502/0.753 →
+  resolved green 152/197/216 against full 226, all 256 pixels intermediate at
+  alpha 128 vs 0 intermediate for cutoff).
+- On a single-sample target (`samples == 1`) the request **degrades to the
+  v0.10 cutoff**: `alpha_test` is forced on and the shader discards sampled
+  albedo alpha `< alpha_cutoff` (default 0.5) — byte-identical to
+  `alpha_test = true, alpha_to_coverage = false` (tested with alpha
+  0.251/0.502/1.0 and with `alpha_test` false).
+- Shadow depth pass (`ShadowMap.draw_mesh`) and AO depth pre-pass
+  (`RenderTarget.draw_mesh_depth`) **ignore `alpha_to_coverage`** and keep the
+  binary `alpha_test` cutoff, so cutout shadows/AO stay binary depth.
+- Pipeline cache key: `mesh:<fmt>:<blend_alpha>:<alpha_test>:<double_sided>:<a2c_effective>:<samples>`
+  (a2c effective = requested && samples > 1). Per-draw flags stay in the v0.10
+  `float4 mf` at fragment buffer 2: `[alpha_test, alpha_cutoff, double_sided,
+  a2c]`; `MeshOpts.alpha_to_coverage` is flags bit 64 from Blood. The 124-float
+  uniform block is unchanged. Same-frame A2C-on/off draws in both orders
+  produce identical pixels (tested).
+
+```blood
+// Anisotropic minified card atlas (clamp) + 4x MSAA alpha-to-coverage:
+let leaf = ctx.texture_mip(rgba_leaf.view_of(), 256u64, 256u64, true, false)?  // MipMode.Aniso8
+let o = MeshOpts.default()
+o.albedo = .Some(leaf)
+o.double_sided = true
+o.alpha_to_coverage = true       // needs 4x MSAA target; 1x falls back to cutoff
+o.alpha_cutoff = 0.5             // cutoff used by the 1x fallback and shadow/AO passes
+rt_msaa.draw_mesh(card_mesh, cam, o)?   // rt_msaa: TargetOpts { format: .Rgba16f, samples: 4 }
+// 4x MSAA targets are Rgba16f; route through PostChain.process to read back/present.
+```
+
+Limits (see also `docs/known-issues.md` KI-38..KI-41): mip chains add ~33 %
+texture memory and upload costs one synchronous blit per mipmapped texture;
+mipmapping is only applied to textures uploaded with a mip mode (not
+`texture()`), and querying/reading back a texture is not supported — only
+`Texture.mip_levels`/`mip_mode` metadata; sRGB mip generation filters in linear
+light (RGB decode/encode, alpha linear), but atlases still bleed across cells
+under mips — inset UVs and dilate alpha/colour into padding (KI-39); A2C
+requires 4× MSAA (`Rgba16f` in gpu3d), is sample-count limited to 4 samples (no
+supersampling, no 8×/16× MSAA, no temporal AA), only exists on the lit-mesh
+pipeline (not quads/points/CustomShader), and its `alpha_test` cutoff is not
+applied while A2C is active; shadow/AO depth passes stay binary cutoff.
 
 ### Directional shadows (v0.6.0; `src/shadow.blood`)
 
@@ -683,7 +808,7 @@ sh.release(ctx)?;
 
 | Signature | Meaning |
 | --- | --- |
-| `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere + HDR post (4× MSAA `Rgba16f` 1280×880, UnrealBloom 0.55/0.8/0.85 + ACES: post-only, and scene [32768 tris + 1024 additive points] + post) for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
+| `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere + HDR post (4× MSAA `Rgba16f` 1280×880, UnrealBloom 0.55/0.8/0.85 + ACES: post-only, and scene [32768 tris + 1024 additive points] + post) + SSAO scene + v0.11.0 card field (576 overlapping leaf cutout cards 4× MSAA `Rgba16f` + PostChain ACES-only, no-mip cutoff vs mip+Aniso8 cutoff vs mip+Aniso8+A2C) for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
 
 ## Colour-space and format contract (verified end to end)
 
@@ -739,7 +864,13 @@ sh.release(ctx)?;
   `byte/255`, straight). `alpha_test` compares the sampled linear alpha
   directly with `alpha_cutoff` (strict `<`); `tint` has no alpha, `MeshOpts.alpha`
   is not part of the comparison, and shadow/AO depth passes read the same
-  albedo alpha and cutoff.
+  albedo alpha and cutoff. **Mipmaps (v0.11.0):** `generateMipmapsForTexture`
+  filters sRGB textures in linear light for RGB (decode/encode) and linearly for
+  the straight alpha channel; minified cutout alpha is therefore averaged, so
+  thin leaves soften and a 50 % cutoff shrinks edges — dilate alpha/colour into
+  transparent atlas padding and inset card UVs (~0.3 %) to avoid cell bleed
+  (KI-39). Mip levels are generated on upload only; a texture is immutable after
+  upload like v0.10.
 - **Alpha:** texture alpha and point alpha are straight (0..1 = a/255 for
   bytes). With `alpha_test = false` an unblended mesh write stores
   `albedo.a * MeshOpts.alpha` in the target alpha (so an alpha-0 texel drawn
@@ -951,18 +1082,24 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 - One render pass per frame (clear colour + depth, then draws, store; 4× MSAA
   resolves colour and readable depth at end of pass) plus an optional separate
   depth-only shadow pass (`ShadowMap.begin/end`, its own command buffer) and a
-  post-process command buffer (`PostChain.process`). No mipmaps, no compute,
+  post-process command buffer (`PostChain.process`). No compute,
   no instanced mesh draws (the point cloud is the only instanced path), no
   arbitrary vertex/fragment shader pair (CustomShader is fullscreen-only,
   vertex-id triangle, no buffers/textures), no render-to-texture sampling of
   one target inside another, no MSAA sample-count control beyond 1×/4× (and
   4× is `Rgba16f` only).
-- Sampler is fixed: linear min/mag, no mip levels; textures are clamp-to-edge
-  by default and repeat-addressed when uploaded with `texture_wrapped` (mesh
-  draws pick the repeat sampler when the bound albedo or emissive map is
-  wrapped; quads always clamp). Textures are 2D `RGBA8Unorm`/`RGBA8Unorm_sRGB`,
-  uploaded once; no render-to-texture other than the target itself (a target
-  cannot be sampled by a mesh/quad).
+- Sampler: linear min/mag without mips for `MipMode.None` textures (clamp-to-edge
+  by default, repeat-addressed when uploaded with `texture_wrapped` or
+  `TextureOpts.wrap`), or trilinear with `maxAnisotropy` 1/4/8 for textures
+  uploaded with `.Linear` / `.Aniso4` / `.Aniso8` (clamp or repeat per
+  `wrap`). One sampler per draw at `sampler(0)` is shared by albedo + emissive
+  maps (albedo's mip mode wins, else emissive's); textured quads always sample
+  with the linear clamp sampler and ignore mip levels; shadow/AO depth passes
+  sample a mipmapped albedo with its mip sampler. Mip chains are GPU-generated
+  at upload (`+≈33 %` memory, synchronous blit); no manual mip data, no
+  compressed formats, no texture readback/update. Textures are 2D
+  `RGBA8Unorm`/`RGBA8Unorm_sRGB`, uploaded once; no render-to-texture other
+  than the target itself (a target cannot be sampled by a mesh/quad).
 - `Rgba16f` targets cannot be read back or presented directly (v0.7.0:
   `PostChain.process` converts one into an `Srgba8` target that can; direct
   `readback_rgba8`/`present_to_window` on the HDR target is still
@@ -1030,8 +1167,11 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   on RGB with alpha over; no destination-alpha blending mode.
 - **Cutout/double-sided material (v0.10.0)** is a binary alpha test (hard
   `discard_fragment` at one `alpha_cutoff` per draw) on the lit-mesh pipeline
-  and its shadow/AO depth stages only: no alpha-to-coverage, no SSAA, no
-  mipmaps → distant/minified cutout cards alias and shimmer (KI-35); no
+  and its shadow/AO depth stages only: no SSAA; **v0.11.0 adds mipmapped
+  textures (alpha-test mask smoothed by trilinear/anisotropic filtering) and
+  `alpha_to_coverage` on 4× MSAA targets** (distant/minified cutout cards
+  still alias without SSAA; A2C is limited to 4 samples, only on the lit-mesh
+  pipeline, and shadow/AO depth passes keep the binary cutoff — KI-35/40). No
   per-texel soft edges/opacity blending unless `blend_alpha` is also set (which
   keeps the cutout discard and then straight-alpha blends surviving fragments);
   `double_sided` flips the shading normal on back faces (no separate back-face
@@ -1044,6 +1184,25 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   resolution as the pass (shadow map texels / half-res AO), so sub-texel leaf
   detail is only as fine as the map; shadow depth and AO are sampled with the
   same repeat/clamp sampler choice as the forward albedo.
+- **Texture quality (v0.11.0):** mip chains are GPU-generated on upload only
+  (`MipMode.Linear/Aniso4/Aniso8`; `texture`/`texture_wrapped` remain
+  `MipMode.None`) and cost `≈ +33 %` texture memory plus one synchronous blit
+  per upload; sampling is trilinear + `maxAnisotropy` 1/4/8, capped at 8× by
+  gpu3d's modes; one sampler at `sampler(0)` is shared by albedo + emissive
+  maps (albedo's mip mode wins); quads ignore mip levels; no manual mip data,
+  texture readback, texture update, or compressed/16-bit texture formats; no
+  sRGB-correct per-level prefilter control beyond Metal's
+  `generateMipmapsForTexture` (dilate atlas padding; KI-39).
+  **Alpha-to-coverage** (`MeshOpts.alpha_to_coverage`) only works on 4× MSAA
+  `Rgba16f` targets (Apple GPU here supports 4×; gpu3d exposes no other sample
+  count), is sample-count limited to 4 samples with no supersampling, no
+  temporal AA, no 8×/16× MSAA; on 1× targets it degrades to the
+  `alpha_test`/`alpha_cutoff` cutoff; `alpha_test` discard is suppressed while
+  A2C is active; shadow and AO depth passes always keep the binary cutoff;
+  A2C only exists on the lit-mesh pipeline (not `CustomShader`, quads, or
+  points). `MeshOpts` gained `alpha_to_coverage` and `Texture` gained
+  `mip_levels`/`mip_mode` — struct-literal consumers must add them (defaults
+  keep v0.1–v0.10 output byte-identical; KI-38..KI-41).
 - No BGRA upload (use `draw_textured_quad` presentation through the bridge for
   UI composition; `readback_rgba8` is RGBA).
 - No cross-machine golden bit-exactness guarantee: same device + same input is
@@ -1099,13 +1258,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 85 tests: 85 passed (dev)
+blood test .                                                # 95 tests: 95 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-85 tests, all headless (no window except the bridge tests' headless pkg/ui
+95 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -1212,6 +1371,37 @@ window):
   BadHandle, double release, dropped context); 4× MSAA `Rgba16f` +
   `readback_depth_f32` + `PostChain` end-to-end (contact darkens ≥ 4 bytes
   through ACES, far ground within 2 bytes, no-AO post output identical).
+- `tests/mip_tests.blood` (10, v0.11.0; 1 pure + 9 headless Metal):
+  `v0.11.0 MipMode, TextureOpts and alpha_to_coverage defaults` (TextureOpts.new
+  srgb true / wrap false / mip `.None`, `mip_levels_for` table, MeshOpts
+  `alpha_to_coverage` false);
+  `mipmapped upload builds the full mip chain and records mode and levels`
+  (Linear/Aniso4/Aniso8 at 64×64 → 7 levels, 64×16 → 7, 1×1 → 1, `texture_mip`
+  → Aniso8, existing `texture`/`texture_wrapped` stay `.None`/1, zero-dim and
+  wrong-length `.BadInput`, too-large `.TooLarge`); `mipmapping reduces
+  minified checker high-frequency energy` (64-texel checker minified on ~30 px:
+  HF 17.8 no-mip vs 0.0 mip Linear/Aniso8, deterministic, and 1:1 4×4 mag is
+  byte-identical to the no-mip pinned hash `12066949743100275125`);
+  `anisotropic filtering preserves grazing-angle detail better than trilinear`
+  (grazing plane with repeat tiled checker: Linear HF 0.0 vs Aniso4 9.0 /
+  Aniso8 10.0, distinct hashes, deterministic); `A2C at 4x MSAA resolves
+  intermediate coverage, monotonic and deterministic` (4× MSAA Rgba16f +
+  PostChain ACES-only: alpha 0.251/0.502/0.753 → 152/197/216 vs full 226,
+  all 256 pixels intermediate at alpha 128 vs 0 for cutoff, repeated render
+  identical); `A2C at samples=1 falls back to the v0.10 cutoff byte for byte`
+  (alpha 0.251/0.502/1.0 on 1×: a2c+alpha_test, a2c-only and cutoff hashes all
+  equal; on 4× a2c+alpha_test equals a2c-only — discard suppressed);
+  `pipeline cache separates A2C variants within one frame at 4x MSAA`
+  (same mesh/texture a2c off left / on right in one frame both orders →
+  identical frame hashes, left full vs right intermediate);
+  `shadow and AO depth passes keep the binary cutoff when alpha_to_coverage is
+  set` (4× depth pre-pass resolves identical depth arrays with/without A2C;
+  shadow ground frame hash identical); `v0.10.0 default scenes keep their
+  pinned FNV-1a hashes and MipMode.None equals texture()` (three v0.10 hashes
+  9517241556650670885 / 12066949743100275125 / 2795121053291852358 with
+  `texture_opts` `.None` clamp/wrap); `per-draw mip sampler selection within
+  one frame is order independent` (left no-mip HF > 8, right mip Aniso8 HF < 3,
+  reversed draw order identical hash).
 - `tests/bridge_tests.blood` (2, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
@@ -1287,23 +1477,25 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.10.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.11.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
                            MSL (points, mesh with shadows/Pcf.Wide/SSAO/cutout
-                           + double-sided, shadow depth pass with cutout,
+                           + double-sided + A2C, shadow depth pass with cutout,
                            depth pre-pass with cutout, AO raw/blur/apply,
                            quad, post bright/blur/composite, custom MSL library),
-                           MSAA targets + resolve, pipelines (sample-count cache keys),
-                           depth states, samplers, buffers, textures, draws, depth
-                           readback, custom shader compile, post chain, AO pass, readback
+                           MSAA targets + resolve, pipelines (sample-count +
+                           A2C cache keys), depth states, samplers (mipanis),
+                           mip-chain texture uploads (generateMipmaps blit),
+                           buffers, textures, draws, depth readback, custom
+                           shader compile, post chain, AO pass, readback
     metal_ffi.blood        extern service GpuMetal (gpu3d_* C entry points)
     context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, ShaderStage, GpuError, frame lifecycle
-    buffers.blood          PointCloud, Mesh, Texture upload/release
+    buffers.blood          PointCloud, Mesh, Texture, MipMode, TextureOpts upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
     pack.blood             pack_points/mesh, mesh_uniform_floats, point_uniform_floats, CylSpin + cyl_spin_* , ortho_projection, QuadTransform, sRGB helpers (pure)
-    draw.blood             PointOpts (model, cyl_spin), MeshOpts, QuadOpts, QuadBlend, draw_points/mesh/textured_quad
+    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage), QuadOpts, QuadBlend, draw_points/mesh/textured_quad
     shadow.blood           ShadowConfig, Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7)
     post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7)
     ao.blood               Ao, AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8)
@@ -1320,6 +1512,7 @@ gpu3d/
     ao_tests.blood         12 SSAO tests (2 pure + 10 headless Metal, v0.8)
     point_motion_tests.blood 10 point model + CylSpin tests (2 pure + 8 headless Metal, v0.9)
     cutout_tests.blood     9 cutout/double-sided tests (1 pure + 8 headless Metal, v0.10)
+    mip_tests.blood        10 mip/aniso/A2C tests (1 pure + 9 headless Metal, v0.11)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

@@ -153,6 +153,10 @@ pub fn ShadowMap.begin(sm: ShadowMap, ctx: GpuContext) -> () needs { gpu3d.GpuMe
 /// Fails `.FrameState` without an open shadow pass, `.BadInput` for a
 /// singular model matrix or invalid `alpha_cutoff`, `.BadHandle` for a stale
 /// mesh/shadow map/albedo texture.
+///
+/// v0.11.0: the shadow pass ignores `opts.alpha_to_coverage` — it always uses
+/// the binary `alpha_test`/`alpha_cutoff` cutoff (documented limit), and a
+/// mipmapped albedo is sampled with its trilinear/anisotropic sampler.
 pub fn ShadowMap.draw_mesh(
     sm: ShadowMap,
     ctx: GpuContext,

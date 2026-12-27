@@ -65,6 +65,53 @@ blood run --release gpu3d.main -- --bench
 blood test . --release -k "release bench" --show-output
 ```
 
+## v0.11.0 results — mipmaps + anisotropic + alpha-to-coverage (card field)
+
+v0.11.0 adds `MipMode`/`TextureOpts`/`texture_opts`/`texture_mip` (GPU mip
+chains + trilinear/anisotropic samplers) and `MeshOpts.alpha_to_coverage`
+(4× MSAA coverage; `alpha_test` discard suppressed while active, 1× falls back
+to cutoff). The gated bench gains a card-field scene: 576 overlapping
+procedural cutout leaf cards (1,152 tris, 256×256 sRGB leaf atlas with a soft
+alpha edge, deterministic LCG positions, axis-aligned XY cards facing a camera
+at `(0,0,4.2)`), drawn into a 1280×880 4× MSAA `Rgba16f` target and resolved
+through `PostChain.process` (exposure 1.0, bloom off, ACES, `SceneAlpha`). Three
+variants measured with 30 frames + 3 warm-up in a fresh workspace copy (Apple
+M4 / macOS 27.2.1 / Blood 0.0.19, 2026-12-26):
+
+| Variant | wall ms avg | GPU ms avg | fps (wall) | Gate ≥ 30 fps |
+| --- | --- | --- | --- | --- |
+| cards no-mip cutoff 0.5 | 0.878 | 0.368 | 1139 | PASS |
+| cards mip + Aniso8 cutoff 0.5 | 0.897 | 0.375 | 1115 | PASS |
+| cards mip + Aniso8 + A2C | 1.000 | 0.482 | 1000 | PASS |
+
+Mipmapping adds ~0.02 ms wall here (small texture; upload/chain is one-time),
+A2C adds ~0.1 ms wall (the 4× MSAA resolve + partial-coverage writes). All
+other gated scenes hold ≥ 30 fps (fresh-copy release run): clear 0.70 ms,
+points 200k 2.87 ms, points 280k 3.00 ms, mesh 0.41 ms, hdr_post post-only
+0.98 ms, hdr_post scene+post 1.33 ms, ao_prepass 0.25 ms, ao_pass 0.69 ms,
+ao_forward 0.35 ms, ao_scene 1.26 ms; `blood test . --release -k "release
+bench" --show-output` gate PASS.
+
+### Raw output (v0.11.0, fresh workspace copy)
+
+```text
+gpu3d bench (release) — offscreen headless Metal, target 1280x880
+clear target=1280x880 frames=30 wall_ms avg=0.7047431 gpu_ms avg=0.3290458368913581 fps=1418.9567801373296
+points n=200000 points=200000 target=1280x880 frames=30 wall_ms avg=2.8709333333333333 min=2.422334 max=6.410333 gpu_ms avg=2.4329902798247836 fps=348.3187813486903 gate_30fps=true
+points n=280000 points=280000 target=1280x880 frames=30 wall_ms avg=3.0043194666666664 min=2.630958 max=5.276375 gpu_ms avg=2.6294833320813873 fps=332.8540826284076 gate_30fps=true
+mesh tris=51200 verts=25921 tex=256x256 target=1280x880 frames=30 lit_pixels=231635 wall_ms avg=0.4117042 min=0.305083 max=2.785125 gpu_ms avg=0.1602666724162797 fps=2428.9283422418325 gate_30fps=true
+hdr_post post_only hdr=1280x880 msaa=4 bloom=0.55/0.8/0.85 frames=30 wall_ms avg=0.9755056333333333 gpu_ms avg=0.5757486059640845 fps=1025.1094056555764 gate_30fps=true
+hdr_post scene+post hdr=1280x880 msaa=4 tris=32768 points=1024 frames=30 wall_ms avg=1.3256542 gpu_ms avg=0.6802347120052824 fps=754.3445341930045 gate_30fps=true
+ao_prepass target=1280x880 meshes=2 frames=30 wall_ms avg=0.2545988 gpu_ms avg=0.03264166686373452 fps=3927.748284752324 gate_30fps=true
+ao_pass target=1280x880 ao=640x440 samples=12 frames=30 wall_ms avg=0.6898194666666666 gpu_ms avg=0.4083597237089028 fps=1449.6546536040541 gate_30fps=true
+ao_forward target=1280x880 meshes=2 frames=30 wall_ms avg=0.3450403 gpu_ms avg=0.08559027143443625 fps=2898.212179852614 gate_30fps=true
+ao_scene prepass+ao+forward target=1280x880 frames=30 ao_diff_px=13177 wall_ms avg=1.2598889333333332 gpu_ms avg=0.4150402790401131 fps=793.7207586658169 gate_30fps=true
+cards nomip cards=576 tris=1152 tex=256x256 msaa=4 target=1280x880 frames=30 wall_ms avg=0.8780514 min=0.847917 max=0.922792 gpu_ms avg=0.3680555537963907 fps=1138.88549121384 gate_30fps=true
+cards mip_aniso cards=576 tris=1152 tex=256x256 msaa=4 target=1280x880 frames=30 wall_ms avg=0.8971874666666667 min=0.857166 max=1.033042 gpu_ms avg=0.374741656317686 fps=1114.5942594531712 gate_30fps=true
+cards mip_aniso_a2c cards=576 tris=1152 tex=256x256 msaa=4 target=1280x880 frames=30 wall_ms avg=1.0001861333333333 min=0.887667 max=3.344583 gpu_ms avg=0.481934721271197 fps=999.813901305837 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
 ## v0.10.0 results — cutout + double-sided material (gate bench unchanged; cutout card probe)
 
 v0.10.0 adds `MeshOpts.alpha_test`/`alpha_cutoff`/`double_sided` (per-draw

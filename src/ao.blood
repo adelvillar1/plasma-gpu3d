@@ -236,6 +236,9 @@ pub fn RenderTarget.set_ao(rt: RenderTarget, ao: Option<AoPass>) -> () needs { g
 /// normally. Fails `.BadInput` for a singular model matrix or invalid
 /// `alpha_cutoff`, `.FrameState` without an open frame, `.BadHandle` for a
 /// stale mesh/target/albedo texture.
+///
+/// v0.11.0: the pre-pass ignores `opts.alpha_to_coverage` (depth stays binary
+/// `alpha_test` cutoff) and samples a mipmapped albedo with its mip sampler.
 pub fn RenderTarget.draw_mesh_depth(
     rt: RenderTarget,
     mesh: Mesh,

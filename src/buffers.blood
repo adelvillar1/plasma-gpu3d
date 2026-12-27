@@ -28,8 +28,71 @@ pub struct Mesh {
     pub index_count: u64
 }
 
-/// An RGBA8 texture uploaded to the GPU (no mipmaps in v0.2: linear filtering,
-/// clamp-to-edge sampling).
+/// Mipmap / anisotropic filtering mode for a texture upload (v0.11.0).
+///
+/// `None` is the v0.1–v0.10 behaviour: one mip level and the fixed linear
+/// (clamp or repeat) sampler — byte-identical to `GpuContext.texture` /
+/// `texture_wrapped`. Every other mode uploads the texture with a full mip
+/// chain generated on the GPU after level 0 (`MTLBlitCommandEncoder
+/// generateMipmapsForTexture`, `floor(log2(max(w, h))) + 1` levels) and selects
+/// a trilinear sampler with `maxAnisotropy` 1 (`Linear`), 4 (`Aniso4`) or 8
+/// (`Aniso8`).
+@derive(Copy, Eq, Show)
+pub enum MipMode {
+    /// No mip levels; v0.10 linear clamp/repeat sampler (default).
+    None
+    /// Full mip chain + trilinear min/mag/mip filter (`maxAnisotropy` 1).
+    Linear
+    /// Full mip chain + anisotropic filter, `maxAnisotropy` 4.
+    Aniso4
+    /// Full mip chain + anisotropic filter, `maxAnisotropy` 8.
+    Aniso8
+}
+
+/// Number of mip levels for a `w × h` texture: `floor(log2(max(w, h))) + 1`
+/// (1×1 → 1, 4×4 → 3, 16×16 → 5, 64×16 → 7, 1024×1024 → 11). Pure helper
+/// matching the upload path; returns 1 for a zero dimension.
+pub fn mip_levels_for(w: u64, h: u64) -> u64 {
+    if w == 0u64 || h == 0u64 {
+        return 1u64
+    }
+    let dim = if w > h { w } else { h }
+    let levels = 1u64
+    while dim > 1u64 {
+        dim >>= 1u64
+        levels += 1u64
+    }
+    levels
+}
+
+/// Upload options for `GpuContext.texture_opts` (v0.11.0): dimensions, sRGB
+/// format, repeat addressing and mip/anisotropic filtering.
+@derive(Copy)
+pub struct TextureOpts {
+    /// Width in texels.
+    pub w: u64
+    /// Height in texels.
+    pub h: u64
+    /// `true`: upload as `RGBA8Unorm_sRGB` (sRGB decode on RGB only at sample
+    /// time; alpha is straight linear in both modes); `false`: raw `RGBA8Unorm`.
+    pub srgb: bool
+    /// `true`: repeat addressing on both axes (tiling); `false`: clamp-to-edge.
+    pub wrap: bool
+    /// Mip/anisotropic filtering mode (default `.None`).
+    pub mip: MipMode
+}
+
+/// Default texture options for `w × h`: `srgb = true`, `wrap = false`,
+/// `mip = .None` — identical to `GpuContext.texture(rgba, w, h, true)`.
+pub fn TextureOpts.new(w: u64, h: u64) -> TextureOpts {
+    TextureOpts { w: w, h: h, srgb: true, wrap: false, mip: .None }
+}
+
+/// An RGBA8 texture uploaded to the GPU: `w × h` pixels with `mip_levels` mip
+/// levels (1 for `MipMode.None`; `mip_levels_for(w, h)` for a mipmapped upload)
+/// and the filtering mode it was uploaded with (`mip_mode`). Sampling is
+/// linear clamp/repeat for `.None` and trilinear (+anisotropy) for the mip
+/// modes.
 @derive(Copy, Eq, Show)
 pub struct Texture {
     /// Context-local handle.
@@ -41,6 +104,10 @@ pub struct Texture {
     /// True when uploaded as `RGBA8Unorm_sRGB` (samples decode sRGB to linear),
     /// false when uploaded as `RGBA8Unorm` (raw values).
     pub srgb: bool
+    /// Number of mip levels stored in the texture (1 = no mips).
+    pub mip_levels: u64
+    /// Filtering mode the texture was uploaded with.
+    pub mip_mode: MipMode
 }
 
 /// Uploads a point cloud from parallel arrays: `positions` is `3n` floats
@@ -162,7 +229,7 @@ pub fn GpuContext.texture(
     if rc < 0i64 {
         fail map_error(rc)
     }
-    Texture { id: rc.to_u64(), w: w, h: h, srgb: srgb }
+    Texture { id: rc.to_u64(), w: w, h: h, srgb: srgb, mip_levels: 1u64, mip_mode: .None }
 }
 
 /// Uploads RGBA8 pixels as a 2D texture with **repeat** addressing (v0.4.0):
@@ -191,7 +258,88 @@ pub fn GpuContext.texture_wrapped(
     if rc < 0i64 {
         fail map_error(rc)
     }
-    Texture { id: rc.to_u64(), w: w, h: h, srgb: srgb }
+    Texture { id: rc.to_u64(), w: w, h: h, srgb: srgb, mip_levels: 1u64, mip_mode: .None }
+}
+
+/// Uploads RGBA8 pixels as a 2D texture from `TextureOpts` (v0.11.0): explicit
+/// `w`, `h`, `srgb` format, `wrap` (repeat) addressing and `mip` mode.
+///
+/// With `mip = .None` this is identical to `GpuContext.texture` / `texture_wrapped`
+/// (one level, v0.10 sampler). With `.Linear` / `.Aniso4` / `.Aniso8` the
+/// texture is allocated with `mip_levels_for(w, h)` levels, level 0 is uploaded
+/// and the remaining levels are generated on the GPU with a blit encoder
+/// (`generateMipmapsForTexture`, committed and waited) — a `≈ +33 %` memory
+/// increase for the chain. Draws then select the texture's trilinear sampler
+/// (with `maxAnisotropy` 1/4/8 and the same clamp/repeat addressing). Same
+/// validation/failure rules as `GpuContext.texture`: `.BadInput` on zero
+/// dimensions or wrong byte count, `.TooLarge { w, h }` past the limits.
+pub fn GpuContext.texture_opts(
+    ctx: GpuContext,
+    rgba: [u8],
+    opts: TextureOpts,
+) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let w = opts.w
+    let h = opts.h
+    if w == 0u64 || h == 0u64 {
+        fail .BadInput
+    }
+    if w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .TooLarge { w: w, h: h }
+    }
+    if rgba.len() != w * h * 4u64 {
+        fail .BadInput
+    }
+    let flag: u64 = if opts.srgb { 1u64 } else { 0u64 }
+    let wflag: u64 = if opts.wrap { 1u64 } else { 0u64 }
+    match opts.mip {
+        .None => {
+            let rc = if opts.wrap {
+                GpuMetal.gpu3d_tex_new_wrapped(ctx.handle, rgba, w, h, flag)
+            } else {
+                GpuMetal.gpu3d_tex_new(ctx.handle, rgba, w, h, flag)
+            }
+            if rc < 0i64 {
+                fail map_error(rc)
+            }
+            Texture { id: rc.to_u64(), w: w, h: h, srgb: opts.srgb, mip_levels: 1u64, mip_mode: .None }
+        }
+        _ => {
+            let mode: u64 = match opts.mip {
+                .Linear => 1u64
+                .Aniso4 => 2u64
+                .Aniso8 => 3u64
+                .None => 0u64
+            }
+            let rc = GpuMetal.gpu3d_tex_new_mip(ctx.handle, rgba, w, h, flag, wflag, mode)
+            if rc < 0i64 {
+                fail map_error(rc)
+            }
+            Texture {
+                id: rc.to_u64(),
+                w: w,
+                h: h,
+                srgb: opts.srgb,
+                mip_levels: mip_levels_for(w, h),
+                mip_mode: opts.mip,
+            }
+        }
+    }
+}
+
+/// Uploads a mipmapped RGBA8 texture with trilinear + 8× anisotropic filtering
+/// (v0.11.0). Shorthand for `texture_opts` with `mip = .Aniso8`: `wrap` selects
+/// repeat vs clamp addressing, `srgb` the `RGBA8Unorm_sRGB` / raw format.
+/// Equivalent to `TextureOpts { w, h, srgb, wrap, mip: .Aniso8 }`.
+pub fn GpuContext.texture_mip(
+    ctx: GpuContext,
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    srgb: bool,
+    wrap: bool,
+) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let o = TextureOpts { w: w, h: h, srgb: srgb, wrap: wrap, mip: .Aniso8 }
+    ctx.texture_opts(rgba, o)?
 }
 
 /// Uploads a decoded `png.Image` (or any RGBA8 image) as a texture; see

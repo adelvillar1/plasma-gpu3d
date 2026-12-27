@@ -140,6 +140,25 @@ pub struct MeshOpts {
     /// disables culling for `ShadowMap.draw_mesh` and
     /// `RenderTarget.draw_mesh_depth`. Default `false`.
     pub double_sided: bool
+    /// Alpha-to-coverage for cutout/foliage cards (v0.11.0; default `false`).
+    ///
+    /// When `true` and the target is 4× MSAA (`TargetOpts.samples = 4`), the
+    /// mesh pipeline sets `MTLRenderPipelineDescriptor.alphaToCoverageEnabled`
+    /// and the fragment shader writes `alpha = albedo.a * MeshOpts.alpha`
+    /// **without** `discard_fragment()` (`alpha_test` discard is suppressed
+    /// while A2C is active). The hardware turns that fragment alpha into
+    /// per-sample coverage, so MSAA-resolved pixels hold intermediate coverage
+    /// instead of binary cut edges. The pipeline cache key includes the
+    /// effective A2C flag and the sample count.
+    ///
+    /// On a single-sample target (`samples == 1`, e.g. `ctx.target(w, h)`)
+    /// the request **degrades to the v0.10 alpha-test cutoff**: `alpha_test`
+    /// is forced on and the fragment is discarded when sampled albedo alpha
+    /// `< alpha_cutoff` (default 0.5) — identical pixels to
+    /// `alpha_test = true, alpha_to_coverage = false`. Shadow and AO depth
+    /// passes always keep the binary `alpha_test` cutoff (no A2C there).
+    /// Default `false` keeps v0.1–v0.10 output byte-identical.
+    pub alpha_to_coverage: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -228,6 +247,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         alpha_test: false,
         alpha_cutoff: 0.5,
         double_sided: false,
+        alpha_to_coverage: false,
     }
 }
 
@@ -371,6 +391,12 @@ pub fn RenderTarget.draw_points(
 /// back-facing fragments negate their shading normal so both faces of a card
 /// light correctly.
 ///
+/// **v0.11.0 alpha-to-coverage:** when `alpha_to_coverage` is `true` and the
+/// target is 4× MSAA, the pipeline enables `alphaToCoverageEnabled` and
+/// discards are suppressed — sampled `albedo.a * alpha` becomes per-sample
+/// coverage (intermediate resolved edges). On a 1× target it degrades to the
+/// `alpha_test`/`alpha_cutoff` cutoff; shadow and AO depth passes keep cutoff.
+///
 /// With `fog` `.Some`: the fade factor `smoothstep(near, far, eye_dist)` is
 /// applied after lighting (`pre_light = false`, v0.4.0) or — with
 /// `Fog.pre_light` (v0.5.0, the Three.js `applyAerialFade` order) — to the
@@ -462,6 +488,7 @@ pub fn RenderTarget.draw_mesh(
         + (if opts.ao { 8u64 } else { 0u64 })
         + (if opts.alpha_test { 16u64 } else { 0u64 })
         + (if opts.double_sided { 32u64 } else { 0u64 })
+        + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
     let rc = GpuMetal.gpu3d_draw_mesh(
         rt.ctx.handle,
         rt.id,

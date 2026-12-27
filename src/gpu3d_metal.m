@@ -62,6 +62,9 @@ enum {
     id<MTLSamplerState> sampler;
     id<MTLSamplerState> sampler_repeat;
     id<MTLSamplerState> sampler_shadow;
+    // v0.11.0 mipmap samplers: index = mip_mode * 2 + (wrap ? 1 : 0),
+    // mip_mode 1 = Linear, 2 = Aniso4, 3 = Aniso8 (lazily created).
+    id<MTLSamplerState> mip_samplers[8];
     id<MTLTexture> white_tex;
     id<MTLTexture> black_tex;
     id<MTLTexture> depth_unit_tex;
@@ -135,6 +138,8 @@ enum {
     uint32_t h;
     uint32_t srgb;
     uint32_t wrap;
+    uint32_t mip_mode;   // v0.11.0: 0 None, 1 Linear, 2 Aniso4, 3 Aniso8
+    uint32_t mip_levels; // v0.11.0: 1 for non-mip textures
 }
 @end
 
@@ -405,8 +410,11 @@ static NSString *const kG3DMslSource =
     "                            sampler samp [[sampler(0)]],\n"
     "                            sampler shadow_samp [[sampler(1)]],\n"
     "                            sampler ao_samp [[sampler(2)]]) {\n"
+    "// v0.11.0 alpha-to-coverage: mf.w > 0.5 suppresses the alpha-test discard\n"
+    "// (the pipeline enables alphaToCoverageEnabled and the written alpha\n"
+    "// albedo.a * alpha becomes per-sample coverage).\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
-    "    if (mf.x > 0.5 && albedo.a < mf.y) { discard_fragment(); }\n"
+    "    if (mf.w < 0.5 && mf.x > 0.5 && albedo.a < mf.y) { discard_fragment(); }\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
     "    bool has_fog = u.fog_params.y > 0.5;\n"
     "    bool pre_light = u.fog_params.z > 0.5;\n"
@@ -840,13 +848,18 @@ static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_
 }
 
 static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL blend_alpha,
-                                             uint32_t samples, BOOL alpha_test, BOOL double_sided) {
+                                             uint32_t samples, BOOL alpha_test, BOOL double_sided,
+                                             BOOL alpha_to_coverage) {
     // v0.10.0: the cutout/double-sided flags are part of the cache key so a
     // material never reuses a stale pipeline (the fragment shader also reads
     // them from float4 mf at buffer(2); cull mode is encoder state).
-    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%u",
+    // v0.11.0: alpha-to-coverage (effective only at samples > 1) joins the key
+    // together with the sample count, so 1x/4x and cutoff/A2C variants stay
+    // distinct.
+    BOOL a2c_eff = alpha_to_coverage && samples > 1u;
+    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u",
                      fmt_kind, blend_alpha ? 1 : 0, alpha_test ? 1 : 0,
-                     double_sided ? 1 : 0, samples];
+                     double_sided ? 1 : 0, a2c_eff ? 1 : 0, samples];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = g3d_library(c);
@@ -868,6 +881,11 @@ static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_ki
         ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
         ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
+    if (a2c_eff) {
+        // v0.11.0: property of the pipeline descriptor (not the attachment);
+        // only effective when rasterSampleCount > 1 (4x MSAA Rgba16f).
+        pd.alphaToCoverageEnabled = YES;
     }
     pd.rasterSampleCount = samples;
     return g3d_finish_pso(c, key, pd);
@@ -1009,6 +1027,25 @@ static id<MTLSamplerState> g3d_sampler_shadow(G3DContextObj *c) {
     sd.normalizedCoordinates = YES;
     c->sampler_shadow = [c->device newSamplerStateWithDescriptor:sd];
     return c->sampler_shadow;
+}
+
+// v0.11.0: trilinear (+ anisotropic) sampler for mipmapped textures. `mode`:
+// 1 Linear (maxAnisotropy 1), 2 Aniso4, 3 Aniso8. Cached per (mode, wrap).
+static id<MTLSamplerState> g3d_sampler_mip(G3DContextObj *c, uint32_t mode, BOOL wrap) {
+    if (mode < 1u || mode > 3u) return nil;
+    uint32_t idx = mode * 2u + (wrap ? 1u : 0u);
+    if (idx < 8u && c->mip_samplers[idx]) return c->mip_samplers[idx];
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterLinear;
+    sd.maxAnisotropy = (mode == 3u) ? 8 : ((mode == 2u) ? 4 : 1);
+    sd.sAddressMode = wrap ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = sd.sAddressMode;
+    sd.normalizedCoordinates = YES;
+    id<MTLSamplerState> s = [c->device newSamplerStateWithDescriptor:sd];
+    if (idx < 8u) c->mip_samplers[idx] = s;
+    return s;
 }
 
 // --- v0.7.0 post chain pipelines & encoders ---------------------------------------------------
@@ -1629,6 +1666,8 @@ static int64_t g3d_tex_new_common(uint64_t ch, const uint8_t *rgba, size_t n_byt
         t->h = (uint32_t)h;
         t->srgb = srgb ? 1u : 0u;
         t->wrap = wrap ? 1u : 0u;
+        t->mip_mode = 0u;
+        t->mip_levels = 1u;
         return (int64_t)g3d_obj_put(c, t);
     }
 }
@@ -1639,6 +1678,56 @@ int64_t gpu3d_tex_new(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t
 
 int64_t gpu3d_tex_new_wrapped(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t w, uint64_t h, uint64_t srgb) {
     return g3d_tex_new_common(ch, rgba, n_bytes, w, h, srgb, 1u);
+}
+
+// v0.11.0 mipmapped texture upload: allocates mip_levels = floor(log2(max(w,h)))+1
+// levels, uploads level 0, then generates the full chain on the GPU with a blit
+// encoder (generateMipmapsForTexture) in one committed + waited command buffer.
+// mip_mode: 1 = Linear, 2 = Aniso4, 3 = Aniso8 (sampler chosen per draw).
+int64_t gpu3d_tex_new_mip(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t w, uint64_t h,
+                          uint64_t srgb, uint64_t wrap, uint64_t mip_mode) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!rgba || w == 0 || h == 0 || w > G3D_MAX_DIM || h > G3D_MAX_DIM || w * h > G3D_MAX_PIXELS) return G3D_E_INPUT;
+    if ((uint64_t)n_bytes != w * h * 4u) return G3D_E_INPUT;
+    if (mip_mode < 1u || mip_mode > 3u) return G3D_E_INPUT;
+    @autoreleasepool {
+        MTLPixelFormat fmt = srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
+        uint64_t dim = w > h ? w : h;
+        uint64_t levels = 1u;
+        while (dim > 1u) { dim >>= 1u; levels += 1u; }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                     width:(NSUInteger)w height:(NSUInteger)h mipmapped:YES];
+        // RenderTarget usage is what generateMipmapsForTexture requires of the
+        // destination mip levels (plus ShaderRead for sampling).
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        td.mipmapLevelCount = (NSUInteger)levels;
+        id<MTLTexture> tex = [c->device newTextureWithDescriptor:td];
+        if (!tex) return G3D_E_ALLOC;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h) mipmapLevel:0
+                 withBytes:rgba bytesPerRow:(NSUInteger)(w * 4u)];
+        if (levels > 1u) {
+            id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+            if (!cb) return G3D_E_GPU;
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            if (!bl) return G3D_E_GPU;
+            [bl generateMipmapsForTexture:tex];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return G3D_E_GPU;
+        }
+        G3DTextureObj *t = [[G3DTextureObj alloc] init];
+        t->tex = tex;
+        t->w = (uint32_t)w;
+        t->h = (uint32_t)h;
+        t->srgb = srgb ? 1u : 0u;
+        t->wrap = wrap ? 1u : 0u;
+        t->mip_mode = (uint32_t)mip_mode;
+        t->mip_levels = (uint32_t)levels;
+        return (int64_t)g3d_obj_put(c, t);
+    }
 }
 
 int64_t gpu3d_tex_free(uint64_t ch, uint64_t texid) {
@@ -1692,29 +1781,45 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
+    uint32_t albedo_mip = 0u;
     if (albedo_id == 0) {
         albedo = g3d_white_tex(c);
     } else {
         id ao = g3d_obj_get(c, albedo_id);
         if ([ao isKindOfClass:[G3DTextureObj class]]) {
-            albedo = ((G3DTextureObj *)ao)->tex;
-            albedo_wrap = ((G3DTextureObj *)ao)->wrap != 0u;
+            G3DTextureObj *to = (G3DTextureObj *)ao;
+            albedo = to->tex;
+            albedo_wrap = to->wrap != 0u;
+            albedo_mip = to->mip_mode;
         }
     }
     if (!albedo) return G3D_E_HANDLE;
     id<MTLTexture> emissive = nil;
     BOOL emissive_wrap = NO;
+    uint32_t emissive_mip = 0u;
     if (emissive_id == 0) {
         emissive = g3d_black_tex(c);
     } else {
         id eo = g3d_obj_get(c, emissive_id);
         if ([eo isKindOfClass:[G3DTextureObj class]]) {
-            emissive = ((G3DTextureObj *)eo)->tex;
-            emissive_wrap = ((G3DTextureObj *)eo)->wrap != 0u;
+            G3DTextureObj *to = (G3DTextureObj *)eo;
+            emissive = to->tex;
+            emissive_wrap = to->wrap != 0u;
+            emissive_mip = to->mip_mode;
         }
     }
     if (!emissive) return G3D_E_HANDLE;
-    id<MTLSamplerState> samp = (albedo_wrap || emissive_wrap) ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    // v0.11.0: one sampler at sampler(0) is shared by albedo + emissive; pick
+    // the mip sampler from the albedo when it has mips, else from emissive,
+    // else the v0.10 fixed clamp/repeat sampler (byte-identical default).
+    id<MTLSamplerState> samp = nil;
+    if (albedo_mip >= 1u) {
+        samp = g3d_sampler_mip(c, albedo_mip, albedo_wrap);
+    } else if (emissive_mip >= 1u) {
+        samp = g3d_sampler_mip(c, emissive_mip, emissive_wrap);
+    } else {
+        samp = (albedo_wrap || emissive_wrap) ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    }
     if (!samp) return G3D_E_ALLOC;
     BOOL depth_test = (flags & 2u) != 0;
     BOOL blend_alpha = (flags & 4u) != 0;
@@ -1722,6 +1827,12 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     BOOL ao_flag = (flags & 8u) != 0;
     BOOL alpha_test = (flags & 16u) != 0;
     BOOL double_sided = (flags & 32u) != 0;
+    BOOL a2c_req = (flags & 64u) != 0;
+    // v0.11.0 alpha-to-coverage: active only on multisample targets (4x MSAA).
+    // At samples == 1 the request degrades to the v0.10 cutoff: force
+    // alpha_test with the same alpha_cutoff (identical pixels to cutoff).
+    BOOL a2c = a2c_req && t->samples > 1u;
+    if (a2c_req && t->samples <= 1u) alpha_test = YES;
     BOOL use_ao = ao_flag && t->ao != nil && t->ao->ao_full != nil
         && t->ao->w == t->w && t->ao->h == t->h && t->ao->strength > 0.0f;
     // v0.8.0: fill the reserved mesh uniform slot params.z (index 82) with the
@@ -1729,7 +1840,7 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     float uu[124];
     memcpy(uu, u, 124u * sizeof(float));
     uu[82] = use_ao ? t->ao->strength : 0.0f;
-    id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples, alpha_test, double_sided);
+    id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples, alpha_test, double_sided, a2c);
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
     [t->enc setDepthStencilState:g3d_depth_state(c, depth_test)];
@@ -1740,7 +1851,7 @@ int64_t gpu3d_draw_mesh(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t albedo
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
     [t->enc setVertexBytes:uu length:496 atIndex:1];
     [t->enc setFragmentBytes:uu length:496 atIndex:1];
-    float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
+    float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, a2c ? 1.0f : 0.0f };
     [t->enc setFragmentBytes:mf length:16 atIndex:2];
     [t->enc setFragmentTexture:albedo atIndex:0];
     [t->enc setFragmentTexture:emissive atIndex:1];
@@ -1944,21 +2055,30 @@ int64_t gpu3d_shadow_draw(uint64_t ch, uint64_t sid, uint64_t mid, uint64_t albe
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
+    uint32_t albedo_mip = 0u;
     if (albedo_id == 0) {
         albedo = g3d_white_tex(c);
     } else {
         id ao = g3d_obj_get(c, albedo_id);
         if ([ao isKindOfClass:[G3DTextureObj class]]) {
-            albedo = ((G3DTextureObj *)ao)->tex;
-            albedo_wrap = ((G3DTextureObj *)ao)->wrap != 0u;
+            G3DTextureObj *to = (G3DTextureObj *)ao;
+            albedo = to->tex;
+            albedo_wrap = to->wrap != 0u;
+            albedo_mip = to->mip_mode;
         }
     }
     if (!albedo) return G3D_E_HANDLE;
-    id<MTLSamplerState> samp = albedo_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    // v0.11.0: shadow/AO passes sample a mipmapped cutout albedo with its mip
+    // sampler (default textures keep the v0.10 clamp/repeat sampler).
+    id<MTLSamplerState> samp = (albedo_mip >= 1u)
+        ? g3d_sampler_mip(c, albedo_mip, albedo_wrap)
+        : (albedo_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c));
     if (!samp) return G3D_E_ALLOC;
     BOOL cull = (flags & 1u) != 0;
     BOOL alpha_test = (flags & 16u) != 0;
     BOOL double_sided = (flags & 32u) != 0;
+    // v0.11.0: the shadow depth pass keeps the binary alpha_test cutoff; the
+    // alpha_to_coverage flag is not forwarded here (no A2C in shadow depth).
     id<MTLRenderPipelineState> pso = g3d_shadow_pso(c, alpha_test, double_sided);
     if (!pso) return G3D_E_PIPELINE;
     [s->enc setRenderPipelineState:pso];
@@ -2375,22 +2495,29 @@ int64_t gpu3d_draw_mesh_depth(uint64_t ch, uint64_t tid, uint64_t mid, uint64_t 
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     id<MTLTexture> albedo = nil;
     BOOL albedo_wrap = NO;
+    uint32_t albedo_mip = 0u;
     if (albedo_id == 0) {
         albedo = g3d_white_tex(c);
     } else {
         id ao = g3d_obj_get(c, albedo_id);
         if ([ao isKindOfClass:[G3DTextureObj class]]) {
-            albedo = ((G3DTextureObj *)ao)->tex;
-            albedo_wrap = ((G3DTextureObj *)ao)->wrap != 0u;
+            G3DTextureObj *to = (G3DTextureObj *)ao;
+            albedo = to->tex;
+            albedo_wrap = to->wrap != 0u;
+            albedo_mip = to->mip_mode;
         }
     }
     if (!albedo) return G3D_E_HANDLE;
-    id<MTLSamplerState> samp = albedo_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c);
+    id<MTLSamplerState> samp = (albedo_mip >= 1u)
+        ? g3d_sampler_mip(c, albedo_mip, albedo_wrap)
+        : (albedo_wrap ? g3d_sampler_repeat(c) : g3d_sampler(c));
     if (!samp) return G3D_E_ALLOC;
     BOOL cull = (flags & 1u) != 0;
     BOOL depth_test = (flags & 2u) != 0;
     BOOL alpha_test = (flags & 16u) != 0;
     BOOL double_sided = (flags & 32u) != 0;
+    // v0.11.0: the AO depth pre-pass keeps the binary alpha_test cutoff; the
+    // alpha_to_coverage flag is not forwarded here.
     id<MTLRenderPipelineState> pso = g3d_depth_pso(c, t->fmt_kind, t->samples, alpha_test, double_sided);
     if (!pso) return G3D_E_PIPELINE;
     float du[32];
