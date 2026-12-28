@@ -717,3 +717,55 @@ Reading (v0.14.0):
 - Caveat: host was loaded (load1 2.87–3.13, not < 2.0), so wall/fps numbers
   carry load noise; GPU in-buffer deltas are stable across runs and are the
   gate evidence. Quiet-host re-run in Phase 5 app integration.
+
+
+## v0.15.0 results — SSR bilateral full-res upsample, CustomShader texture slots, env capture, softness/look
+
+Host note: the Phase 4.5 child was building the app during these runs (host
+busy); the minimal v0.15 scenes below gate on 30 fps wall and report min-of-5
+blocks (custom shader) / median-of-3 (SSR) so load noise is bounded. Quiet-host
+re-run in Phase 5 app integration.
+
+Raw v0.15 lines (canonical gpu3d v0.15.0, release, 1280×880):
+
+```
+v15_ssr_upsample target=1280x880 frames=15 full_res_wall_ms=1.7968667333333335 half_res_wall_ms=1.8184581999999998 full_res_ssr_gpu_ms=0.18424168229103088 half_res_ssr_gpu_ms=0.06736108722786109 delta_ssr_gpu_ms=0.11688059506316979 fps=549.9164072069406 gate_30fps=true
+v15_custom_tex target=1280x880 frames=15 plain_gpu_ms=0.04213332819441954 bound_only_gpu_ms=0.042994460090994835 tex1_gpu_ms=0.04933611489832401 tex2_gpu_ms=0.053205566170314945 delta_bind_gpu_ms=0.0008611318965752943 delta_tex1_gpu_ms=0.007202786703904472 delta_tex2_gpu_ms=0.011072237975895405 tex2_wall_ms=0.26798900000000003 fps=3731.4964420181423 gate_30fps=true bind_delta_gate_0p1ms=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Reading (v0.15.0):
+
+- **SSR bilateral full-res upsample** (`full_res_upsample = true`, default) adds
+  **+0.117 ms SSR GPU** over the half-res 8-tap fallback at 1280×880 / 12
+  steps (`0.184` vs `0.067 ms` for raw+upsample in one command buffer);
+  full-res frame wall 1.80 ms vs 1.82 ms (within noise — 550 fps). Cost is
+  the full-res blur target (4× the half-res texel count, +3.4 MiB at
+  1280×880). **Quality**: test `wave12 SSR` — upsample on vs off max diff
+  11 DN / 901 px changed; deterministic (repeat max 0); ReplaceEnv vs Add
+  max diff 69 DN / 931 px > 8 DN; un-SSR'd ReplaceEnv scene differs 38 DN
+  from Add scene (env omitted on flagged meshes).
+- **CustomShader texture slots**: binding 2 textures to a shader that does
+  not sample them costs **+0.0009 ms GPU** (within noise; gate ≤ 0.1 ms
+  PASS); one sample **+0.007 ms**, two samples **+0.011 ms** at 1280×880
+  (1.13 Mpx, 2× 256² clamp textures) — far under the 0.1 ms idle budget.
+  One earlier loaded run showed +0.36 ms for the 2-sample shader; the
+  min-of-5 re-measure above is the gate figure (that run's `plain` block was
+  also 3.6× slower: host contention). **Pixels**: unit test `wave12 custom
+  shader` — unbound = white, slot0 red/blue texture → left 164,0,0 / right
+  0,0,164, slot1 grey checker darkens bottom half, clearing slot 1 restores,
+  appended `U[8]` cloud block changes pixels, Nearest vs Clamp differ at the
+  boundary.
+- **Env capture 256²** (headless test, `wave12 env capture`): deferred 6-face
+  capture **≈ 4.2 ms per face avg, 5.4 ms max** including render + readback
+  + `env_atlas_add` + O(1) per-face blur (spike 0G expected 6–7 ms); 128²
+  synchronous 6-face capture + blur = **8.2 ms total** (was 118–132 ms
+  for the one-frame 128² blur in v0.14). Blur face 64²: radius 8 / 32 =
+  **0.18 / 0.23 ms** (O(1) ratio 1.3× for 4× radius; O(r) would be ~4×).
+- **Shadow softness**: default 1.0 hash `6017973870074192951` pinned, 2.0 vs
+  1.0 max diff 64 DN on 107 px (95 px > 8 DN) — penumbra widens without
+  touching lit/shadow interiors.
+- **Look grade**: `.None` hash `191192862188001080` pinned (identical to v0.14
+  via all 125 prior tests still passing); `.Some(Look.wave12())` vs `.None`
+  max diff 10 DN, 4045 px > 2 DN; highlight ceiling 252 → **245 DN** (0.96
+  shoulder); `Look.identity()` max diff 0 DN.

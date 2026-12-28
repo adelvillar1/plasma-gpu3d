@@ -17,40 +17,114 @@ namespace gpu3d
 pub const SSR_STEPS_MIN: u64 = 1
 /// Maximum accepted `Ssr.steps` (shader loop bound).
 pub const SSR_STEPS_MAX: u64 = 64
-/// Default SSR settings: 24 steps, 30 m max ray distance, 0.5 m thickness, strength 1.
-pub const SSR_DEFAULT_STEPS: u64 = 24
+/// Default SSR settings (v0.15.0): 12 steps, 30 m max ray distance, 0.8 m
+/// thickness, strength 0.5 (the recommended app-side scene-post values: 30 m
+/// distance, 0.5 strength, 0.8 thickness; 12 steps is the measured sweet spot
+/// — 24/80 m does not add legible reflection for +0.2 ms, spike 0G).
+pub const SSR_DEFAULT_STEPS: u64 = 12
 /// Default max ray distance in metres.
 pub const SSR_DEFAULT_MAX_DISTANCE_M: f32 = 30.0
 /// Default depth thickness in metres.
-pub const SSR_DEFAULT_THICKNESS_M: f32 = 0.5
+pub const SSR_DEFAULT_THICKNESS_M: f32 = 0.8
 /// Default reflection blend strength.
-pub const SSR_DEFAULT_STRENGTH: f32 = 1.0
+pub const SSR_DEFAULT_STRENGTH: f32 = 0.5
 
-/// Screen-space reflection settings for `SsrPass.compute` (v0.14.0).
+/// How SSR combines a hit with the mesh's environment reflection (v0.15.0).
+@derive(Copy, Eq, Show)
+pub enum SsrMode {
+    /// v0.14 semantic: the SSR pass adds a Fresnel-weighted delta
+    /// `(scene_hit - env_miss) * weight * strength` on top of the mesh's own
+    /// env reflection (a small delta once the env face-set contains the scene).
+    /// The mesh packs the normalised Fresnel weight `clamp(max(Fenv), 0, 1)`.
+    Add
+    /// Environment-replacement semantic: SSR-flagged meshes omit their env
+    /// reflection term and the SSR pass emits the whole reflection: the scene
+    /// colour on a hit, the env face-set colour on a miss, weighted by
+    /// `clamp(max(Fenv) * env_reflect, 0, 1)` (packed by the mesh) and
+    /// `strength`. Requires `GpuContext.set_ssr_mode(.ReplaceEnv)` to be set
+    /// before the scene draws (it flips extra-flag bit 512 on SSR draws).
+    ReplaceEnv
+}
+
+/// Screen-space reflection settings for `SsrPass.compute` (v0.14.0, extended
+/// v0.15.0 with `full_res_upsample` and `mode`).
 @derive(Copy)
 pub struct Ssr {
-    /// Ray-march steps in `1..=64` (12 / 24 / 48 measured in BENCH.md).
+    /// Ray-march steps in `1..=64` (12 measured sweet spot; 24/48 in BENCH.md).
     pub steps: u64
-    /// Maximum ray distance in metres (`> 0`).
+    /// Maximum ray distance in metres (`> 0`; 30 m recommended).
     pub max_distance_m: f32
-    /// Depth thickness tolerance in metres (`> 0`).
+    /// Depth thickness tolerance in metres (`> 0`; 0.8 m recommended).
     pub thickness_m: f32
-    /// Blend strength in `[0, 1]`.
+    /// Blend strength in `[0, 1]` (0.5 recommended for the app scene-post).
     pub strength: f32
+    /// v0.15.0: `true` (default) runs the depth-aware bilateral full-res
+    /// upsample (3×3 half-res gather weighted by `exp(-|Δz|/thickness)`,
+    /// full-res blur target so the composite is 1:1); `false` keeps the v0.14
+    /// half-res 8-tap blur (cheaper, softer, half-res blur target).
+    pub full_res_upsample: bool
+    /// v0.15.0: `.Add` (v0.14 delta) or `.ReplaceEnv` (env reflection replaced
+    /// by the SSR result; set the matching context mode with `set_ssr_mode`).
+    pub mode: SsrMode
 }
 
-/// Builds an `Ssr` from `(steps, max_distance_m, thickness_m, strength)`.
+/// Builds an `Ssr` from `(steps, max_distance_m, thickness_m, strength)` with
+/// `full_res_upsample = true` and `mode = .Add`.
 pub fn Ssr.new(steps: u64, max_distance_m: f32, thickness_m: f32, strength: f32) -> Ssr {
-    Ssr { steps: steps, max_distance_m: max_distance_m, thickness_m: thickness_m, strength: strength }
+    Ssr {
+        steps: steps,
+        max_distance_m: max_distance_m,
+        thickness_m: thickness_m,
+        strength: strength,
+        full_res_upsample: true,
+        mode: .Add,
+    }
 }
 
-/// Default SSR settings: 24 steps, 30 m, 0.5 m thickness, strength 1.0.
+/// Builds an `Ssr` with an explicit combination mode (v0.15.0).
+pub fn Ssr.new_mode(
+    steps: u64,
+    max_distance_m: f32,
+    thickness_m: f32,
+    strength: f32,
+    mode: SsrMode,
+) -> Ssr {
+    Ssr {
+        steps: steps,
+        max_distance_m: max_distance_m,
+        thickness_m: thickness_m,
+        strength: strength,
+        full_res_upsample: true,
+        mode: mode,
+    }
+}
+
+/// Default SSR settings (v0.15.0): 12 steps, 30 m, 0.8 m thickness,
+/// strength 0.5, full-res bilateral upsample, `.Add` mode.
 pub fn Ssr.default() -> Ssr {
     Ssr {
         steps: SSR_DEFAULT_STEPS,
         max_distance_m: SSR_DEFAULT_MAX_DISTANCE_M,
         thickness_m: SSR_DEFAULT_THICKNESS_M,
         strength: SSR_DEFAULT_STRENGTH,
+        full_res_upsample: true,
+        mode: .Add,
+    }
+}
+
+/// Sets the context-wide SSR combination mode (v0.15.0). `draw_mesh` /
+/// `draw_mesh_instanced` consult it for SSR-flagged draws: in `.ReplaceEnv`
+/// the mesh shader omits the env reflection term and packs the boosted
+/// Fresnel weight so the SSR pass emits the complete reflection. Default
+/// `.Add` (byte-identical mesh shader path to v0.14 when SSR is off).
+pub fn GpuContext.set_ssr_mode(ctx: GpuContext, mode: SsrMode) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let m: u64 = match mode {
+        .Add => 0u64
+        .ReplaceEnv => 1u64
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_ssr_mode(ctx.handle, m)
+    if rc < 0i64 {
+        fail map_error(rc)
     }
 }
 
@@ -83,10 +157,12 @@ pub fn SsrPass.gpu_ms_last(pass: SsrPass, ctx: GpuContext) -> f64 needs { gpu3d.
     GpuMetal.gpu3d_ssr_ms(ctx.handle, pass.id)
 }
 
-/// Computes half-res screen-space reflections for `rt` (must be `Rgba16f`,
+/// Computes screen-space reflections for `rt` (must be `Rgba16f`,
 /// `depth_readable = true`, with a completed frame) and stores the blurred
-/// reflection delta for `PostChain.process_ssr`. One command buffer (raw +
-/// blur), commit + wait; updates `pass.gpu_ms_last()`.
+/// reflection contribution for `PostChain.process_ssr`. One command buffer
+/// (half-res raw + full-res depth-aware bilateral upsample, or half-res 8-tap
+/// blur when `ssr.full_res_upsample = false`), commit + wait; updates
+/// `pass.gpu_ms_last()`.
 pub fn SsrPass.compute(
     pass: SsrPass,
     rt: RenderTarget,
@@ -118,6 +194,11 @@ pub fn SsrPass.compute(
         .None => fail .BadInput
     }
     let view = cam.view()
+    let full_res: u64 = if ssr.full_res_upsample { 1u64 } else { 0u64 }
+    let replace_env: u64 = match ssr.mode {
+        .Add => 0u64
+        .ReplaceEnv => 1u64
+    }
     let rc = GpuMetal.gpu3d_ssr_compute(
         rt.ctx.handle,
         pass.id,
@@ -129,6 +210,8 @@ pub fn SsrPass.compute(
         ssr.max_distance_m,
         ssr.thickness_m,
         ssr.strength,
+        full_res,
+        replace_env,
     )
     if rc < 0i64 {
         fail map_error(rc)

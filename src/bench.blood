@@ -727,6 +727,7 @@ priv fn bench_cards(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMet
         bloom_radius: 0.8,
         bloom_threshold: 0.85,
         alpha_mode: .SceneAlpha,
+        look: .None
     }
     let rgba = card_leaf_tex(256u64)
     let t_nomip = ctx.texture(rgba.view_of(), 256u64, 256u64, true)?
@@ -807,8 +808,9 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuErr
     let okinst = bench_instancing(ctx)?
     let okv13 = bench_v13(ctx)?
     let okv14 = bench_v14(ctx)?
+    let okv15 = bench_v15(ctx)?
     ctx.drop()
-    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 {
+    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 && okv15 {
         out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
         0u8
     } else {

@@ -1,0 +1,316 @@
+/// v0.15.0 bench scenes (Wave 12 Phase 1): SSR depth-aware bilateral full-res
+/// upsample cost vs the half-res 8-tap fallback, and CustomShader texture
+/// binding/fetch cost (0 / 1 / 2 slots) at 1280x880. Called from `bench_run`
+/// (src/bench.blood); every scene gates at >= 30 fps wall.
+namespace gpu3d
+
+const B5_W: u64 = 1280
+const B5_H: u64 = 880
+const B5_FRAMES: u64 = 15
+const B5_WARMUP: u64 = 4
+const B5_GATE_FPS: f64 = 30.0
+
+priv fn b5_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b5_cam(eye: [f64; 3], target: [f64; 3], fov: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(target[0], target[1], target[2]),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        fov, 0.05, 200.0,
+    )
+}
+
+priv fn b5_median3(a: f64, b: f64, c: f64) -> f64 {
+    if a > b { if b > c { b } else if a > c { c } else { a } }
+    else { if a > c { a } else if b > c { c } else { b } }
+}
+
+priv fn b5_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b5_box(ctx: GpuContext, cx: f32, cy: f32, cz: f32, hx: f32, hy: f32, hz: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    // axis-aligned box: 6 faces, 24 verts, 36 indices
+    let pos = Vec.with_capacity<f32>(72u64)
+    let nrm = Vec.with_capacity<f32>(72u64)
+    let uv = Vec.with_capacity<f32>(48u64)
+    let idx = Vec.with_capacity<u32>(36u64)
+    let ax: [f32; 6] = [hx, hx, 0.0, 0.0, 0.0, 0.0]
+    let ay: [f32; 6] = [0.0, 0.0, hy, hy, 0.0, 0.0]
+    let az: [f32; 6] = [0.0, 0.0, 0.0, 0.0, hz, hz]
+    let bx: [f32; 6] = [0.0, 0.0, hx, hx, hx, hx]
+    let by: [f32; 6] = [0.0, 0.0, 0.0, 0.0, hy, hy]
+    let bz: [f32; 6] = [hz, hz, 0.0, 0.0, 0.0, 0.0]
+    let nx: [f32; 6] = [1.0, -1.0, 0.0, 0.0, 0.0, 0.0]
+    let ny: [f32; 6] = [0.0, 0.0, 1.0, -1.0, 0.0, 0.0]
+    let nz: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 1.0, -1.0]
+    for f in 0..6u64 {
+        let base = pos.len() / 3u64
+        let xs: [f32; 4] = [cx - ax[f] - bx[f], cx + ax[f] - bx[f], cx + ax[f] + bx[f], cx - ax[f] + bx[f]]
+        let ys: [f32; 4] = [cy - ay[f] - by[f], cy + ay[f] - by[f], cy + ay[f] + by[f], cy - ay[f] + by[f]]
+        let zs: [f32; 4] = [cz - az[f] - bz[f], cz + az[f] - bz[f], cz + az[f] + bz[f], cz - az[f] + bz[f]]
+        for i in 0..4u64 {
+            pos.push(xs[i])
+            pos.push(ys[i])
+            pos.push(zs[i])
+            nrm.push(nx[f])
+            nrm.push(ny[f])
+            nrm.push(nz[f])
+            uv.push(0.0)
+            uv.push(0.0)
+        }
+        idx.push(base.to_u32())
+        idx.push((base + 1u64).to_u32())
+        idx.push((base + 2u64).to_u32())
+        idx.push(base.to_u32())
+        idx.push((base + 2u64).to_u32())
+        idx.push((base + 3u64).to_u32())
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b5_solid(side: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for _ in 0..(side * side) {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(255u8)
+    }
+    v
+}
+
+priv fn b5_ssr(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let hdr = ctx.target_opts(TargetOpts { w: B5_W, h: B5_H, format: .Rgba16f, samples: 4u64, depth_readable: true })?
+    let out = ctx.target(B5_W, B5_H)?
+    let chain = ctx.post_chain()?
+    let sp = ctx.ssr_pass()?
+    let ground = b5_ground(ctx, 60.0)?
+    let tower = b5_box(ctx, 0.0, 7.0, -3.0, 3.0, 7.0, 3.0)?
+    let blk = b5_box(ctx, -5.0, 2.0, 1.0, 1.5, 2.0, 1.5)?
+    let blk2 = b5_box(ctx, 5.0, 2.5, 0.5, 1.5, 2.5, 1.5)?
+    let tg = ctx.texture(b5_solid(4u64, 170u8, 170u8, 165u8).view_of(), 4u64, 4u64, true)?
+    let tw = ctx.texture(b5_solid(4u64, 80u8, 90u8, 105u8).view_of(), 4u64, 4u64, true)?
+    let to = ctx.texture(b5_solid(4u64, 230u8, 130u8, 45u8).view_of(), 4u64, 4u64, true)?
+    let tt = ctx.texture(b5_solid(4u64, 40u8, 180u8, 170u8).view_of(), 4u64, 4u64, true)?
+    let torm = ctx.texture(b5_solid(4u64, 255u8, 30u8, 0u8).view_of(), 4u64, 4u64, false)?
+    let atlas = env_atlas_new(32u64, 0u64)
+    for f in 0..6u64 {
+        let cell = png.Image { w: 32u64, h: 32u64, rgba: b5_solid(32u64, 110u8 + f.to_u8() * 18u8, 150u8, 200u8) }
+        env_atlas_add(mut atlas, f, cell)
+    }
+    let set = ctx.env_faces_upload(atlas)?
+    ctx.set_env([0.12, 0.22, 0.40], [0.45, 0.52, 0.60], [0.10, 0.10, 0.09], [0.4, 0.6, 0.5])?
+    ctx.set_env_faces(set)?
+    let cam = b5_cam([6.0, 3.0, 14.0], [-0.5, 5.0, -3.0], 1.0)
+    let base = MeshOpts.default()
+    base.sun_dir = geom.Vec3.new(0.45, 0.8, 0.35)
+    base.sun_color = [0.95, 0.88, 0.78]
+    base.ambient = [0.14, 0.15, 0.18]
+    base.hemi = .Some(Hemi.new([0.24, 0.28, 0.34], [0.08, 0.08, 0.09]))
+    base.roughness = 0.9
+    base.specular = 0.2
+    let og = base.clone()
+    og.albedo = .Some(tg)
+    let ob = base.clone()
+    ob.albedo = .Some(to)
+    let ob2 = base.clone()
+    ob2.albedo = .Some(tt)
+    let ot = base.clone()
+    ot.albedo = .Some(tw)
+    ot.orm_texture = .Some(torm)
+    ot.roughness = 1.0
+    ot.specular = 1.0
+    ot.env_reflect = 8.0
+    ot.ssr = true
+    let clear: [f32; 4] = [0.04, 0.06, 0.10, 1.0]
+    let settings = PostSettings {
+        exposure: 1.0, bloom_enabled: true, bloom_strength: 0.55, bloom_radius: 0.8,
+        bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .None
+    }
+    let s_full = Ssr {
+        steps: 12u64, max_distance_m: 30.0, thickness_m: 0.8, strength: 0.5,
+        full_res_upsample: true, mode: .Add
+    }
+    let s_half = Ssr {
+        steps: 12u64, max_distance_m: 30.0, thickness_m: 0.8, strength: 0.5,
+        full_res_upsample: false, mode: .Add
+    }
+    let cfgs: [Ssr; 2] = [s_full, s_half]
+    let gpu_wall: [f64; 2] = [0.0, 0.0]
+    let ssr_gpu: [f64; 2] = [0.0, 0.0]
+    for ci in 0..2u64 {
+        let cfg = cfgs[ci]
+        for _ in 0..B5_WARMUP {
+            hdr.begin_frame(clear, 1.0)?
+            hdr.draw_mesh(ground, cam, og)?
+            hdr.draw_mesh(blk, cam, ob)?
+            hdr.draw_mesh(blk2, cam, ob2)?
+            hdr.draw_mesh(tower, cam, ot)?
+            hdr.end_frame()?
+            sp.compute(hdr, cam, cfg)?
+            chain.process_ssr(hdr, out, settings, sp)?
+        }
+        let gw: [f64; 3] = [0.0, 0.0, 0.0]
+        let gs: [f64; 3] = [0.0, 0.0, 0.0]
+        for bi in 0..3u64 {
+            let w = 0.0
+            let s = 0.0
+            for _ in 0..B5_FRAMES {
+                let t0 = std.perf.now_ns()
+                hdr.begin_frame(clear, 1.0)?
+                hdr.draw_mesh(ground, cam, og)?
+                hdr.draw_mesh(blk, cam, ob)?
+                hdr.draw_mesh(blk2, cam, ob2)?
+                hdr.draw_mesh(tower, cam, ot)?
+                hdr.end_frame()?
+                sp.compute(hdr, cam, cfg)?
+                chain.process_ssr(hdr, out, settings, sp)?
+                let t1 = std.perf.now_ns()
+                w += (t1 - t0).to_f64() / 1000000.0
+                s += sp.gpu_ms_last(ctx)
+            }
+            gw[bi] = w / B5_FRAMES.to_f64()
+            gs[bi] = s / B5_FRAMES.to_f64()
+        }
+        gpu_wall[ci] = b5_median3(gw[0], gw[1], gw[2])
+        ssr_gpu[ci] = b5_median3(gs[0], gs[1], gs[2])
+    }
+    let fps = 1000.0 / gpu_wall[1]
+    let ok = fps >= B5_GATE_FPS
+    b5_out("v15_ssr_upsample target=${B5_W}x${B5_H} frames=${B5_FRAMES} full_res_wall_ms=${gpu_wall[0]} half_res_wall_ms=${gpu_wall[1]} full_res_ssr_gpu_ms=${ssr_gpu[0]} half_res_ssr_gpu_ms=${ssr_gpu[1]} delta_ssr_gpu_ms=${ssr_gpu[0] - ssr_gpu[1]} fps=${fps} gate_30fps=${ok}\n")
+    ctx.clear_env_faces()?
+    set.sharp.release(ctx)?
+    set.rough.release(ctx)?
+    sp.release(ctx)?
+    chain.release(ctx)?
+    torm.release(ctx)?
+    tt.release(ctx)?
+    to.release(ctx)?
+    tw.release(ctx)?
+    tg.release(ctx)?
+    blk2.release(ctx)?
+    blk.release(ctx)?
+    tower.release(ctx)?
+    ground.release(ctx)?
+    hdr.release()?
+    out.release()?
+    ok
+}
+
+priv fn b5_msl_tex(ntex: u64) -> str {
+    if ntex == 0u64 {
+        "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    float2 uv = in.pos.xy / float2(U[0].x, U[0].y);\n    return float4(uv.x, uv.y, 0.25 + 0.5 * U[0].z, 1.0);\n}\n"
+    } else if ntex == 1u64 {
+        "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]], texture2d<float> u_tex0 [[texture(0)]], sampler u_samp0 [[sampler(0)]]) {\n    float2 uv = in.pos.xy / float2(U[0].x, U[0].y);\n    float3 a = u_tex0.sample(u_samp0, uv).rgb;\n    return float4(a * 0.5 + float3(uv.x, uv.y, 0.1), 1.0);\n}\n"
+    } else {
+        "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]], texture2d<float> u_tex0 [[texture(0)]], texture2d<float> u_tex1 [[texture(1)]], sampler u_samp0 [[sampler(0)]], sampler u_samp1 [[sampler(1)]]) {\n    float2 uv = in.pos.xy / float2(U[0].x, U[0].y);\n    float3 a = u_tex0.sample(u_samp0, uv).rgb;\n    float3 b = u_tex1.sample(u_samp1, uv).rgb;\n    return float4(a * b * 0.5 + float3(uv.x, uv.y, 0.1), 1.0);\n}\n"
+    }
+}
+
+priv fn b5_custom_tex(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target_opts(TargetOpts { w: B5_W, h: B5_H, format: .Rgba16f, samples: 1u64, depth_readable: false })?
+    let t0 = ctx.texture(b5_solid(256u64, 200u8, 120u8, 60u8).view_of(), 256u64, 256u64, false)?
+    let t1 = ctx.texture(b5_solid(256u64, 90u8, 180u8, 220u8).view_of(), 256u64, 256u64, false)?
+    let u: [f32] = [B5_W.to_f32(), B5_H.to_f32(), 1.0, 0.0]
+    // 4 variants: 0 plain (no textures), 1 same shader with 2 textures bound
+    // (binding overhead only), 2 one sample, 3 two samples.
+    let wall: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let gpu: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for vi in 0..4u64 {
+        let ntex: u64 = if vi < 2u64 { 0u64 } else { vi - 1u64 }
+        let sh = ctx.custom_shader(b5_msl_tex(ntex), 4u64)?
+        if vi >= 1u64 {
+            sh.set_texture(ctx, 0u64, .Some(t0), .Clamp)?
+            sh.set_texture(ctx, 1u64, .Some(t1), .Clamp)?
+        }
+        for _ in 0..B5_WARMUP {
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt.draw_custom_fullscreen(sh, u)?
+            rt.end_frame()?
+        }
+        let wb: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        let gb: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for bi in 0..5u64 {
+            let w = 0.0
+            let g = 0.0
+            for _ in 0..B5_FRAMES {
+                let ts = std.perf.now_ns()
+                rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+                rt.draw_custom_fullscreen(sh, u)?
+                rt.end_frame()?
+                let te = std.perf.now_ns()
+                w += (te - ts).to_f64() / 1000000.0
+                g += rt.gpu_ms_last()
+            }
+            wb[bi] = w / B5_FRAMES.to_f64()
+            gb[bi] = g / B5_FRAMES.to_f64()
+        }
+        // min of 5 blocks (host may be loaded)
+        let gmin = gb[0]
+        let wmin = wb[0]
+        for bi in 1..5u64 {
+            if gb[bi] < gmin { gmin = gb[bi] }
+            if wb[bi] < wmin { wmin = wb[bi] }
+        }
+        gpu[vi] = gmin
+        wall[vi] = wmin
+        sh.release(ctx)?
+    }
+    let dbind = gpu[1] - gpu[0]
+    let d1 = gpu[2] - gpu[0]
+    let d2 = gpu[3] - gpu[0]
+    let fps = 1000.0 / wall[3]
+    let ok_fps = fps >= B5_GATE_FPS
+    let ok_bind = dbind <= 0.1
+    b5_out("v15_custom_tex target=${B5_W}x${B5_H} frames=${B5_FRAMES} plain_gpu_ms=${gpu[0]} bound_only_gpu_ms=${gpu[1]} tex1_gpu_ms=${gpu[2]} tex2_gpu_ms=${gpu[3]} delta_bind_gpu_ms=${dbind} delta_tex1_gpu_ms=${d1} delta_tex2_gpu_ms=${d2} tex2_wall_ms=${wall[3]} fps=${fps} gate_30fps=${ok_fps} bind_delta_gate_0p1ms=${ok_bind}
+")
+    t1.release(ctx)?
+    t0.release(ctx)?
+    rt.release()?
+    ok_fps && ok_bind
+}
+
+pub fn bench_v15(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let okssr = b5_ssr(ctx)?
+    let oktex = b5_custom_tex(ctx)?
+    okssr && oktex
+}

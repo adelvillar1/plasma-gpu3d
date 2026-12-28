@@ -9,9 +9,13 @@ foliage/cards, mipmapped + anisotropic textures, and the v0.12.0 material model 
 GGX specular, analytic sky environment reflection, metallic and foliage translucency; v0.13.0: ORM maps,
 2D six-face environment reflections, detail overlay, aerial perspective, wind sway, backlight floor and
 full-res contact-shadow AO; v0.13.1: detail-texture normal-perturbation mode;
-v0.14.0: half-res SSR scene-post pass, detail layer B + parallax, foliage
+v0.14.0: SSR scene-post pass, detail layer B + parallax, foliage
 ORM-alpha transmission + wind flutter/normal rotation, shadow cutout LOD
-clamp), instanced
+clamp; v0.15.0: 256² env face-set default + deferred capture state + O(1)
+per-face box blur, depth-aware bilateral full-res SSR upsample + normalised
+Fresnel weight + `Ssr.mode` (`Add` / `ReplaceEnv`), `ShadowConfig.softness`,
+post-ACES `PostSettings.look` grade (`Look`), `CustomShader` texture bindings
++ appended uniform block), instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -21,16 +25,76 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.14.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.15.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.15.0 adds the **Wave 12 Phase 1 engine surface**; every default path is
+byte-identical to v0.14.0 wherever the new feature is off (all pinned
+v0.11–v0.14 hashes unchanged; `PostSettings.look = .None` and
+`ShadowConfig.softness = 1.0` reproduce v0.14 output byte-for-byte, pinned in
+`tests/wave12_tests.blood`):
+- **Env face-set 256² default + deferred capture state + O(1) blur**:
+  `ENV_FACE_PX_DEFAULT = 256` (two 768×512 atlases = **3.0 MiB** pair;
+  `ENV_FACE_PX_FALLBACK = 128` = v0.14 size/bytes, `env_faces_pair_bytes(px)`).
+  `env_atlas_blur_face(a, face)` blurs one face with a **sliding-window box
+  blur, O(1) per pixel in the radius**, two iterations (byte-identical to the
+  v0.14 blur, so the 128² override reproduces v0.14 output exactly);
+  `env_atlas_blur` loops it. `env_faces_info(ctx) -> EnvFacesInfo` (bound,
+  face_px, sharp_id, rough_id, capture_active, capture_done, capture_complete),
+  `env_capture_active(ctx)` / `env_captured(ctx)` expose pending/complete
+  capture state — callers must keep rendering while `capture_active` is true
+  (the 0G bug: a static-view dirty-key skip that waited for `capture_done == 6`
+  never started a capture). `EnvCapture` (`ctx.env_capture_begin(face_px)` →
+  `step(ctx, zenith, horizon, ground, sun_dir)` one face per call →
+  `upload(ctx)` / `cancel(ctx)`; `remaining`, `status: EnvCaptureStatus`) is a
+  reusable deferred 6-face analytic-dome capture that publishes that state.
+- **SSR**: `Ssr { steps, max_distance_m, thickness_m, strength,
+  full_res_upsample: bool, mode: SsrMode }` — defaults **12 steps / 30 m /
+  0.8 m / strength 0.5** (recommended app loc: 30 m, 0.5, 0.8, 12),
+  `full_res_upsample = true` runs a **depth-aware bilateral full-res
+  upsample** (3×3 half-res gather weighted `exp(-|Δz|/thickness)` + spatial
+  weights, rejects non-hit taps and sky depth; full-res blur target so the
+  composite is 1:1), `false` keeps the v0.14 half-res 8-tap blur. The SSR
+  Fresnel weight is **normalised** (Add mode packs `clamp(max(Fenv),0,1)` — no
+  `env_reflect` boost; ReplaceEnv packs `clamp(max(Fenv)*env_reflect,0,1)`).
+  `SsrMode.Add` (default, v0.14 delta) vs `SsrMode.ReplaceEnv`
+  (`Ssr.new_mode(...)` + `GpuContext.set_ssr_mode(.ReplaceEnv)`): SSR-flagged
+  meshes omit their env term (extra-flag bit **512**) and the SSR pass emits
+  the whole reflection (scene colour on a hit, env colour on a miss).
+- **`ShadowConfig.softness: f32`** (default `1.0`, `0.25..=4.0`, `.BadInput`
+  outside/NaN): scales `Pcf.Wide` 5×5 tap offsets in texels (1.0 at high sun →
+  ~1.8 at low sun; caller computes `1 + k*(30-alt)/25`). Uniform-neutral: the
+  spread rides the existing `params.w` lane (0 = Normal/off), block stays
+  **168 floats**; `gpu3d_target_shadow_info` now returns 22 floats (out[21]).
+- **Post-ACES grade**: `PostSettings.look: Option<Look>` (`None` default =
+  exact v0.14 three-r160 parity). `Look { contrast, saturation, split_tone,
+  vignette, shoulder }`, `Look.identity()` (1.0, 1.0, 0, 0, 1.0) and
+  `Look.wave12()` (1.12, 1.06, 1.0, 0.0, 0.96). Applied after ACES + saturate
+  in display space: shadow-protected S-curve contrast (`smoothstep(0.08, 0.35,
+  luma)`), Rec.709 saturation, ±2 % split-tone, radial vignette, sRGB→linear
+  round trip; composite uniform 8 → 16 floats.
+- **`CustomShader` texture bindings + appended uniform block** (cloud path A
+  prerequisite): `CustomShader.set_texture(ctx, slot, Option<Texture>,
+  SamplerKind)` binds up to 2 slots (`CUSTOM_SHADER_TEXTURE_SLOTS = 2`) to
+  `texture(0..1)` / `sampler(0..1)`; `SamplerKind { Clamp, Repeat, Nearest }`;
+  unbound slot = 1×1 white + linear clamp. The custom pipeline's slots are
+  independent of the lit-mesh sampler table. An appended uniform block needs no
+  API change: raise `uniform_floats` (e.g. 56 = existing 32-float dome prefix
+  `U[0..8]` unchanged + 24 appended `U[8..14]` cloud floats; limit 128).
+- **Tests**: 7 new tests in `tests/wave12_tests.blood` (**132 total**).
+- **Migration (struct literals):** `ShadowConfig` +`softness`; `PostSettings`
+  +`look`; `Ssr` +`full_res_upsample`, +`mode` (`Ssr.new` fills them).
+- 4 new bench scenes (`src/bench_v15.blood`): SSR bilateral-vs-half-res and
+  custom-shader 0/1/2 texture slots — see [BENCH.md](BENCH.md) and the full
+  contract in `### v0.15.0` below.
 
 v0.14.0 adds the **Wave 11 engine surface**, with every default path
 byte-identical to v0.13.1 (all pinned v0.11/v0.12/v0.13 hashes unchanged; the
 new uniform tail 160..168 is zero when off):
 - **SSR scene-post pass**: `Ssr { steps, max_distance_m, thickness_m, strength }`
-  (`Ssr.new`, `Ssr.default()` = 24 steps / 30 m / 0.5 m / 1.0; `SSR_STEPS_MIN`
+  (`Ssr.new`, `Ssr.default()` = 24 steps / 30 m / 0.5 m / 1.0 in v0.14.0 — v0.15.0 defaults to 12 steps / 30 m / 0.8 m / 0.5; `SSR_STEPS_MIN`
   1, `SSR_STEPS_MAX` 64), `GpuContext.ssr_pass() -> SsrPass`,
   `SsrPass.compute(pass, rt, cam, ssr)`, `SsrPass.gpu_ms_last`, `SsrPass.release`
   and `PostChain.process_ssr(chain, hdr, out, settings, ssr)`; receivers opt in
@@ -86,7 +150,8 @@ new uniform tail 160..168 is zero when off):
   `gpu3d_shadow_new` gains a final `cutout_lod_max` arg; `gpu3d_draw_mesh_depth`
   and `gpu3d_ao_compute` are unchanged). Defaults are byte-identical to
   v0.13.1 (all pinned hashes unchanged).
-- 6 new headless Metal tests in `tests/wave11_tests.blood` (**125 total**):
+- 6 new headless Metal tests in `tests/wave11_tests.blood` (125 total; 132 with
+  v0.15.0's 7 in `tests/wave12_tests.blood`):
   SSR A/B (50.9× variance, off identity, 12/24/48 GPU timing), detail layer
   B + parallax A/B pixels + GPU, foliage transmission A/B + flutter/wind
   determinism + shadow/AO depth following, shadow cutout clamp dapple table
@@ -888,7 +953,7 @@ let cfg = ShadowConfig {
         ortho_projection(450.0, 450.0, 1.0, 1600.0),
         geom.Mat4.look_at(sun_dir.scale(1000.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0))),
     map_size: 2048, bias: -0.0004, normal_bias: 0.06, slope_bias: 0.00033,
-    pcf: .Normal, cutout_lod_max: -1.0    // v0.14.0 (required field; -1 = off)
+    pcf: .Normal, cutout_lod_max: -1.0, softness: 1.0    // v0.14.0 + v0.15.0 (required fields)
 }
 let sm = ctx.shadow_map(cfg)?
 sm.begin(ctx)?
@@ -902,7 +967,7 @@ rt.end_frame()?
 
 | Signature | Meaning |
 | --- | --- |
-| `ShadowConfig { light_view_proj: geom.Mat4, map_size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf: Pcf, cutout_lod_max: f32 }` (`@derive(Copy)`), `ShadowConfig.new(light_view_proj)`, `Pcf { Normal, Wide }` (v0.7.0) | Orthographic directional-light settings. `light_view_proj` maps world → light clip (Metal: NDC x/y `[-1,1]`, depth 0 near → 1 far). `map_size` texels per side (`SHADOW_MAP_MIN` 16 .. `SHADOW_MAP_MAX` 4096; default `SHADOW_MAP_DEFAULT` 2048). `bias` is a signed depth-compare bias in light-space depth units added to the receiver (`negative` pulls toward the light; same sign as Three.js `shadow.bias`). `normal_bias` is a world-space offset along the receiver's shading normal before projection. `slope_bias` (default 0) adds `-slope_bias * slope`, `slope = sqrt(1 - ndl²) / max(ndl, 0.05)`, to the comparison bias: grazing receivers (small ndl) pull much further toward the light so the 3×3 nearest-texel taps cannot self-shadow a flat surface (acne), while flat sun-facing receivers add almost nothing (no peter-panning). Typical `0.0003..0.0005` for a 2048² map spanning ±450 m. `pcf` selects the filter kernel: `.Normal` (default, v0.6 3×3 axis-aligned, 9 taps / 10 levels, bit-identical output) or `.Wide` (v0.7 5×5 rotated-tap grid at 45° with 1/√2 per-axis spacing, 25 taps / 26 levels, up to 2√2 texels from centre — wider softer penumbra, same comparison/bias logic; written to mesh uniform `params.w`). **v0.14.0:** `cutout_lod_max` (default `-1.0` = off, shipped sampler) clamps the shadow-pass cutout albedo sampler to mip level `cutout_lod_max` when `>= 0` (validated finite and `<= 8`, else `.BadInput`; recommended `1.0` for crown dapple). `new` defaults: 2048, bias 0, normal_bias 0, slope_bias 0, `pcf = .Normal`, `cutout_lod_max = -1.0`. |
+| `ShadowConfig { light_view_proj: geom.Mat4, map_size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf: Pcf, cutout_lod_max: f32 }` (`@derive(Copy)`), `ShadowConfig.new(light_view_proj)`, `Pcf { Normal, Wide }` (v0.7.0) | Orthographic directional-light settings. `light_view_proj` maps world → light clip (Metal: NDC x/y `[-1,1]`, depth 0 near → 1 far). `map_size` texels per side (`SHADOW_MAP_MIN` 16 .. `SHADOW_MAP_MAX` 4096; default `SHADOW_MAP_DEFAULT` 2048). `bias` is a signed depth-compare bias in light-space depth units added to the receiver (`negative` pulls toward the light; same sign as Three.js `shadow.bias`). `normal_bias` is a world-space offset along the receiver's shading normal before projection. `slope_bias` (default 0) adds `-slope_bias * slope`, `slope = sqrt(1 - ndl²) / max(ndl, 0.05)`, to the comparison bias: grazing receivers (small ndl) pull much further toward the light so the 3×3 nearest-texel taps cannot self-shadow a flat surface (acne), while flat sun-facing receivers add almost nothing (no peter-panning). Typical `0.0003..0.0005` for a 2048² map spanning ±450 m. `pcf` selects the filter kernel: `.Normal` (default, v0.6 3×3 axis-aligned, 9 taps / 10 levels, bit-identical output) or `.Wide` (v0.7 5×5 rotated-tap grid at 45° with 1/√2 per-axis spacing, 25 taps / 26 levels, up to 2√2 texels from centre — wider softer penumbra, same comparison/bias logic; written to mesh uniform `params.w`). **v0.14.0:** `cutout_lod_max` (default `-1.0` = off, shipped sampler) clamps the shadow-pass cutout albedo sampler to mip level `cutout_lod_max` when `>= 0` (validated finite and `<= 8`, else `.BadInput`; recommended `1.0` for crown dapple). **v0.15.0:** `softness` (default `1.0`, valid `0.25..=4.0`, else `.BadInput`) scales the `Pcf.Wide` tap offsets in texels (stored in the `params.w` lane, 168-float uniform unchanged). `new` defaults: 2048, bias 0, normal_bias 0, slope_bias 0, `pcf = .Normal`, `cutout_lod_max = -1.0`, `softness = 1.0`. |
 | `ortho_projection(half_w: f32, half_h: f32, near: f32, far: f32) -> geom.Mat4` | Pure Metal-convention orthographic projection: view-space x/y in `±half` → NDC `[-1,1]`, view depth `near → 0`, `far → 1`, `w = 1`. Use `Mat4.mul(ortho_projection(...), Mat4.look_at(light_eye, target, up))` for `ShadowConfig.light_view_proj`. |
 | `GpuContext.shadow_map(ctx, cfg: ShadowConfig) -> ShadowMap fails { GpuError }` | Allocates a square `Depth32Float` shadow texture (`RenderTarget | ShaderRead`, private). `.BadInput` for a size outside 16..=4096. |
 | `ShadowMap { map_size: u64, cfg: ShadowConfig }` (`@derive(Copy)`) | Context-owned shadow-map handle. |
@@ -947,7 +1012,7 @@ chain.release(ctx)?; out.release()?; hdr.release()?;
 | Signature | Meaning |
 | --- | --- |
 | `AlphaMode { SceneAlpha, HaloDilate }` (`@derive(Copy, Eq, Show)`) | Output alpha policy: `SceneAlpha` copies the scene alpha; `HaloDilate` writes `max(scene.a, saturate(luma(bloom) * bloom_strength))` where `bloom = Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` and `luma` is Rec.601 (gain `k = 1.0`). With `bloom_enabled = false`, `HaloDilate` equals `SceneAlpha`. |
-| `PostSettings { exposure: f32, bloom_enabled: bool, bloom_strength: f32, bloom_radius: f32, bloom_threshold: f32, alpha_mode: AlphaMode }` (`@derive(Copy)`), `PostSettings.new()` / `.default()` / `.web_defaults()` | Web-parity defaults: exposure 1.0, bloom enabled, strength 0.55, radius 0.8, threshold 0.85, `alpha_mode = .SceneAlpha`. Constants: `BLOOM_SMOOTH_WIDTH = 0.01`, `POST_DEFAULT_*`, `POST_HALO_ALPHA_K = 1.0`. |
+| `PostSettings { exposure: f32, bloom_enabled: bool, bloom_strength: f32, bloom_radius: f32, bloom_threshold: f32, alpha_mode: AlphaMode, look: Option<Look> }` (`@derive(Copy)`), `PostSettings.new()` / `.default()` / `.web_defaults()` | Web-parity defaults: exposure 1.0, bloom enabled, strength 0.55, radius 0.8, threshold 0.85, `alpha_mode = .SceneAlpha`, `look = .None` (v0.15.0; `.None` is byte-identical v0.14 output). `Look { contrast, saturation, split_tone, vignette, shoulder }` with `Look.identity()` / `Look.wave12()`; applied **after** ACES in the composite fragment (display-space S-curve contrast protected at luma < 0.35, Rec.709 saturation, ±2 % split-tone, vignette, shoulder ceiling; composite uniform 16 floats). Constants: `BLOOM_SMOOTH_WIDTH = 0.01`, `POST_DEFAULT_*`, `POST_HALO_ALPHA_K = 1.0`. |
 | `PostChain` (`@derive(Copy)`) | Context-owned post-processor (lazily sized bloom pyramid: bright at `ceil(w/2) × ceil(h/2)` + 5 H/V mip pairs; re-allocated when the source size changes). |
 | `GpuContext.post_chain(ctx) -> PostChain fails { GpuError }` | Create a post chain. `.BadHandle` on a stale context. |
 | `PostChain.process(chain, hdr: RenderTarget, out: RenderTarget, settings: PostSettings) fails { GpuError }` | `hdr` must be `Rgba16f` with a completed frame; `out` must be `Srgba8` of the same `w`/`h`; neither may have an open frame. Bright pass `smoothstep(threshold, threshold + 0.01, dot(rgb, (0.299, 0.587, 0.114))) * texel`; 5 mips at `ceil(prev/2)` with `K = [3, 5, 7, 9, 11]` Gaussian coefficients `0.39894 * exp(-0.5 i² / K²) / K` normalized by `c0 + 2·Σc_i`; composite `scene + strength · Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` (`f = {1.0, 0.8, 0.6, 0.4, 0.2}`); `exposure / 0.6`; exact three-r160 `ACESInputMat` + `RRTAndODTFit` + `ACESOutputMat` + `saturate`; written as linear ACES into `Srgba8` (hardware sRGB encode). `bloom_enabled = false` encodes only the composite pass. Fails `.UnsupportedFormat` (formats), `.BadInput` (size mismatch), `.FrameState` (open frame / source without a completed frame), `.BadHandle` (stale target/chain). |
@@ -1047,7 +1112,8 @@ sh.release(ctx)?;
 | `GpuContext.custom_shader(ctx, msl_source: str, uniform_floats: u64) -> CustomShader fails { GpuError }` | Validates `uniform_floats` (multiple of 4, ≤ `CUSTOM_SHADER_MAX_UNIFORM_FLOATS` = 128) and non-empty source (`.BadInput`), then compiles once with `newLibraryWithSource` and resolves `vertex_main` / `fragment_main`. Failures are `GpuError.Shader { stage, message }`: `.Input` (missing entry point / bad input), `.Vertex` or `.Fragment` (Metal compile diagnostic with the `vertex:` / `fragment:` prefix). `.BadHandle` on a stale context. |
 | `RenderTarget.draw_custom_fullscreen(rt, shader: CustomShader, uniforms: [f32]) fails { GpuError }` | Requires `uniforms.len() == shader.uniform_floats` (checked before any GPU call → `.BadInput`); draws the fullscreen triangle into the open frame's colour attachment (`Srgba8`, `Rgba16f`, or 4× MSAA `Rgba16f`); `.FrameState` without an open frame, `.BadHandle` for a stale shader/target, `GpuError.Shader { stage: .Pipeline, message }` when the pipeline state cannot be built (e.g. `[[stage_in]]` layout mismatch). |
 | `CustomShader.release(shader, ctx) fails { GpuError }` | Release the library and cached pipelines (`.BadHandle` on double release). |
-| `CUSTOM_SHADER_MAX_UNIFORM_FLOATS = 128`, `CUSTOM_SHADER_MESSAGE_BYTES = 2048` | Constants. |
+| `CustomShader.set_texture(shader, ctx, slot: u64, tex: Option<Texture>, sampler: SamplerKind) fails { GpuError }` (v0.15.0) | Binds (or clears with `.None`) one optional texture slot: slot 0/1 → fragment `texture(0/1)` + `sampler(0/1)` (declare `texture2d<float> u_tex0 [[texture(0)]]`, `sampler u_samp0 [[sampler(0)]]`, likewise 1). `SamplerKind { Clamp, Repeat, Nearest }` = linear clamp / linear repeat / nearest clamp. Unbound slot = 1×1 white + linear clamp. Independent of the lit-mesh texture/sampler table (its own fullscreen pipeline). `.BadInput` for `slot >= 2`; `.BadHandle` for a stale shader/texture. |
+| `CUSTOM_SHADER_MAX_UNIFORM_FLOATS = 128`, `CUSTOM_SHADER_MESSAGE_BYTES = 2048`, `CUSTOM_SHADER_TEXTURE_SLOTS = 2`, `SamplerKind { Clamp, Repeat, Nearest }` | Constants + sampler kind enum (v0.15.0). Appended uniform blocks need no new API: raise `uniform_floats` (e.g. 56 = existing 32-float dome prefix `U[0..8]` + 24 appended floats `U[8..14]` for `u_cloud_*`; max 128 = 32 float4). |
 
 ### Packing, quad transforms, colour helpers (pure; `src/pack.blood`)
 
@@ -1086,7 +1152,7 @@ sh.release(ctx)?;
 
 | Signature | Meaning |
 | --- | --- |
-| `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere + HDR post (4× MSAA `Rgba16f` 1280×880, UnrealBloom 0.55/0.8/0.85 + ACES: post-only, and scene [32768 tris + 1024 additive points] + post) + SSAO scene + v0.11.0 card field (576 overlapping leaf cutout cards 4× MSAA `Rgba16f` + PostChain ACES-only, no-mip cutoff vs mip+Aniso8 cutoff vs mip+Aniso8+A2C) + v0.12.0 material/instancing + v0.13.x scenes (`bench_v13`) + v0.14.0 SSR 12/24/48, parallax 8/16, flutter scenes (`bench_v14`) for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
+| `bench() -> u8 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError }` | Run clear + 200k points + 280k points + 51k-triangle sphere + HDR post (4× MSAA `Rgba16f` 1280×880, UnrealBloom 0.55/0.8/0.85 + ACES: post-only, and scene [32768 tris + 1024 additive points] + post) + SSAO scene + v0.11.0 card field (576 overlapping leaf cutout cards 4× MSAA `Rgba16f` + PostChain ACES-only, no-mip cutoff vs mip+Aniso8 cutoff vs mip+Aniso8+A2C) + v0.12.0 material/instancing + v0.13.x scenes (`bench_v13`) + v0.14.0 SSR 12/24/48, parallax 8/16, flutter scenes (`bench_v14`) + v0.15.0 SSR bilateral-vs-half-res upsample and CustomShader 0/1/2 texture-slot scenes (`bench_v15`) for 30 frames each; prints the report; returns 0 when all hold ≥ 30 fps wall, 1 otherwise. Roots: `blood run --release gpu3d.main -- --bench` and `blood test . --release -k "release bench" --show-output`. |
 
 ### Material v3: ORM, face-set env, detail, aerial, wind, backlight, contact AO (v0.13.0; `src/draw.blood`, `src/env_faces.blood`, `src/context.blood`, `src/ao.blood`, `src/shadow.blood`, `src/pack.blood`, `src/gpu3d_metal.m`)
 
@@ -1108,6 +1174,63 @@ sh.release(ctx)?;
 | Consumer-visible (KI-51) | `MeshOpts` +8 fields (struct literals must add them), `Ao` +`full_res` (struct literals must add it), `MESH_UNIFORM_FLOATS` 152 → 160, `mesh_uniform_floats` +`time_s`, new public types/functions above (plus `bench_v13`). Defaults are byte-identical to v0.12.0 (all existing pinned hashes unchanged; tail and reclaimed lanes are 0). |
 | Consumer-visible (KI-53, v0.13.1) | `MeshOpts` +1 field `detail_normal: bool` (struct literals must add it; `MeshOpts.default()` updated with `false`); `extra_flags` bit 5 (32) now means detail-normal mode. No uniform size, FFI, function-signature or type changes; defaults byte-identical to v0.13.0 (all pinned hashes unchanged). |
 
+### v0.15.0: env face-set 256² + capture state + O(1) blur, SSR bilateral upsample + ReplaceEnv, ShadowConfig.softness, PostSettings.look, CustomShader textures (`src/env_faces.blood`, `src/ssr.blood`, `src/post.blood`, `src/shadow.blood`, `src/custom_shader.blood`, `src/draw.blood`, `src/pack.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`)
+
+**Env face-set defaults and helpers (`src/env_faces.blood`)**
+
+| Item | Contract |
+|---|---|
+| `ENV_FACE_PX_DEFAULT = 256`, `ENV_FACE_PX_FALLBACK = 128` | New captures default to 256² faces: two `768×512` atlases (sharp + rough) = **3,145,728 B (3.0 MiB)** pair (`env_faces_pair_bytes(px) = 48·px²`). 128² = 786,432 B (0.75 MiB) and is the fallback / v0.14-compatible override. |
+| `env_atlas_blur_face(a: EnvAtlas, face: u64)` | Blurs ONE face cell radius `a.blur` from `sharp` into `rough` (copies sharp→rough first; radius 0 = copy only). Sliding-window separable box blur, **two iterations** — O(1) per pixel in the radius and byte-identical to the v0.14 O(r) blur. Call right after `env_atlas_add` per face to spread the CPU cost across frames (measured 256²: ≈ 4.2 ms/face render+readback+blur in the headless test; 128² 6-face sync capture ≈ 8.2 ms). |
+| `env_atlas_blur(a: EnvAtlas)` | Calls `env_atlas_blur_face` for faces 0..6 (same bytes as v0.14). |
+| `EnvFacesInfo { bound, face_px, sharp_id, rough_id, capture_active, capture_done, capture_complete }`, `GpuContext.env_faces_info(ctx)` | Context face-set + deferred capture state. `env_faces_enabled(ctx)` = `info.bound` (unchanged semantics). `env_capture_active(ctx)` = `info.capture_active` (capture pending — keep pumping frames); `env_captured(ctx)` = `capture_complete \|\| bound`. The FFI `gpu3d_ctx_env_faces_info` returns 7 floats (4 old + active, done, complete); `gpu3d_ctx_env_capture_state(ch, active, faces_done, complete)` publishes state. |
+| `EnvCapture` (`env_capture_begin(ctx, face_px) -> EnvCapture`, `EnvCapture.step(mut cap, ctx, zenith, horizon, ground, sun_dir) -> EnvCaptureStatus`, `EnvCapture.upload(mut cap, ctx) -> EnvFaceSet`, `EnvCapture.cancel(mut cap, ctx)`, `remaining`, fields `face_px/blur/faces_done/status/atlas`) | Deferred 6-face analytic-dome capture: `begin` allocates the atlas, internal `CustomShader` + `Rgba8` target and marks the context capture active (done 0); each `step` renders ONE face, reads it back, adds + blurs it (O(1) per face), advances `faces_done` and publishes `(active, done, complete)`; the 6th step returns `.Complete` and sets `capture_complete`. `upload` (requires `.Complete`, else `.BadInput`) frees the internal resources and uploads the atlas pair (does NOT bind: call `set_env_faces`). `cancel` frees resources, clears active, no complete flag. Callers driving a frame loop must keep rendering while `capture_active` (a `key_same` skip that needs `capture_done == 6` first never starts — Wave 12 spike 0G bug). |
+
+**SSR v0.15 (`src/ssr.blood`, `src/gpu3d_metal.m`)**
+
+| Item | Contract |
+|---|---|
+| `Ssr { steps, max_distance_m, thickness_m, strength, full_res_upsample: bool, mode: SsrMode }` | `Ssr.new(...)` sets `full_res_upsample = true`, `mode = .Add`; `Ssr.new_mode(..., mode)`; `Ssr.default()` = **12 steps / 30 m / 0.8 m / strength 0.5**, full-res upsample, `.Add` (`SSR_DEFAULT_*`). Recommended app scene-post settings: 30 m, strength 0.5, thickness 0.8, 12 steps. |
+| `SsrMode { Add, ReplaceEnv }` | `.Add` (default): v0.14 delta `(scene_hit - env_miss) * weight * strength` added to the mesh's env reflection; mesh packs the **normalised** Fresnel weight `clamp(max(Fenv), 0, 1)` (no `env_reflect` boost) and the SSR pass applies the weight once (raw carries it; the blur no longer re-multiplies it). `.ReplaceEnv`: call `GpuContext.set_ssr_mode(.ReplaceEnv)` before scene draws — SSR-flagged meshes get extra-flag bit **512** (lane 155 + 512), omit their env term and pack `clamp(max(Fenv)*env_reflect, 0, 1)`; the SSR raw pass emits the whole reflection (`scene_hit` on a hit, env face colour on a miss) so the composite's `col += ssr` is an env replacement. Reset with `.Add`. |
+| `full_res_upsample = true` (default) | Depth-aware **bilateral full-res upsample**: raw stays `ceil(w/2)×ceil(h/2)` RGBA16F; blur target is full-res (`w×h` RGBA16F, +3.4 MiB at 1280×880 vs half) and the composite is 1:1. 3×3 half-res gather: spatial weights (1 / 0.6 / 0.35) × depth weight `exp(-|Δz| / max(thickness_m, 0.05))` using full-res depth (`inv_proj` + thickness in a 24-float `G3DSsrBlurU`); rejects non-hit taps (raw alpha 0) and sky depth. `false` keeps the v0.14 half-res 8-tap blur (`g3d_ssr_blur_v14_fs`, half-res blur target). |
+| FFI | `gpu3d_ssr_compute(..., strength, full_res: u64, replace_env: u64)`. Mesh shader: `ssr_w` normalised in Add mode, boosted in ReplaceEnv; bit 512 skips env in output. |
+
+**Post-ACES grade (`src/post.blood`, `gpu3d_metal.m`)** — `Look { contrast,
+saturation, split_tone, vignette, shoulder }`; `Look.identity()`,
+`Look.wave12()`; `PostSettings.look: Option<Look>`; composite uniform grows
+8 → 16 floats (`cu[8] = look_on, cu[9..14] = contrast, saturation,
+split_tone, vignette, shoulder`). With `.None` the block is skipped
+(byte-identical v0.14, pinned hash `191192862188001080` in wave12 tests).
+`Look.wave12` caps display at shoulder 0.96 = 245 DN (measured max 245 vs 252
+look-off on the test gradient). FFI `gpu3d_post_process` / `_ssr` gain
+`look_on, contrast, saturation, split_tone, vignette, shoulder` before `ssr`.
+
+**Shadow softness** — `ShadowConfig.softness: f32` (default 1.0, valid
+`0.25..=4.0`, `.BadInput` outside/NaN); `pack.blood` writes it into the
+`params.w` lane (Pcf.Wide only; 0 = Normal/off), shader multiplies Pcf.Wide
+tap offsets by `u.params.w` (×1.0 exact → v0.14 hash `6017973870074192951`
+unchanged); `gpu3d_shadow_new` gains final `softness`; shadow info 22 floats.
+Measured on the 128² PCF ground test: softness 2.0 vs 1.0 max diff 64 DN,
+107 px changed (95 > 8 DN).
+
+**CustomShader texture bindings + appended uniforms** — see the
+`### Custom fullscreen shaders` section; FFI `gpu3d_custom_set_texture(ctx,
+shader, slot, tex_id, sampler_kind)`; textures bound per shader object at
+`texture(0..1)` / `sampler(0..1)` on every custom draw; pipeline cache
+unchanged (no texture dependence). Appended block: `uniform_floats` up to
+128 floats (`U[0..32]`); a 56-float dome+cloud block keeps the existing
+32-float `U[0..8]` prefix stable and appends `U[8..14]` (24 floats) for
+`u_cloud_*`. Header changes: none required for `GPU3D_METAL_HEADER` unless a
+consumer wraps the bridge (the `gpu3d_*` C signatures added are in the FFI
+table above).
+
+**Uniform / sampler tables (v0.15.0):** lit-mesh uniform stays **168 floats**
+(no new lanes; bit 512 lives in `extra_flags` lane 155; softness in lane 83);
+lit-mesh textures 0..9 / samplers 0..7 unchanged; custom fullscreen shader
+pipeline has its own texture(0..1) / sampler(0..1) slots (independent table);
+composite uniform 16 floats. Defaults byte-identical to v0.14.0 (SSR off,
+look `.None`, softness 1.0, non-SSR meshes).
+
 ### v0.14.0: SSR scene-post pass, detail layer B + parallax, foliage transmission + flutter, cutout LOD clamp (`src/ssr.blood`, `src/post.blood`, `src/draw.blood`, `src/pack.blood`, `src/shadow.blood`, `src/gpu3d_metal.m`)
 
 **SSR flow** (requires an `Rgba16f` target with `depth_readable = true`, e.g.
@@ -1126,9 +1249,9 @@ chain.process_ssr(hdr, out, settings, sp)?;      // composite adds the blurred d
 
 | Signature | Meaning |
 | --- | --- |
-| `Ssr { steps: u64, max_distance_m: f32, thickness_m: f32, strength: f32 }` (`@derive(Copy)`), `Ssr.new(steps, max_distance_m, thickness_m, strength)`, `Ssr.default()` | Settings for `SsrPass.compute`. Range: `steps` `1..=64` (`SSR_STEPS_MIN`/`SSR_STEPS_MAX`; 12/24/48 measured), `max_distance_m > 0`, `thickness_m > 0`, `strength` in `[0,1]`, all finite (`SSR_DEFAULT_STEPS = 24`, `SSR_DEFAULT_MAX_DISTANCE_M = 30.0`, `SSR_DEFAULT_THICKNESS_M = 0.5`, `SSR_DEFAULT_STRENGTH = 1.0`). Invalid settings fail `.BadInput`. |
-| `SsrPass` (`@derive(Copy, Eq, Show)`, `priv id`), `GpuContext.ssr_pass(ctx) -> SsrPass fails { GpuError }` | Context-owned pass: half-res raw + blur `RGBA16Float` textures (`ceil(w/2) × ceil(h/2)`; 640×440 × 8 B × 2 = 4,505,600 B = **4.30 MiB** at 1280×880, ×4 at 4K; lazily (re)allocated when the target size changes). `.BadHandle` on a stale context. |
-| `SsrPass.compute(pass, rt: RenderTarget, cam: Camera, ssr: Ssr) fails { GpuError }` | One command buffer (raw pass + 9-tap blur pass, commit + wait; updates `pass.gpu_ms_last()`). Raw pass reconstructs view-space position from the resolved depth (`Depth32Float`, 4× MSAA uses `depth_res`), derives normals from depth derivatives (neighbour view z clamped to ±`max(0.10, 0.02·|z|)`), decodes the 5+5-bit Fresnel weight / roughness packed in scene alpha (`1 + (qw·32 + qr)/1024`), ray-marches `steps` in view space (`t` 0.05 → `max_distance_m`, 6 binary-refine iterations, hit thickness check), samples scene colour at the hit and subtracts the env face-set (or analytic gradient) colour along the same world reflection vector, multiplies by weight; blur pass takes 9 taps (radius `1 + roughness·5` half-res texels) and applies Fresnel weight × `ssr.strength`. Fails `.BadInput` (settings), `.UnsupportedFormat` (`Srgba8` target or `depth_readable = false`), `.FrameState` (open/no completed frame), `.BadHandle` (stale pass/target, double release), `.Pipeline`/`.OutOfMemory`/`.GpuFailure`. |
+| `Ssr { steps: u64, max_distance_m: f32, thickness_m: f32, strength: f32, full_res_upsample: bool, mode: SsrMode }` (`@derive(Copy)`), `Ssr.new(steps, max_distance_m, thickness_m, strength)`, `Ssr.new_mode(..., mode)`, `Ssr.default()`, `SsrMode { Add, ReplaceEnv }` | Settings for `SsrPass.compute`. Range: `steps` `1..=64` (`SSR_STEPS_MIN`/`SSR_STEPS_MAX`; 12/24/48 measured), `max_distance_m > 0`, `thickness_m > 0`, `strength` in `[0,1]`, all finite (`SSR_DEFAULT_STEPS = 12`, `SSR_DEFAULT_MAX_DISTANCE_M = 30.0`, `SSR_DEFAULT_THICKNESS_M = 0.8`, `SSR_DEFAULT_STRENGTH = 0.5`; v0.15.0). `Ssr.new` sets `full_res_upsample = true`, `mode = .Add`; `mode = .ReplaceEnv` needs `GpuContext.set_ssr_mode(.ReplaceEnv)` before the scene draws (extra-flag bit 512 on SSR-flagged meshes, env omitted + boosted weight, SSR pass emits the whole reflection). Invalid settings fail `.BadInput`. |
+| `SsrPass` (`@derive(Copy, Eq, Show)`, `priv id`), `GpuContext.ssr_pass(ctx) -> SsrPass fails { GpuError }` | Context-owned pass: half-res raw + blur `RGBA16Float` textures (`ceil(w/2) × ceil(h/2)`; 640×440 × 8 B × 2 = 4,505,600 B = **4.30 MiB** at 1280×880; v0.15.0 default `full_res_upsample = true` makes the blur target full-res `w×h` RGBA16F → +3.4 MiB; lazily (re)allocated when the target size or `full_res_upsample` changes). `.BadHandle` on a stale context. |
+| `SsrPass.compute(pass, rt: RenderTarget, cam: Camera, ssr: Ssr) fails { GpuError }` | One command buffer (raw pass + upsample/blur pass, commit + wait; updates `pass.gpu_ms_last()`). Raw pass reconstructs view-space position from the resolved depth (`Depth32Float`, 4× MSAA uses `depth_res`), derives normals from depth derivatives (neighbour view z clamped to ±`max(0.10, 0.02·|z|)`), decodes the 5+5-bit Fresnel weight / roughness packed in scene alpha (`1 + (qw·32 + qr)/1024`), ray-marches `steps` in view space (`t` 0.05 → `max_distance_m`, 6 binary-refine iterations, hit thickness check), samples scene colour at the hit and subtracts the env face-set (or analytic gradient) colour along the same world reflection vector, multiplies by the packed weight once; blur pass is the v0.15 **depth-aware bilateral full-res upsample** (3×3 half-res gather, spatial × `exp(-|Δz|/thickness)` depth weights, rejects non-hit/sky taps, full-res target, applies `ssr.strength`) or the v0.14 half-res 8-tap blur when `full_res_upsample = false`. Fails `.BadInput` (settings), `.UnsupportedFormat` (`Srgba8` target or `depth_readable = false`), `.FrameState` (open/no completed frame), `.BadHandle` (stale pass/target, double release), `.Pipeline`/`.OutOfMemory`/`.GpuFailure`. |
 | `SsrPass.gpu_ms_last(pass, ctx) -> f64`, `SsrPass.release(pass, ctx) fails { GpuError }` | GPU ms of the last SSR compute (raw + blur command buffer); release (`.BadHandle` on double release). |
 | `PostChain.process_ssr(chain, hdr, out, settings, ssr)` | See the HDR post table: adds the SSR delta inside the composite (`texture(6)`, `u[6]`), alpha clamped to 1, bloom/exposure/ACES unchanged. |
 | `MeshOpts.ssr: bool` (default `false`) | Flags the mesh as an SSR receiver: `g3d_mesh_fs` packs `ssr_w = clamp(max(Fenv) * env_reflect, 0, 1)` and `roughness` into the scene alpha as `1 + (qw·32 + qr)/1024` (5+5 bits, half-exact; scene alpha ≥ 1 for flagged pixels) and sets extra flag bit **64**. Needs `env_reflect > 0` and `env_on` to compute a non-zero weight — the Fresnel weight is dielectric Fresnel × `env_reflect`, so at `env_reflect 2.4` the delta is subtle (~5 DN); tune ~6–8 or metallic F0 for glass towers. |
@@ -1805,13 +1928,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 125 tests: 125 passed (dev)
+blood test .                                                # 132 tests: 132 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-125 tests, all headless (no window except the bridge tests' headless pkg/ui
+132 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -2151,7 +2274,7 @@ gpu3d/
     pack.blood             pack_points/mesh, mesh_uniform_floats (168), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_*, ortho_projection, QuadTransform, sRGB helpers (pure)
     draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2/v3: ORM, detail, aerial, wind, backlight_floor; v0.14.0: detail2/parallax, leaf_transmission, ssr), QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
     ssr.blood              Ssr, SsrPass, ssr_pass/compute/release/gpu_ms_last, SSR defaults (v0.14.0 scene-post SSR)
-    env_faces.blood        EnvFaceSet, EnvAtlas, env_atlas_new/add/blur, env_faces_upload, set_env_faces/clear_env_faces/env_faces_enabled, capture_env_atlas/capture_env_faces, env_face_basis (v0.13)
+    env_faces.blood        EnvFaceSet, EnvAtlas, env_atlas_new/add/blur/blur_face, env_faces_upload, set_env_faces/clear_env_faces/env_faces_enabled/info, EnvFacesInfo, env_capture_active/env_captured, capture_env_atlas/capture_env_faces, EnvCapture (deferred one-face-per-step capture), env_face_basis, ENV_FACE_PX_DEFAULT/FALLBACK (v0.13 / v0.15)
     shadow.blood           ShadowConfig (cutout_lod_max v0.14), Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7; wind/flutter in shadow depth)
     post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7), PostChain.process_ssr (v0.14)
     ao.blood               Ao (full_res), AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8; wind in AO depth)
@@ -2162,6 +2285,7 @@ gpu3d/
     bench_material.blood   v0.12.0 material v2 studio vs Lambert and 200-tree instanced vs per-tree scenes
     bench_v13.blood        v0.13.0 ORM+env/detail, v0.13.1 detail-normal, wind, full-res AO, Pcf.Wide bench scenes (called by bench())
     bench_v14.blood        v0.14.0 SSR 12/24/48-step, detail layer B + parallax 8/16, wind flutter bench scenes (called by bench())
+    bench_v15.blood        v0.15.0 SSR bilateral full-res vs half-res upsample, CustomShader 0/1/2 texture-slot cost bench scenes (called by bench())
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/

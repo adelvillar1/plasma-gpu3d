@@ -316,7 +316,8 @@ test "wave11 uniform 168 floats: detail2/parallax/flutter lanes and validation" 
     assert !mat_params_valid(b4)
     assert wind_valid(Wind.new_flutter(0.2, 1.0, 2.0, [1.0, 0.0], 0.05, 7.0))
     assert !wind_valid(Wind.new_flutter(0.2, 1.0, 2.0, [1.0, 0.0], -0.05, 7.0))
-    assert Ssr.default().steps == 24u64
+    assert Ssr.default().steps == 12u64 && Ssr.default().thickness_m == 0.8 && Ssr.default().strength == 0.5
+    assert Ssr.default().full_res_upsample && Ssr.default().mode is .Add
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -929,7 +930,7 @@ test "wave11 foliage transmission + wind flutter/normals: A/B ratio, determinism
         )
         let sc = ShadowConfig {
             light_view_proj: lvp, map_size: 256u64, bias: -0.0004, normal_bias: 0.05,
-            slope_bias: 0.0003, pcf: .Normal, cutout_lod_max: -1.0,
+            slope_bias: 0.0003, pcf: .Normal, cutout_lod_max: -1.0, softness: 1.0,
         }
         let sm = ctx.shadow_map(sc)?
         let gopts = MeshOpts.default()
@@ -1183,7 +1184,7 @@ test "wave11 shadow cutout LOD clamp: dapple variance under crowns with/without 
                 let contact = cti == 1u64
                 let sc = ShadowConfig {
                     light_view_proj: lvp, map_size: 512u64, bias: -0.0006, normal_bias: 0.05,
-                    slope_bias: 0.0004, pcf: .Normal, cutout_lod_max: cl,
+                    slope_bias: 0.0004, pcf: .Normal, cutout_lod_max: cl, softness: 1.0,
                 }
                 let sm = ctx.shadow_map(sc)?
                 sm.begin(ctx)?
@@ -1297,9 +1298,14 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
         }
         // Ssr defaults and constructor.
         let sd = Ssr.default()
-        assert sd.steps == 24u64 && sd.max_distance_m == 30.0 && sd.thickness_m == 0.5 && sd.strength == 1.0
+        assert sd.steps == 12u64 && sd.max_distance_m == 30.0 && sd.thickness_m == 0.8 && sd.strength == 0.5
+        assert sd.full_res_upsample
+        assert sd.mode is .Add
         let sn = Ssr.new(12u64, 20.0, 0.25, 0.5)
         assert sn.steps == 12u64 && sn.max_distance_m == 20.0 && sn.thickness_m == 0.25 && sn.strength == 0.5
+        assert sn.full_res_upsample && sn.mode is .Add
+        let srep = Ssr.new_mode(12u64, 30.0, 0.8, 0.5, .ReplaceEnv)
+        assert srep.mode is .ReplaceEnv && srep.full_res_upsample
 
         let ctx = GpuContext.new()?
         let rt16 = ctx.target(16u64, 16u64)?
@@ -1319,11 +1325,11 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
         // ShadowConfig.cutout_lod_max: NaN / > 8 fail BadInput; -1 / 1.0 accepted.
         let sc_nan = ShadowConfig {
             light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
-            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: std.f32.NAN,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: std.f32.NAN, softness: 1.0,
         }
         let sc_hi = ShadowConfig {
             light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
-            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 9.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 9.0, softness: 1.0,
         }
         let bad_sc1 = try {
             let _ = ctx.shadow_map(sc_nan)?
@@ -1343,7 +1349,7 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
         assert bad_sc2 == 1u64
         let sc_ok = ShadowConfig {
             light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
-            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 1.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 1.0, softness: 1.0,
         }
         let sm = ctx.shadow_map(sc_ok)?
         assert sm.cfg.cutout_lod_max == 1.0

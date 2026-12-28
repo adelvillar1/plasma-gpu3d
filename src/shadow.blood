@@ -78,6 +78,13 @@ pub struct ShadowConfig {
     /// default -1.0 = shipped sampler). `>= 0` sets the cutout albedo sampler
     /// `lodMaxClamp` so crown shadows keep high-frequency dapple at coarse mips.
     pub cutout_lod_max: f32
+    /// PCF tap-spread scale (v0.15.0; default `1.0` = byte-identical to v0.14).
+    /// Scales the `Pcf.Wide` 5x5 rotated-tap offsets in texels: `1.0` at high
+    /// sun up to ≈ `1.8` at low sun for a softer penumbra. Valid `0.25..=4.0`
+    /// (`.BadInput` outside / NaN); ignored by `Pcf.Normal`. Stored in the
+    /// existing `params.w` uniform lane, so the 168-float uniform block is
+    /// unchanged (`pcf_wide` lane carries the spread: 0 = off/Normal).
+    pub softness: f32
 }
 
 /// Builds a default shadow configuration for `light_view_proj`: `map_size`
@@ -91,7 +98,8 @@ pub fn ShadowConfig.new(light_view_proj: geom.Mat4) -> ShadowConfig {
         normal_bias: 0.0,
         slope_bias: 0.0,
         pcf: .Normal,
-        cutout_lod_max: -1.0
+        cutout_lod_max: -1.0,
+        softness: 1.0
     }
 }
 
@@ -124,6 +132,9 @@ pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap ne
     if cfg.cutout_lod_max - cfg.cutout_lod_max != 0.0 || cfg.cutout_lod_max > 8.0 {
         fail .BadInput
     }
+    if !(cfg.softness >= 0.25 && cfg.softness <= 4.0) {
+        fail .BadInput
+    }
     let rc = GpuMetal.gpu3d_shadow_new(
         ctx.handle,
         cfg.light_view_proj.m,
@@ -133,6 +144,7 @@ pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap ne
         cfg.slope_bias,
         if cfg.pcf is .Wide { 1u64 } else { 0u64 },
         cfg.cutout_lod_max,
+        cfg.softness,
     )
     if rc < 0i64 {
         fail map_error(rc)

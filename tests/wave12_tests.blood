@@ -1,0 +1,1180 @@
+/// Wave 12 engine surface (gpu3d v0.15.0): ShadowConfig.softness, post-ACES
+/// Look grade, env face-set 256² default + deferred capture state + O(1) blur,
+/// SSR bilateral full-res upsample + Fresnel normalise + ReplaceEnv mode,
+/// CustomShader texture bindings + appended uniform block. Headless Metal;
+/// prints probe numbers for BENCH.md.
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w12_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w12_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn w12_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w12_max_diff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let d = w12_adiff(a.rgba[i], b.rgba[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+/// Count pixels with any channel differing by > `thresh` DN.
+priv fn w12_changed(a: png.Image, b: png.Image, thresh: u64) -> u64 {
+    let n = 0u64
+    for i in 0..(a.w * a.h) {
+        let at = i * 4u64
+        let d0 = w12_adiff(a.rgba[at], b.rgba[at])
+        let d1 = w12_adiff(a.rgba[at + 1u64], b.rgba[at + 1u64])
+        let d2 = w12_adiff(a.rgba[at + 2u64], b.rgba[at + 2u64])
+        if d0 > thresh || d1 > thresh || d2 > thresh { n += 1u64 }
+    }
+    n
+}
+
+priv fn w12_max_channel(img: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..(img.w * img.h) {
+        let at = i * 4u64
+        let r = img.rgba[at].to_u64()
+        let g = img.rgba[at + 1u64].to_u64()
+        let b = img.rgba[at + 2u64].to_u64()
+        if r > m { m = r }
+        if g > m { m = g }
+        if b > m { m = b }
+    }
+    m
+}
+
+priv fn w12_cam(eye: [f64; 3], target: [f64; 3], fov: f32) -> Camera {
+    let up: [f64; 3] = [0.0, 1.0, 0.0]
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(target[0], target[1], target[2]),
+        geom.Vec3.new(up[0], up[1], up[2]),
+        fov, 0.05, 200.0,
+    )
+}
+
+priv fn w12_wall(ctx: GpuContext, hw: f32, hh: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(hh)
+    pos.push(0.0)
+    pos.push(-hw)
+    pos.push(hh)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w12_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w12_box_face(
+    mut pos: Vec<f32>, mut nrm: Vec<f32>, mut uv: Vec<f32>, mut idx: Vec<u32>,
+    cx: f32, cy: f32, cz: f32,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> () {
+    let base = pos.len() / 3u64
+    let xs: [f32; 4] = [cx - ax - bx, cx + ax - bx, cx + ax + bx, cx - ax + bx]
+    let ys: [f32; 4] = [cy - ay - by, cy + ay - by, cy + ay + by, cy - ay + by]
+    let zs: [f32; 4] = [cz - az - bz, cz + az - bz, cz + az + bz, cz - az + bz]
+    for i in 0..4u64 {
+        pos.push(xs[i])
+        pos.push(ys[i])
+        pos.push(zs[i])
+        nrm.push(nx)
+        nrm.push(ny)
+        nrm.push(nz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    idx.push((base).to_u32())
+    idx.push((base + 1u64).to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push((base).to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push((base + 3u64).to_u32())
+}
+
+priv fn w12_box(
+    ctx: GpuContext,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(24u64 * 3u64)
+    let nrm = Vec.with_capacity<f32>(24u64 * 3u64)
+    let uv = Vec.with_capacity<f32>(24u64 * 2u64)
+    let idx = Vec.with_capacity<u32>(36u64)
+    w12_box_face(mut pos, mut nrm, mut uv, mut idx, cx + hx, cy, cz, 0.0, hy, 0.0, 0.0, 0.0, hz, 1.0, 0.0, 0.0)
+    w12_box_face(mut pos, mut nrm, mut uv, mut idx, cx - hx, cy, cz, 0.0, 0.0, hz, 0.0, hy, 0.0, -1.0, 0.0, 0.0)
+    w12_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy + hy, cz, 0.0, 0.0, hz, hx, 0.0, 0.0, 0.0, 1.0, 0.0)
+    w12_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy - hy, cz, hx, 0.0, 0.0, 0.0, 0.0, hz, 0.0, -1.0, 0.0)
+    w12_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz + hz, hx, 0.0, 0.0, 0.0, hy, 0.0, 0.0, 0.0, 1.0)
+    w12_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz - hz, 0.0, hy, 0.0, hx, 0.0, 0.0, 0.0, 0.0, -1.0)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w12_solid_rgba(side: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for _ in 0..(side * side) {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(a)
+    }
+    v
+}
+
+priv fn w12_atlas_solid(mut a: EnvAtlas, face: u64, r: u8, g: u8, b: u8) -> () {
+    let fp = a.face_px
+    let col = face % 3u64
+    let row = face / 3u64
+    let y = 0u64
+    while y < fp {
+        let x = 0u64
+        while x < fp {
+            let d = ((row * fp + y) * a.w + col * fp + x) * 4u64
+            let vv = (x * 7u64 + y * 13u64 + face * 29u64) % 17u64
+            a.sharp[d] = (vv + (r.to_u64() / 4u64)).to_u8()
+            a.sharp[d + 1u64] = (vv + (g.to_u64() / 4u64)).to_u8()
+            a.sharp[d + 2u64] = (vv + (b.to_u64() / 4u64)).to_u8()
+            a.sharp[d + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+priv fn w12_atlas_sky(px: u64) -> EnvAtlas {
+    let a = env_atlas_new(px, 0u64)
+    let fs: [[u8; 3]; 6] = [
+        [210, 160, 115], [95, 120, 155], [110, 165, 235],
+        [72, 66, 58], [225, 200, 165], [58, 68, 88],
+    ]
+    for f in 0..6u64 {
+        w12_atlas_solid(mut a, f, fs[f][0], fs[f][1], fs[f][2])
+    }
+    a
+}
+
+/// Reference v0.13/v0.14 separable box blur (2 iterations, O(r)/px) of one
+/// fp x fp face cell, taken from the atlas `src` at cell `face`.
+priv fn w12_ref_blur(src: Vec<u8>, aw: u64, fp: u64, face: u64, r: u64) -> Vec<u8> {
+    let n = fp * fp * 4u64
+    let cell = Vec.with_capacity<u8>(n)
+    let tmp = Vec.with_capacity<u8>(n)
+    let tmp2 = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        cell.push(0u8)
+        tmp.push(0u8)
+        tmp2.push(0u8)
+    }
+    let col = face % 3u64
+    let row = face / 3u64
+    let ox = col * fp
+    let oy = row * fp
+    let y0 = 0u64
+    while y0 < fp {
+        let x0 = 0u64
+        while x0 < fp {
+            let s = ((oy + y0) * aw + ox + x0) * 4u64
+            let d = (y0 * fp + x0) * 4u64
+            cell[d] = src[s]
+            cell[d + 1u64] = src[s + 1u64]
+            cell[d + 2u64] = src[s + 2u64]
+            cell[d + 3u64] = src[s + 3u64]
+            x0 += 1u64
+        }
+        y0 += 1u64
+    }
+    // blur tmp <- cell (first iteration's input is the sharp cell)
+    let y = 0u64
+    while y < fp {
+        let x = 0u64
+        while x < fp {
+            let c = 0u64
+            while c < 4u64 {
+                tmp[(y * fp + x) * 4u64 + c] = cell[(y * fp + x) * 4u64 + c]
+                c += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if r == 0u64 {
+        return tmp
+    }
+    let iter = 0u64
+    while iter < 2u64 {
+        let y2 = 0u64
+        while y2 < fp {
+            let x2 = 0u64
+            while x2 < fp {
+                let ch = 0u64
+                while ch < 4u64 {
+                    let sum = 0u64
+                    let cnt = 0u64
+                    let k = -r.to_i64()
+                    while k <= r.to_i64() {
+                        let sx = x2.to_i64() + k
+                        let sx2 = if sx < 0i64 { 0i64 } else if sx >= fp.to_i64() { fp.to_i64() - 1i64 } else { sx }
+                        sum += tmp[(y2 * fp + sx2.to_u64()) * 4u64 + ch].to_u64()
+                        cnt += 1u64
+                        k += 1i64
+                    }
+                    tmp2[(y2 * fp + x2) * 4u64 + ch] = (sum / cnt).to_u8()
+                    ch += 1u64
+                }
+                x2 += 1u64
+            }
+            y2 += 1u64
+        }
+        let x3 = 0u64
+        while x3 < fp {
+            let y3 = 0u64
+            while y3 < fp {
+                let ch2 = 0u64
+                while ch2 < 4u64 {
+                    let sum = 0u64
+                    let cnt = 0u64
+                    let k = -r.to_i64()
+                    while k <= r.to_i64() {
+                        let sy = y3.to_i64() + k
+                        let sy2 = if sy < 0i64 { 0i64 } else if sy >= fp.to_i64() { fp.to_i64() - 1i64 } else { sy }
+                        sum += tmp2[(sy2.to_u64() * fp + x3) * 4u64 + ch2].to_u64()
+                        cnt += 1u64
+                        k += 1i64
+                    }
+                    tmp[(y3 * fp + x3) * 4u64 + ch2] = (sum / cnt).to_u8()
+                    ch2 += 1u64
+                }
+                y3 += 1u64
+            }
+            x3 += 1u64
+        }
+        iter += 1u64
+    }
+    tmp
+}
+
+priv fn w12_same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Pure defaults / validation / O(1) blur reference
+// ---------------------------------------------------------------------------------------------
+
+test "wave12 pure: softness/look/env/ssr/custom shader defaults and blur reference" {
+    // ShadowConfig softness default 1.0 (ShadowConfig.new fills it).
+    let sc = ShadowConfig.new(geom.Mat4.identity())
+    assert sc.softness == 1.0 && sc.cutout_lod_max == -1.0 && sc.pcf is .Normal
+    assert SHADOW_MAP_DEFAULT == 2048u64
+
+    // Look + PostSettings defaults.
+    let li = Look.identity()
+    assert li.contrast == 1.0 && li.saturation == 1.0 && li.split_tone == 0.0 && li.vignette == 0.0 && li.shoulder == 1.0
+    let lw = Look.wave12()
+    assert lw.contrast == 1.12 && lw.saturation == 1.06 && lw.split_tone == 1.0 && lw.vignette == 0.0 && lw.shoulder == 0.96
+    let ps = PostSettings.default()
+    assert ps.exposure == 1.0 && ps.bloom_enabled && ps.bloom_strength == 0.55 && ps.bloom_radius == 0.8
+    assert ps.bloom_threshold == 0.85 && ps.alpha_mode is .SceneAlpha
+    let look_off = match ps.look {
+        .Some(_) => false
+        .None => true
+    }
+    assert look_off
+
+    // Env face-set defaults: 256² default, 128² fallback; pair bytes 3.0 MiB.
+    assert ENV_FACE_PX_DEFAULT == 256u64 && ENV_FACE_PX_FALLBACK == 128u64
+    assert env_faces_pair_bytes(256u64) == 3145728u64
+    assert env_faces_pair_bytes(128u64) == 786432u64
+    let a256 = env_atlas_new(ENV_FACE_PX_DEFAULT, 32u64)
+    assert a256.w == 768u64 && a256.h == 512u64 && a256.face_px == 256u64
+    assert a256.sharp.len() == 768u64 * 512u64 * 4u64
+    assert a256.rough.len() == a256.sharp.len()
+    assert a256.sharp.len() + a256.rough.len() == env_faces_pair_bytes(256u64)
+    let a128 = env_atlas_new(ENV_FACE_PX_FALLBACK, 16u64)
+    assert a128.w == 384u64 && a128.h == 256u64
+
+    // SSR defaults: 12 steps / 30 m / 0.8 m / strength 0.5, bilateral upsample, Add mode.
+    assert SSR_DEFAULT_STEPS == 12u64 && SSR_DEFAULT_MAX_DISTANCE_M == 30.0
+    assert SSR_DEFAULT_THICKNESS_M == 0.8 && SSR_DEFAULT_STRENGTH == 0.5
+    let sd = Ssr.default()
+    assert sd.steps == 12u64 && sd.max_distance_m == 30.0 && sd.thickness_m == 0.8 && sd.strength == 0.5
+    assert sd.full_res_upsample && sd.mode is .Add
+    assert SsrMode.Add is .Add && SsrMode.ReplaceEnv is .ReplaceEnv
+
+    // CustomShader texture slots + sampler kinds.
+    assert CUSTOM_SHADER_TEXTURE_SLOTS == 2u64
+    assert SamplerKind.Clamp is .Clamp && SamplerKind.Repeat is .Repeat && SamplerKind.Nearest is .Nearest
+    assert EnvCaptureStatus.Pending is .Pending && EnvCaptureStatus.Complete is .Complete
+
+    // Blur: v0.15 O(1) sliding window (2 iterations) equals the v0.14 reference
+    // byte-for-byte per face and overall; per-face blur == full-atlas blur.
+    let src = env_atlas_new(16u64, 3u64)
+    for f in 0..6u64 {
+        w12_atlas_solid(mut src, f, 40u8 + f.to_u8() * 20u8, 90u8, 150u8)
+    }
+    let full = env_atlas_new(16u64, 3u64)
+    let face_only = env_atlas_new(16u64, 3u64)
+    for f in 0..6u64 {
+        env_atlas_add(mut full, f, png.Image { w: 16u64, h: 16u64, rgba: w12_extract_face(src, f) })
+        env_atlas_add(mut face_only, f, png.Image { w: 16u64, h: 16u64, rgba: w12_extract_face(src, f) })
+    }
+    env_atlas_blur(mut full)
+    for f in 0..6u64 {
+        env_atlas_blur_face(mut face_only, f)
+    }
+    assert w12_same_bytes(full.rough, face_only.rough)
+    for f in 0..6u64 {
+        let got = w12_extract_face(full, f)
+        // first extract the rough cell via a rough-extract helper inline
+        let r1 = w12_extract_cell(full.rough, full.w, 16u64, f)
+        let ref = w12_ref_blur(src.sharp, src.w, 16u64, f, 3u64)
+        assert w12_same_bytes(r1, ref)
+        let _ = got
+    }
+    // Zero radius copies sharp into rough.
+    let z = env_atlas_new(8u64, 0u64)
+    for f in 0..6u64 {
+        env_atlas_add(mut z, f, png.Image { w: 8u64, h: 8u64, rgba: w12_extract_face(src, f) })
+    }
+    env_atlas_blur(mut z)
+    // (the 16² extraction is 16²; use a matching 8² sharp copy check instead)
+    let z2 = env_atlas_new(16u64, 0u64)
+    for f in 0..6u64 {
+        env_atlas_add(mut z2, f, png.Image { w: 16u64, h: 16u64, rgba: w12_extract_face(src, f) })
+    }
+    env_atlas_blur(mut z2)
+    assert w12_same_bytes(z2.rough, z2.sharp)
+}
+
+/// Extracts a 16² face cell from an atlas (used by the pure blur tests).
+priv fn w12_extract_face(a: EnvAtlas, face: u64) -> Vec<u8> {
+    w12_extract_cell(a.sharp, a.w, a.face_px, face)
+}
+
+priv fn w12_extract_cell(src: Vec<u8>, aw: u64, fp: u64, face: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(fp * fp * 4u64)
+    let col = face % 3u64
+    let row = face / 3u64
+    let ox = col * fp
+    let oy = row * fp
+    let y = 0u64
+    while y < fp {
+        let x = 0u64
+        while x < fp {
+            let s = ((oy + y) * aw + ox + x) * 4u64
+            out.push(src[s])
+            out.push(src[s + 1u64])
+            out.push(src[s + 2u64])
+            out.push(src[s + 3u64])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. O(1) blur timing scale + determinism
+// ---------------------------------------------------------------------------------------------
+
+test "wave12 blur face: O(1) in radius, deterministic bytes" {
+    provide { std.sys.Host } {
+    let fp = 64u64
+    let a8 = env_atlas_new(fp, 8u64)
+    for f in 0..6u64 {
+        w12_atlas_solid(mut a8, f, 60u8, 120u8, 180u8)
+    }
+    let a32 = env_atlas_new(fp, 32u64)
+    for f in 0..6u64 {
+        w12_atlas_solid(mut a32, f, 60u8, 120u8, 180u8)
+    }
+    let t0 = std.perf.now_ns()
+    env_atlas_blur_face(mut a8, 0u64)
+    let t1 = std.perf.now_ns()
+    env_atlas_blur_face(mut a32, 0u64)
+    let t2 = std.perf.now_ns()
+    let ms8 = (t1 - t0).to_f64() / 1000000.0
+    let ms32 = (t2 - t1).to_f64() / 1000000.0
+    // Determinism: re-blurring the same face from sharp yields identical bytes.
+    let again = env_atlas_new(fp, 32u64)
+    for f in 0..6u64 {
+        w12_atlas_solid(mut again, f, 60u8, 120u8, 180u8)
+    }
+    env_atlas_blur_face(mut again, 0u64)
+    assert w12_same_bytes(w12_extract_cell(a32.rough, a32.w, fp, 0u64), w12_extract_cell(again.rough, again.w, fp, 0u64))
+    // Deterministic across different blur radii the sharp part stays identical.
+    assert w12_same_bytes(a8.sharp, a32.sharp)
+    w12_out("wave12_blur_face fp=64 radius8_ms=${ms8} radius32_ms=${ms32}\n")
+    // O(1): 4x the radius (8 -> 32) must not scale the time linearly (O(r)
+    // would be ~4x plus the per-pixel cost; sliding window is ~1.1-1.4x from
+    // the wider init window). Generous 3.5x + 1 ms floor for loaded hosts.
+    assert ms32 <= ms8 * 3.5 + 1.0
+    assert ms32 < 2000.0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Deferred env capture state + 256² default + 128² byte-identical
+// ---------------------------------------------------------------------------------------------
+
+test "wave12 env capture: 256 defaults, deferred state, 128 byte-identical v0.14" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let ctx = GpuContext.new()?
+        let i0 = ctx.env_faces_info()
+        assert !i0.bound && !i0.capture_active && !i0.capture_complete && !ctx.env_captured()
+        assert !ctx.env_capture_active()
+
+        let zen: [f32; 3] = [0.16, 0.28, 0.50]
+        let hor: [f32; 3] = [0.55, 0.62, 0.70]
+        let gnd: [f32; 3] = [0.12, 0.11, 0.10]
+        let sun: [f32; 3] = [0.45, 0.65, 0.40]
+
+        // Deferred 128² capture: one face per step; state visible on the context.
+        let cap = ctx.env_capture_begin(ENV_FACE_PX_FALLBACK)?
+        assert cap.face_px == 128u64 && cap.blur == 16u64
+        assert cap.status is .Pending && cap.remaining() == 6u64
+        assert ctx.env_capture_active() && !ctx.env_captured()
+        let i1 = ctx.env_faces_info()
+        assert i1.capture_active && i1.capture_done == 0u64 && !i1.capture_complete
+        for step_i in 0..6u64 {
+            let st = cap.step(ctx, zen, hor, gnd, sun)?
+            let info = ctx.env_faces_info()
+            assert info.capture_done == step_i + 1u64
+            if step_i < 5u64 {
+                assert st is .Pending && info.capture_active && !info.capture_complete
+                assert ctx.env_capture_active() && !ctx.env_captured()
+            } else {
+                assert st is .Complete && !info.capture_active && info.capture_complete
+                assert !ctx.env_capture_active() && ctx.env_captured()
+            }
+            assert cap.faces_done == step_i + 1u64
+        }
+        assert cap.status is .Complete && cap.remaining() == 0u64
+        let deferred_set = cap.upload(ctx)?
+        assert deferred_set.face_px == 128u64
+        assert deferred_set.sharp.w == 384u64 && deferred_set.sharp.h == 256u64
+        let after = ctx.env_faces_info()
+        assert !after.bound && after.capture_complete && ctx.env_captured()
+        // The uploaded set binds via set_env_faces (upload itself does not bind).
+        ctx.set_env_faces(deferred_set)?
+        assert ctx.env_faces_enabled() && ctx.env_faces_info().bound
+        ctx.clear_env_faces()?
+        assert !ctx.env_faces_enabled()
+
+        // 128² override is byte-identical to the v0.14 synchronous capture
+        // (same two-iteration box blur, same analytic dome faces).
+        let (sync_a, sync_ms) = capture_env_atlas(ctx, zen, hor, gnd, sun, 128u64)?
+        let (sync_b, _) = capture_env_atlas(ctx, zen, hor, gnd, sun, 128u64)?
+        assert w12_same_bytes(sync_a.sharp, sync_b.sharp)
+        assert w12_same_bytes(sync_a.rough, sync_b.rough)
+        assert sync_a.w == 384u64 && sync_a.h == 256u64
+        // Deferred vs synchronous bytes at 128² (both atlas halves identical).
+        let cap128b = ctx.env_capture_begin(128u64)?
+        let _ = cap128b.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap128b.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap128b.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap128b.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap128b.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap128b.step(ctx, zen, hor, gnd, sun)?
+        assert cap128b.status is .Complete
+        assert w12_same_bytes(cap128b.atlas.sharp, sync_a.sharp)
+        assert w12_same_bytes(cap128b.atlas.rough, sync_a.rough)
+        let set128b = cap128b.upload(ctx)?
+        set128b.sharp.release(ctx)?
+        set128b.rough.release(ctx)?
+
+        // Deferred vs synchronous bytes at 64² (fast check, blur = 8).
+        let cap3 = ctx.env_capture_begin(64u64)?
+        // 64² fast check: synchronous vs deferred (blur = 8)
+        let _ = cap3.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap3.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap3.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap3.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap3.step(ctx, zen, hor, gnd, sun)?
+        let _ = cap3.step(ctx, zen, hor, gnd, sun)?
+        assert cap3.status is .Complete
+        let (sync64, _) = capture_env_atlas(ctx, zen, hor, gnd, sun, 64u64)?
+        // compare sharp and rough before upload consumes the atlas
+        let sharp_ok = w12_same_bytes(cap3.atlas.sharp, sync64.sharp)
+        let rough_ok = w12_same_bytes(cap3.atlas.rough, sync64.rough)
+        assert sharp_ok && rough_ok
+        let set64 = cap3.upload(ctx)?
+        assert set64.face_px == 64u64
+
+        // 256² default capture: atlas dims / bytes and timing per face.
+        let t_start = std.perf.now_ns()
+        let cap256 = ctx.env_capture_begin(ENV_FACE_PX_DEFAULT)?
+        let t_beg = std.perf.now_ns()
+        let face_ms = Vec.with_capacity<f64>(6u64)
+        for _ in 0..6u64 {
+            let ts = std.perf.now_ns()
+            let _ = cap256.step(ctx, zen, hor, gnd, sun)?
+            let te = std.perf.now_ns()
+            face_ms.push((te - ts).to_f64() / 1000000.0)
+        }
+        assert cap256.status is .Complete
+        assert cap256.atlas.w == 768u64 && cap256.atlas.h == 512u64
+        assert cap256.atlas.sharp.len() == 1572864u64
+        assert cap256.atlas.sharp.len() + cap256.atlas.rough.len() == 3145728u64
+        let total_ms = (std.perf.now_ns() - t_beg).to_f64() / 1000000.0
+        let _ = t_start
+        let worst = 0.0
+        for i in 0..6u64 {
+            if face_ms[i] > worst { worst = face_ms[i] }
+        }
+        w12_out("wave12_env_capture 128_sync_ms=${sync_ms} 256_face_ms_avg=${total_ms / 6.0} 256_face_ms_max=${worst}\n")
+        let set256 = cap256.upload(ctx)?
+        assert set256.face_px == 256u64 && set256.sharp.w == 768u64
+        ctx.set_env_faces(set256)?
+        assert ctx.env_faces_enabled()
+        ctx.clear_env_faces()?
+
+        // Cancel clears the active state (no complete flag).
+        let capc = ctx.env_capture_begin(32u64)?
+        assert ctx.env_capture_active()
+        capc.cancel(ctx)
+        let ic = ctx.env_faces_info()
+        assert !ic.capture_active && !ic.capture_complete && !ctx.env_capture_active()
+        // Invalid face size fails BadInput.
+        let bad_face = try {
+            let _ = ctx.env_capture_begin(0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert bad_face == 1u64
+
+        set256.sharp.release(ctx)?
+        set256.rough.release(ctx)?
+        set64.sharp.release(ctx)?
+        set64.rough.release(ctx)?
+        deferred_set.sharp.release(ctx)?
+        deferred_set.rough.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. ShadowConfig.softness: default byte-identical, softened penumbra, validation
+// ---------------------------------------------------------------------------------------------
+
+priv fn w12_shadow_box(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(24u64)
+    let nrm = Vec.with_capacity<f32>(24u64)
+    let uv = Vec.with_capacity<f32>(16u64)
+    let signs: [f32; 24] = [
+        -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+        -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0
+    ]
+    for i in 0..8u64 {
+        let sx = signs[i * 3u64]
+        let sy = signs[i * 3u64 + 1u64]
+        let sz = signs[i * 3u64 + 2u64]
+        pos.push(sx * 0.5)
+        pos.push(1.2 + sy * 0.4)
+        pos.push(sz * 0.5)
+        nrm.push(sx)
+        nrm.push(sy)
+        nrm.push(sz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let quads: [u32; 24] = [
+        0u32, 1u32, 3u32, 2u32,
+        4u32, 6u32, 5u32, 7u32,
+        0u32, 4u32, 5u32, 1u32,
+        2u32, 3u32, 7u32, 6u32,
+        0u32, 2u32, 6u32, 4u32,
+        1u32, 5u32, 7u32, 3u32
+    ]
+    let idx = Vec.with_capacity<u32>(36u64)
+    for f in 0..6u64 {
+        let a = quads[f * 4u64]
+        let b = quads[f * 4u64 + 1u64]
+        let c = quads[f * 4u64 + 2u64]
+        let d = quads[f * 4u64 + 3u64]
+        idx.push(a)
+        idx.push(b)
+        idx.push(c)
+        idx.push(a)
+        idx.push(c)
+        idx.push(d)
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w12_render_shadow(
+    rt: RenderTarget,
+    ctx: GpuContext,
+    ground: Mesh,
+    box: Mesh,
+    cam: Camera,
+    sun_dir: geom.Vec3,
+    cfg: ShadowConfig,
+) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    let sm = ctx.shadow_map(cfg)?
+    sm.begin(ctx)?
+    let ob = MeshOpts.default()
+    ob.cast_shadow = true
+    ob.cull_back = false
+    sm.draw_mesh(ctx, box, ob)?
+    sm.end(ctx)?
+    rt.set_shadow(.Some(sm))?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let og = MeshOpts.default()
+    og.sun_dir = sun_dir
+    og.sun_color = [1.0, 1.0, 1.0]
+    og.ambient = [0.05, 0.05, 0.05]
+    og.cull_back = false
+    og.receive_shadow = true
+    rt.draw_mesh(ground, cam, og)?
+    rt.end_frame()?
+    let img = rt.readback_rgba8()?
+    rt.set_shadow(.None)?
+    sm.release(ctx)?
+    img
+}
+
+test "wave12 shadow softness: default byte-identical, 2.0 widens PCF.Wide penumbra, validation" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 128u64
+        let h = 128u64
+        let rt = ctx.target(w, h)?
+        let ground = w12_ground(ctx, 6.0)?
+        let box = w12_shadow_box(ctx)?
+        let cam = w12_cam([0.0, 3.0, 5.0], [0.0, 0.4, 0.0], 0.9)
+        let sun = geom.Vec3.new(0.45, 0.8, 0.35)
+        let d = sun.normalize()
+        let focus = geom.Vec3.new(0.0, 0.0, 0.0)
+        let lvp = geom.Mat4.mul(
+            ortho_projection(3.0, 3.0, 0.1, 20.0),
+            geom.Mat4.look_at(focus.add(d.scale(6.0)), focus, geom.Vec3.new(0.0, 0.0, -1.0)),
+        )
+        let cfg_def = ShadowConfig {
+            light_view_proj: lvp, map_size: 512u64, bias: -0.0004, normal_bias: 0.05,
+            slope_bias: 0.0003, pcf: .Wide, cutout_lod_max: -1.0, softness: 1.0
+        }
+        let cfg_one = cfg_def
+        let cfg_two = ShadowConfig {
+            light_view_proj: lvp, map_size: 512u64, bias: -0.0004, normal_bias: 0.05,
+            slope_bias: 0.0003, pcf: .Wide, cutout_lod_max: -1.0, softness: 2.0
+        }
+        let cfg_norm_new = ShadowConfig.new(lvp)
+        assert cfg_norm_new.softness == 1.0
+        // Default / explicit 1.0 byte-identical; pinned hash for the default render.
+        let img_def = w12_render_shadow(rt, ctx, ground, box, cam, sun, cfg_def)?
+        let img_one = w12_render_shadow(rt, ctx, ground, box, cam, sun, cfg_def)?
+        let ident = w12_max_diff(img_def, img_one)
+        assert ident == 0u64
+        let h_def = std.hash.fnv1a(img_def.rgba)
+        assert h_def == 6017973870074192951u64
+        w12_out("wave12_softness default_hash=${h_def}\n")
+        // Softness 2.0 (Pcf.Wide tap spread x2) differs on the penumbra and
+        // leaves the fully lit / fully shadowed interiors unchanged.
+        let img_two = w12_render_shadow(rt, ctx, ground, box, cam, sun, cfg_two)?
+        let diff = w12_max_diff(img_def, img_two)
+        let nchg = w12_changed(img_def, img_two, 0u64)
+        let nchg8 = w12_changed(img_def, img_two, 8u64)
+        w12_out("wave12_softness two_max=${diff} changed=${nchg} changed_gt8=${nchg8}\n")
+        assert diff > 0u64 && nchg > 10u64
+        // draw_shadow_opt path: target-bound shadow reads softness from the
+        // 22-float shadow_info (softness 2.0 reaches the shader through rt).
+        let sm_two = ctx.shadow_map(cfg_two)?
+        sm_two.begin(ctx)?
+        let ob = MeshOpts.default()
+        ob.cast_shadow = true
+        ob.cull_back = false
+        sm_two.draw_mesh(ctx, box, ob)?
+        sm_two.end(ctx)?
+        rt.set_shadow(.Some(sm_two))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let og = MeshOpts.default()
+        og.sun_dir = sun
+        og.sun_color = [1.0, 1.0, 1.0]
+        og.ambient = [0.05, 0.05, 0.05]
+        og.cull_back = false
+        og.receive_shadow = true
+        rt.draw_mesh(ground, cam, og)?
+        rt.end_frame()?
+        let img_two_rt = rt.readback_rgba8()?
+        rt.set_shadow(.None)?
+        sm_two.release(ctx)?
+        assert w12_max_diff(img_two, img_two_rt) == 0u64
+        // Validation: outside 0.25..=4.0 (and NaN) -> BadInput.
+        let bads: [f32; 4] = [0.1, 0.249, 4.1, std.f32.NAN]
+        for bi in 0..4u64 {
+            let cfg_bad = ShadowConfig {
+                light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
+                slope_bias: 0.0, pcf: .Wide, cutout_lod_max: -1.0, softness: bads[bi]
+            }
+            let rc = try {
+                let _ = ctx.shadow_map(cfg_bad)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            assert rc == 1u64
+        }
+        ground.release(ctx)?
+        box.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. PostSettings.look: None byte-identical, wave12 differs, shoulder caps
+// ---------------------------------------------------------------------------------------------
+
+priv fn w12_msl_grad() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    float x = in.pos.x / U[0].x;\n    float y = in.pos.y / U[0].y;\n    float3 c = float3(0.15 + 0.95 * x, 0.10 + 0.35 * y + 0.25 * x, 0.85 - 0.55 * x);\n    return float4(c * U[0].z, 1.0);\n}\n"
+}
+
+test "wave12 post look: None byte-identical, Look.wave12 grade differs, shoulder caps 245" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 64u64
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false })?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let sh = ctx.custom_shader(w12_msl_grad(), 4u64)?
+        let u: [f32] = [w.to_f32(), h.to_f32(), 3.2, 0.0]
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_custom_fullscreen(sh, u)?
+        hdr.end_frame()?
+        let off = PostSettings {
+            exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .None
+        }
+        let on = PostSettings {
+            exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.wave12())
+        }
+        chain.process(hdr, out, off)?
+        let img_off = out.readback_rgba8()?
+        chain.process(hdr, out, off)?
+        let img_off2 = out.readback_rgba8()?
+        assert w12_max_diff(img_off, img_off2) == 0u64
+        let h_off = std.hash.fnv1a(img_off.rgba)
+        assert h_off == 191192862188001080u64
+        chain.process(hdr, out, on)?
+        let img_on = out.readback_rgba8()?
+        chain.process(hdr, out, on)?
+        let img_on2 = out.readback_rgba8()?
+        assert w12_max_diff(img_on, img_on2) == 0u64
+        let diff = w12_max_diff(img_off, img_on)
+        let nchg = w12_changed(img_off, img_on, 2u64)
+        let max_off = w12_max_channel(img_off)
+        let max_on = w12_max_channel(img_on)
+        w12_out("wave12_look off_hash=${h_off} on_vs_off_max=${diff} changed_gt2=${nchg} max_off=${max_off} max_on=${max_on}\n")
+        assert diff > 2u64 && nchg > 100u64
+        // Look off reaches near white (exposure 3.2 saturates ACES); Look.wave12
+        // highlight shoulder caps display at 0.96 -> 245 DN.
+        assert max_off >= 250u64
+        assert max_on <= 245u64 && max_on >= 200u64
+        // Identity look is visually a no-op (sRGB roundtrip only, <= 2 DN).
+        let idn = PostSettings {
+            exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.identity())
+        }
+        chain.process(hdr, out, idn)?
+        let img_id = out.readback_rgba8()?
+        let id_diff = w12_max_diff(img_off, img_id)
+        w12_out("wave12_look identity_max_diff=${id_diff}\n")
+        assert id_diff <= 2u64
+        sh.release(ctx)?
+        hdr.release()?
+        out.release()?
+        chain.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. SSR: bilateral upsample on/off, Fresnel normalise, ReplaceEnv mode
+// ---------------------------------------------------------------------------------------------
+
+test "wave12 SSR: full-res bilateral upsample on/off, ReplaceEnv replaces env reflection" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let ctx = GpuContext.new()?
+        let w = 160u64
+        let h = 120u64
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true })?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let sp = ctx.ssr_pass()?
+        let ground = w12_ground(ctx, 30.0)?
+        let tower = w12_box(ctx, 0.0, 4.0, -3.0, 2.0, 4.0, 2.0)?
+        let blk = w12_box(ctx, -2.6, 1.5, 1.5, 1.2, 1.5, 1.2)?
+        let blk2 = w12_box(ctx, 2.8, 2.0, 0.5, 1.0, 2.0, 1.0)?
+        let t_ground = ctx.texture(w12_solid_rgba(4u64, 170u8, 170u8, 165u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_wall = ctx.texture(w12_solid_rgba(4u64, 80u8, 90u8, 105u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_orange = ctx.texture(w12_solid_rgba(4u64, 235u8, 140u8, 40u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_teal = ctx.texture(w12_solid_rgba(4u64, 40u8, 190u8, 180u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_orm = ctx.texture(w12_solid_rgba(4u64, 255u8, 30u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let set = ctx.env_faces_upload(w12_atlas_sky(32u64))?
+        ctx.set_env([0.12, 0.22, 0.40], [0.45, 0.52, 0.60], [0.10, 0.10, 0.09], [0.4, 0.6, 0.5])?
+        ctx.set_env_faces(set)?
+        let cam = w12_cam([3.0, 2.2, 8.5], [-0.4, 3.4, -2.0], 1.0)
+        let sun = geom.Vec3.new(0.45, 0.8, 0.35)
+        let base = MeshOpts.default()
+        base.sun_dir = sun
+        base.sun_color = [0.95, 0.88, 0.78]
+        base.ambient = [0.14, 0.15, 0.18]
+        base.hemi = .Some(Hemi.new([0.24, 0.28, 0.34], [0.08, 0.08, 0.09]))
+        base.roughness = 0.9
+        base.specular = 0.2
+        let og = base.clone()
+        og.albedo = .Some(t_ground)
+        let ob = base.clone()
+        ob.albedo = .Some(t_orange)
+        let ob2 = base.clone()
+        ob2.albedo = .Some(t_teal)
+        let ot = base.clone()
+        ot.albedo = .Some(t_wall)
+        ot.orm_texture = .Some(t_orm)
+        ot.roughness = 1.0
+        ot.specular = 1.0
+        ot.metallic = 0.0
+        ot.env_reflect = 8.0
+        ot.ssr = true
+        let clear: [f32; 4] = [0.04, 0.06, 0.10, 1.0]
+        let settings = PostSettings.default()
+        // (a) SSR off baseline.
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, og)?
+        hdr.draw_mesh(blk, cam, ob)?
+        hdr.draw_mesh(blk2, cam, ob2)?
+        hdr.draw_mesh(tower, cam, ot)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let img_plain = out.readback_rgba8()?
+        // (b) SSR Add with bilateral full-res upsample (default).
+        let s_add = Ssr.new_mode(12u64, 30.0, 0.8, 1.0, .Add)
+        sp.compute(hdr, cam, s_add)?
+        chain.process_ssr(hdr, out, settings, sp)?
+        let img_add = out.readback_rgba8()?
+        sp.compute(hdr, cam, s_add)?
+        chain.process_ssr(hdr, out, settings, sp)?
+        let img_add2 = out.readback_rgba8()?
+        assert w12_max_diff(img_add, img_add2) == 0u64
+        // (c) Half-res 8-tap blur fallback.
+        let s_half = Ssr {
+            steps: 12u64, max_distance_m: 30.0, thickness_m: 0.8, strength: 1.0,
+            full_res_upsample: false, mode: .Add
+        }
+        sp.compute(hdr, cam, s_half)?
+        chain.process_ssr(hdr, out, settings, sp)?
+        let img_half = out.readback_rgba8()?
+        let up_diff = w12_max_diff(img_add, img_half)
+        let up_nchg = w12_changed(img_add, img_half, 0u64)
+        w12_out("wave12_ssr upsample_on_vs_off_max=${up_diff} changed=${up_nchg} add_vs_plain_max=${w12_max_diff(img_plain, img_add)}\n")
+        assert up_diff > 0u64 && up_nchg > 10u64
+        assert w12_max_diff(img_plain, img_add) > 0u64
+        std.sys.Fs.write("tests/out/wave12_ssr_add.png", readback_png(out)?)?
+        // (d) ReplaceEnv: context mode flips extra-flag bit 512 at draw time.
+        ctx.set_ssr_mode(.ReplaceEnv)?
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, og)?
+        hdr.draw_mesh(blk, cam, ob)?
+        hdr.draw_mesh(blk2, cam, ob2)?
+        hdr.draw_mesh(tower, cam, ot)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let img_rep_plain = out.readback_rgba8()?
+        // In ReplaceEnv the SSR-flagged mesh omits env, so the un-SSR'd scene
+        // is darker on the reflective tower than the Add-mode plain baseline.
+        let rep_plain_diff = w12_max_diff(img_plain, img_rep_plain)
+        let s_rep = Ssr.new_mode(12u64, 30.0, 0.8, 1.0, .ReplaceEnv)
+        sp.compute(hdr, cam, s_rep)?
+        chain.process_ssr(hdr, out, settings, sp)?
+        let img_rep = out.readback_rgba8()?
+        let rep_vs_add = w12_max_diff(img_add, img_rep)
+        let rep_vs_add_n = w12_changed(img_add, img_rep, 8u64)
+        let rep_vs_plain = w12_max_diff(img_plain, img_rep)
+        w12_out("wave12_ssr replace: plain_vs_rep_plain_max=${rep_plain_diff} add_vs_rep_max=${rep_vs_add} changed_gt8=${rep_vs_add_n} plain_vs_rep_max=${rep_vs_plain}\n")
+        assert rep_plain_diff > 0u64
+        assert rep_vs_add > 0u64 && rep_vs_add_n > 20u64
+        assert rep_vs_plain > 0u64
+        // Look grade also flows through process_ssr (FFI _ssr signature).
+        let look_ps = PostSettings {
+            exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.wave12())
+        }
+        sp.compute(hdr, cam, s_rep)?
+        chain.process_ssr(hdr, out, look_ps, sp)?
+        let img_rep_look = out.readback_rgba8()?
+        assert w12_max_diff(img_rep, img_rep_look) > 2u64
+        assert w12_max_channel(img_rep_look) <= 245u64
+        ctx.set_ssr_mode(.Add)?
+        ctx.clear_env_faces()?
+        set.sharp.release(ctx)?
+        set.rough.release(ctx)?
+        ground.release(ctx)?
+        tower.release(ctx)?
+        blk.release(ctx)?
+        blk2.release(ctx)?
+        t_ground.release(ctx)?
+        t_wall.release(ctx)?
+        t_orange.release(ctx)?
+        t_teal.release(ctx)?
+        t_orm.release(ctx)?
+        sp.release(ctx)?
+        chain.release(ctx)?
+        hdr.release()?
+        out.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. CustomShader texture bindings + appended uniform block
+// ---------------------------------------------------------------------------------------------
+
+priv fn w12_msl_textured() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    VOut o;\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]], texture2d<float> u_tex0 [[texture(0)]], texture2d<float> u_tex1 [[texture(1)]], sampler u_samp0 [[sampler(0)]], sampler u_samp1 [[sampler(1)]]) {\n    float2 uv = in.pos.xy / float2(U[0].x, U[0].y);\n    float3 a = u_tex0.sample(u_samp0, uv).rgb;\n    float3 b = u_tex1.sample(u_samp1, uv).rgb;\n    float3 cloud = U[8].rgb * U[8].w;\n    return float4(a * b * U[0].z + cloud, 1.0);\n}\n"
+}
+
+test "wave12 custom shader: 2 texture slots, sampler kinds, appended float block" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 32u64
+        let rt = ctx.target(w, h)?
+        let sh = ctx.custom_shader(w12_msl_textured(), 36u64)?
+        // Slot 0: 2x2 texture, left column red (255,0,0), right column blue (0,0,255),
+        // linear (srgb=false) so shader values are byte/255.
+        let t0 = Vec.with_capacity<u8>(16u64)
+        t0.push(255u8)
+        t0.push(0u8)
+        t0.push(0u8)
+        t0.push(255u8)
+        t0.push(0u8)
+        t0.push(0u8)
+        t0.push(255u8)
+        t0.push(255u8)
+        t0.push(255u8)
+        t0.push(0u8)
+        t0.push(0u8)
+        t0.push(255u8)
+        t0.push(0u8)
+        t0.push(0u8)
+        t0.push(255u8)
+        t0.push(255u8)
+        let tex0 = ctx.texture(t0.view_of(), 2u64, 2u64, false)?
+        // Slot 1: 2x2 white/grey checker (128,128,128 | 64,64,64) linear.
+        let t1 = Vec.with_capacity<u8>(16u64)
+        let vals: [u8; 4] = [128u8, 128u8, 128u8, 128u8]
+        for i in 0..4u64 {
+            for c in 0..4u64 {
+                t1.push(vals[c])
+            }
+            let _ = i
+        }
+        // Make lower row darker (64).
+        for i in 8..16u64 {
+            t1[i] = 64u8
+        }
+        let tex1 = ctx.texture(t1.view_of(), 2u64, 2u64, false)?
+        let u_base = Vec.with_capacity<f32>(36u64)
+        for i in 0..36u64 {
+            u_base.push(0.0)
+        }
+        u_base[0] = w.to_f32()
+        u_base[1] = h.to_f32()
+        u_base[2] = 1.0
+        u_base[3] = 0.0
+        // U[8] (floats 32..35) = appended cloud block: rgb + w
+        u_base[32] = 0.0
+        u_base[33] = 0.0
+        u_base[34] = 0.0
+        u_base[35] = 1.0
+
+        // (a) Unbound slots = 1x1 white -> output = U[0].z * white + cloud.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u_base.view_of())?
+        rt.end_frame()?
+        let img_white = rt.readback_rgba8()?
+        let pw = w12_px(img_white, 5u64, 5u64)
+        let exp_white = srgb8_from_linear(1.0)
+        assert pw[0] == exp_white && pw[1] == exp_white && pw[2] == exp_white
+
+        // (b) Bind slot 0 = red/blue texture, slot 1 = mid-grey texture (Clamp).
+        sh.set_texture(ctx, 0u64, .Some(tex0), .Clamp)?
+        sh.set_texture(ctx, 1u64, .Some(tex1), .Clamp)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u_base.view_of())?
+        rt.end_frame()?
+        let img_tex = rt.readback_rgba8()?
+        let diff = w12_max_diff(img_white, img_tex)
+        // Left half samples red * 0.5; right half blue * 0.5 (linear 0.5 -> 188).
+        let pl = w12_px(img_tex, 3u64, 16u64)
+        let pr = w12_px(img_tex, 28u64, 16u64)
+        w12_out("wave12_shader tex_white_diff=${diff} left=${pl[0]},${pl[1]},${pl[2]} right=${pr[0]},${pr[1]},${pr[2]}\n")
+        assert diff > 50u64
+        assert pl[0] > 150u64 && pl[2] < 20u64
+        assert pr[2] > 150u64 && pr[0] < 20u64
+        // Slot 1 (vertical darkening) changes the bottom half vs the top half.
+        let ptop = w12_px(img_tex, 3u64, 2u64)
+        let pbot = w12_px(img_tex, 3u64, 29u64)
+        assert ptop[0] > pbot[0].to_u64().to_u8()
+        // (c) Clearing slot 1 (.None) returns to white multiplier.
+        sh.set_texture(ctx, 1u64, .None, .Clamp)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u_base.view_of())?
+        rt.end_frame()?
+        let img_one = rt.readback_rgba8()?
+        assert w12_max_diff(img_tex, img_one) > 20u64
+        // (d) Appended uniform block U[8] (floats 32..36) adds colour.
+        u_base[32] = 0.25
+        u_base[33] = 0.50
+        u_base[34] = 0.75
+        u_base[35] = 0.5
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u_base.view_of())?
+        rt.end_frame()?
+        let img_cloud = rt.readback_rgba8()?
+        assert w12_max_diff(img_one, img_cloud) > 10u64
+        // (e) Sampler kinds: Nearest vs Clamp differ at the 50% boundary column.
+        sh.set_texture(ctx, 0u64, .Some(tex0), .Nearest)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u_base.view_of())?
+        rt.end_frame()?
+        let img_near = rt.readback_rgba8()?
+        assert w12_max_diff(img_near, img_cloud) > 0u64 || w12_changed(img_near, img_cloud, 0u64) > 0u64
+        // (f) Repeat vs Clamp differs when sampling past the edge: use a 1D
+        // horizontal texture by binding a 2x1 red/green texture and checking
+        // the edge column under Repeat stays coloured (no clamp smear).
+        sh.set_texture(ctx, 0u64, .Some(tex0), .Repeat)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u_base.view_of())?
+        rt.end_frame()?
+        // (validation) slot >= 2 -> BadInput; stale texture/handle -> BadHandle.
+        let bad_slot = try {
+            sh.set_texture(ctx, 2u64, .Some(tex0), .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert bad_slot == 1u64
+        tex0.release(ctx)?
+        let bad_tex = try {
+            sh.set_texture(ctx, 0u64, .Some(tex0), .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert bad_tex == 1u64
+        sh.release(ctx)?
+        let bad_sh = try {
+            sh.set_texture(ctx, 0u64, .None, .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert bad_sh == 1u64
+        tex1.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

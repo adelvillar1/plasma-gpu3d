@@ -29,6 +29,23 @@
 /// pixel centre in window coordinates (origin top-left, y down). Compiles with
 /// `MTLMathModeSafe` and fast math off; compile once, never per frame (cold
 /// ~39 ms, warm ~0.2–1.1 ms on the M4).
+///
+/// **v0.15.0 — texture bindings (up to 2 slots):** a custom shader may declare
+/// `texture2d<float> u_tex0 [[texture(0)]]` / `u_tex1 [[texture(1)]]` and
+/// `sampler u_samp0 [[sampler(0)]]` / `u_samp1 [[sampler(1)]]`. Bind a slot
+/// with `CustomShader.set_texture(ctx, slot, tex, sampler)` (slot 0 or 1,
+/// `SamplerKind.Clamp` linear clamp / `.Repeat` linear repeat / `.Nearest`
+/// nearest clamp; `.None` clears a slot). An unbound slot is a 1×1 white
+/// texture with a linear clamp sampler, so a shader sampling an unbound slot
+/// stays deterministic. These are the custom fullscreen pipeline's own
+/// texture/sampler slots — independent of the lit-mesh pipeline's table
+/// (mesh textures 0..9 / samplers 0..7, README); no new pipeline variant.
+///
+/// **v0.15.0 — appended uniform block:** the uniform block is one float4
+/// array, so a dome/cloud shader extends the existing 32-float dome layout by
+/// simply declaring a larger `uniform_floats` (e.g. `56` = 32 existing floats
+/// `U[0..8]` unchanged + 24 appended floats `U[8..14]` for `u_cloud_*`
+/// params). Existing 32-float sources and their `U[i]` indices stay valid.
 namespace gpu3d
 
 /// Maximum number of uniform floats accepted by `GpuContext.custom_shader`
@@ -36,6 +53,19 @@ namespace gpu3d
 pub const CUSTOM_SHADER_MAX_UNIFORM_FLOATS: u64 = 128
 /// Capacity of the diagnostic message buffer (bytes) used for typed shader errors.
 pub const CUSTOM_SHADER_MESSAGE_BYTES: u64 = 2048
+/// Number of optional texture slots a custom shader can bind (v0.15.0):
+/// `texture(0)` and `texture(1)` of the fragment stage.
+pub const CUSTOM_SHADER_TEXTURE_SLOTS: u64 = 2
+/// Sampler kind for a custom-shader texture slot (v0.15.0).
+@derive(Copy, Eq, Show)
+pub enum SamplerKind {
+    /// Linear filtering, clamp to edge (context linear sampler).
+    Clamp
+    /// Linear filtering, repeat wrap (context repeat sampler).
+    Repeat
+    /// Nearest filtering, clamp to edge (context shadow/nearest sampler).
+    Nearest
+}
 
 /// A compiled runtime MSL custom fullscreen shader owned by a `GpuContext`
 /// (v0.7.0). Draw with `RenderTarget.draw_custom_fullscreen`, release with
@@ -108,6 +138,37 @@ pub fn GpuContext.custom_shader(
 /// `.BadHandle` on a second release or a foreign handle.
 pub fn CustomShader.release(shader: CustomShader, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
     let rc = GpuMetal.gpu3d_custom_free(ctx.handle, shader.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Binds (or clears with `.None`) one optional texture slot of a custom shader
+/// (v0.15.0): slot 0 → `texture(0)`/`sampler(0)`, slot 1 → `texture(1)`/
+/// `sampler(1)` of the fragment stage. Unbound slots draw as a 1×1 white
+/// texture with a linear clamp sampler. The texture must stay alive (not
+/// released) while bound. Fails `.BadInput` for `slot >= CUSTOM_SHADER_TEXTURE_SLOTS`,
+/// `.BadHandle` for a stale shader or foreign/stale texture.
+pub fn CustomShader.set_texture(
+    shader: CustomShader,
+    ctx: GpuContext,
+    slot: u64,
+    tex: Option<Texture>,
+    sampler: SamplerKind,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if slot >= CUSTOM_SHADER_TEXTURE_SLOTS {
+        fail .BadInput
+    }
+    let tid: u64 = match tex {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let kind: u64 = match sampler {
+        .Clamp => 0u64
+        .Repeat => 1u64
+        .Nearest => 2u64
+    }
+    let rc = GpuMetal.gpu3d_custom_set_texture(ctx.handle, shader.id, slot, tid, kind)
     if rc < 0i64 {
         fail map_error(rc)
     }

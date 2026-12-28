@@ -704,8 +704,8 @@ priv fn draw_shadow_opt(rt: RenderTarget, opts: MeshOpts) -> Option<ShadowConfig
     if !opts.receive_shadow {
         return .None
     }
-    let info = Vec.with_capacity<f32>(21u64)
-    for _ in 0..21u64 {
+    let info = Vec.with_capacity<f32>(22u64)
+    for _ in 0..22u64 {
         info.push(0.0)
     }
     let src = GpuMetal.gpu3d_target_shadow_info(rt.ctx.handle, rt.id, mut info)
@@ -722,7 +722,8 @@ priv fn draw_shadow_opt(rt: RenderTarget, opts: MeshOpts) -> Option<ShadowConfig
             normal_bias: info[17],
             slope_bias: info[19],
             pcf: if info[20] > 0.5 { .Wide } else { .Normal },
-            cutout_lod_max: -1.0
+            cutout_lod_max: -1.0,
+            softness: if info[21] >= 0.25 { info[21] } else { 1.0 }
         })
     } else {
         .None
@@ -754,7 +755,7 @@ priv fn mesh_uniforms_for(
     let env = rt.ctx.env()
     let time_s = rt.ctx.time()
     let cam_pos: [f32; 3] = [cam.eye.x.to_f32(), cam.eye.y.to_f32(), cam.eye.z.to_f32()]
-    mesh_uniform_floats(
+    let uniforms = mesh_uniform_floats(
         opts.model,
         view,
         vp,
@@ -775,6 +776,13 @@ priv fn mesh_uniforms_for(
         instanced,
         time_s,
     )
+    // v0.15.0: SSR ReplaceEnv mode routes the env term through the SSR pass —
+    // set extra-flag bit 512 (lane 155 = mat_params5.w) on SSR-flagged draws
+    // while the context-wide mode is ReplaceEnv.
+    if opts.ssr && GpuMetal.gpu3d_ctx_ssr_replace(rt.ctx.handle) == 1i64 {
+        uniforms[155] = uniforms[155] + 512.0
+    }
+    uniforms
 }
 
 /// Draws an indexed triangle mesh with the gpu3d lit-mesh material (v0.12.0 =

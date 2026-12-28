@@ -5,7 +5,7 @@
 //       golden (bridge capture tests), ui (.Blood; external-texture bridge).
 Package {
     name: "gpu3d"
-    version: "0.14.0"
+    version: "0.15.0"
     entry: "gpu3d.main"
     deps: [
         Dep { name: "geom" },

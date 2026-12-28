@@ -36,12 +36,49 @@ pub const POST_DEFAULT_BLOOM_THRESHOLD: f32 = 0.85
 /// Halo-dilate alpha gain `k` (v0.7.0 defines `k = 1.0`).
 pub const POST_HALO_ALPHA_K: f32 = 1.0
 
+/// Post-ACES display-space grade (v0.15.0). Applied after ACES + saturate in
+/// the composite fragment: contrast is an S-curve about display mid-grey
+/// (`0.5`, shadow-protected by `smoothstep(0.08, 0.35, luma)`), saturation a
+/// Rec.709 luma mix, split-tone a warm-highlight / cool-shadow shift of
+/// `±split_tone * 0.02` in R/B, vignette a radial corner falloff
+/// (`1 - 0.30 * vignette * |uv - 0.5|²`) and shoulder a display-value ceiling
+/// (`min(srgb, shoulder)`, `1.0` = off). Values are display-space (sRGB-encoded)
+/// and converted back to linear before the hardware sRGB encode.
+/// `PostSettings.look = .None` skips the block entirely (byte-identical v0.14
+/// output).
+@derive(Copy)
+pub struct Look {
+    /// Contrast S-curve strength about 0.5 (1.0 = off; 1.12 = mild).
+    pub contrast: f32
+    /// Saturation around Rec.709 luma (1.0 = off; 1.06 = mild).
+    pub saturation: f32
+    /// Split-tone: shadows cool / highlights warm by ±(0.02 * split_tone) in
+    /// R/B (0 = off; 1.0 = ±2 %).
+    pub split_tone: f32
+    /// Radial vignette amount (0 = off; 1.0 ≈ 15 % corner darkening).
+    pub vignette: f32
+    /// Highlight shoulder ceiling in display value (0.96 = 245 DN; 1.0 = off).
+    pub shoulder: f32
+}
+
+/// Identity look: contrast 1.0, saturation 1.0, split-tone 0, vignette 0,
+/// shoulder 1.0 (no-op).
+pub fn Look.identity() -> Look {
+    Look { contrast: 1.0, saturation: 1.0, split_tone: 0.0, vignette: 0.0, shoulder: 1.0 }
+}
+
+/// Nominal Wave 12 grade: contrast 1.12, saturation 1.06, split-tone 1.0
+/// (±2 %), vignette 0 (off), shoulder 0.96 (245 DN ceiling).
+pub fn Look.wave12() -> Look {
+    Look { contrast: 1.12, saturation: 1.06, split_tone: 1.0, vignette: 0.0, shoulder: 0.96 }
+}
+
 /// Settings for `PostChain.process` (v0.7.0).
 ///
 /// `PostSettings.new()`, `PostSettings.default()` and
 /// `PostSettings.web_defaults()` all return the web-parity defaults: exposure
 /// 1.0, bloom enabled, strength 0.55, radius 0.8, threshold 0.85, alpha
-/// `SceneAlpha`.
+/// `SceneAlpha`, `look = .None`.
 @derive(Copy)
 pub struct PostSettings {
     /// Exposure multiplier applied before ACES as `exposure / 0.6`.
@@ -61,10 +98,13 @@ pub struct PostSettings {
     pub bloom_threshold: f32
     /// Output alpha policy (`SceneAlpha` or `HaloDilate`).
     pub alpha_mode: AlphaMode
+    /// Optional post-ACES display grade (v0.15.0). `.None` = exact v0.14
+    /// three-r160 parity output.
+    pub look: Option<Look>
 }
 
 /// Web-parity post settings: exposure 1.0, bloom on (strength 0.55, radius 0.8,
-/// threshold 0.85), `AlphaMode.SceneAlpha`.
+/// threshold 0.85), `AlphaMode.SceneAlpha`, `look: .None`.
 pub fn PostSettings.new() -> PostSettings {
     PostSettings {
         exposure: POST_DEFAULT_EXPOSURE,
@@ -72,7 +112,8 @@ pub fn PostSettings.new() -> PostSettings {
         bloom_strength: POST_DEFAULT_BLOOM_STRENGTH,
         bloom_radius: POST_DEFAULT_BLOOM_RADIUS,
         bloom_threshold: POST_DEFAULT_BLOOM_THRESHOLD,
-        alpha_mode: .SceneAlpha
+        alpha_mode: .SceneAlpha,
+        look: .None
     }
 }
 
@@ -156,6 +197,14 @@ pub fn PostChain.process(
         .SceneAlpha => 0u64
         .HaloDilate => 1u64
     }
+    let look_on: u64 = match settings.look {
+        .Some(_) => 1u64
+        .None => 0u64
+    }
+    let lk = match settings.look {
+        .Some(l) => l
+        .None => Look.identity()
+    }
     let rc = GpuMetal.gpu3d_post_process(
         hdr.ctx.handle,
         chain.id,
@@ -167,6 +216,12 @@ pub fn PostChain.process(
         settings.bloom_threshold,
         bloom,
         halo,
+        look_on,
+        lk.contrast,
+        lk.saturation,
+        lk.split_tone,
+        lk.vignette,
+        lk.shoulder,
     )
     if rc < 0i64 {
         fail map_error(rc)
@@ -174,8 +229,8 @@ pub fn PostChain.process(
 }
 
 /// v0.14.0: post-process with an SSR scene-post result added to the scene
-/// colour before exposure/ACES (half-res blurred reflection delta). `hdr` must
-/// be the target the `SsrPass.compute` ran on (same size).
+/// colour before exposure/ACES (blurred reflection delta). `hdr` must be the
+/// target the `SsrPass.compute` ran on (same size).
 pub fn PostChain.process_ssr(
     chain: PostChain,
     hdr: RenderTarget,
@@ -197,6 +252,14 @@ pub fn PostChain.process_ssr(
         .SceneAlpha => 0u64
         .HaloDilate => 1u64
     }
+    let look_on: u64 = match settings.look {
+        .Some(_) => 1u64
+        .None => 0u64
+    }
+    let lk = match settings.look {
+        .Some(l) => l
+        .None => Look.identity()
+    }
     let rc = GpuMetal.gpu3d_post_process_ssr(
         hdr.ctx.handle,
         chain.id,
@@ -208,6 +271,12 @@ pub fn PostChain.process_ssr(
         settings.bloom_threshold,
         bloom,
         halo,
+        look_on,
+        lk.contrast,
+        lk.saturation,
+        lk.split_tone,
+        lk.vignette,
+        lk.shoulder,
         ssr.id,
     )
     if rc < 0i64 {

@@ -88,115 +88,154 @@ fn env_atlas_copy_rough(mut a: EnvAtlas) -> () {
     }
 }
 
-/// Separable box blur of every face cell (radius `a.blur`, two iterations,
-/// clamp at each cell's edges) from `sharp` into `rough`. A zero radius copies
-/// the sharp faces unchanged.
-pub fn env_atlas_blur(mut a: EnvAtlas) -> () {
-    env_atlas_copy_rough(mut a)
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Separable box blur of a single face cell (radius `a.blur`, **two**
+/// iterations, clamp at each cell's edges) from `sharp` into `rough`. Copies
+/// sharp → rough for that cell first, so a zero radius is just the copy.
+///
+/// v0.15.0: sliding-window sums make the blur **O(1) per pixel in the radius**
+/// (the v0.13/v0.14 loop was O(radius)/px: 118–132 ms for the whole 128² atlas
+/// at radius 16; one 256² face at radius 32 is ≈ 8–10 ms for both iterations).
+/// Two iterations reproduce the v0.14 blur bytes exactly, so a 128² override
+/// (`ENV_FACE_PX_FALLBACK`) is byte-identical to v0.14. Use it right after
+/// each face capture (`env_atlas_add`) to spread the CPU cost across the six
+/// capture frames.
+pub fn env_atlas_blur_face(mut a: EnvAtlas, face: u64) -> () {
+    if face >= ENV_FACE_COUNT {
+        return
+    }
     let r = a.blur
+    let fp = a.face_px
+    let col = face % 3u64
+    let row = face / 3u64
+    let ox = col * fp
+    let oy = row * fp
+    // copy sharp cell -> rough cell (all a zero radius does)
+    let yc = 0u64
+    while yc < fp {
+        let xc = 0u64
+        while xc < fp {
+            let sc = ((oy + yc) * a.w + ox + xc) * 4u64
+            a.rough[sc] = a.sharp[sc]
+            a.rough[sc + 1u64] = a.sharp[sc + 1u64]
+            a.rough[sc + 2u64] = a.sharp[sc + 2u64]
+            a.rough[sc + 3u64] = a.sharp[sc + 3u64]
+            xc += 1u64
+        }
+        yc += 1u64
+    }
     if r == 0u64 {
         return
     }
-    let fp = a.face_px
     let pn = fp * fp * 4u64
     let tmp = Vec.with_capacity<u8>(pn)
-    let tmp2 = Vec.with_capacity<u8>(pn)
+    let mid = Vec.with_capacity<u8>(pn)
     let i0 = 0u64
     while i0 < pn {
         tmp.push(0u8)
-        tmp2.push(0u8)
+        mid.push(0u8)
         i0 += 1u64
     }
+    let ri = r.to_i64()
+    let fpi = fp.to_i64()
+    let wsum = 2u64 * r + 1u64
+    // extract cell into tmp
+    let y = 0u64
+    while y < fp {
+        let x = 0u64
+        while x < fp {
+            let s0 = ((oy + y) * a.w + ox + x) * 4u64
+            let d0 = (y * fp + x) * 4u64
+            tmp[d0] = a.rough[s0]
+            tmp[d0 + 1u64] = a.rough[s0 + 1u64]
+            tmp[d0 + 2u64] = a.rough[s0 + 2u64]
+            tmp[d0 + 3u64] = a.rough[s0 + 3u64]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let iter = 0u64
+    while iter < 2u64 {
+        // horizontal pass: tmp -> mid (sliding window, clamped edges)
+        let y2 = 0i64
+        while y2 < fpi {
+            let ch = 0u64
+            while ch < 4u64 {
+                let sum = 0u64
+                let k = -ri
+                while k <= ri {
+                    let sx = clamp_i64(k, 0i64, fpi - 1i64)
+                    sum += tmp[(y2 * fpi + sx).to_u64() * 4u64 + ch].to_u64()
+                    k += 1i64
+                }
+                let x2 = 0i64
+                while x2 < fpi {
+                    mid[(y2 * fpi + x2).to_u64() * 4u64 + ch] = (sum / wsum).to_u8()
+                    let xold = clamp_i64(x2 - ri, 0i64, fpi - 1i64)
+                    let xnew = clamp_i64(x2 + ri + 1i64, 0i64, fpi - 1i64)
+                    sum -= tmp[(y2 * fpi + xold).to_u64() * 4u64 + ch].to_u64()
+                    sum += tmp[(y2 * fpi + xnew).to_u64() * 4u64 + ch].to_u64()
+                    x2 += 1i64
+                }
+                ch += 1u64
+            }
+            y2 += 1i64
+        }
+        // vertical pass: mid -> tmp (sliding window, clamped edges)
+        let x3 = 0i64
+        while x3 < fpi {
+            let ch2 = 0u64
+            while ch2 < 4u64 {
+                let sum2 = 0u64
+                let k2 = -ri
+                while k2 <= ri {
+                    let sy = clamp_i64(k2, 0i64, fpi - 1i64)
+                    sum2 += mid[(sy * fpi + x3).to_u64() * 4u64 + ch2].to_u64()
+                    k2 += 1i64
+                }
+                let y3 = 0i64
+                while y3 < fpi {
+                    tmp[(y3 * fpi + x3).to_u64() * 4u64 + ch2] = (sum2 / wsum).to_u8()
+                    let yold = clamp_i64(y3 - ri, 0i64, fpi - 1i64)
+                    let ynew = clamp_i64(y3 + ri + 1i64, 0i64, fpi - 1i64)
+                    sum2 -= mid[(yold * fpi + x3).to_u64() * 4u64 + ch2].to_u64()
+                    sum2 += mid[(ynew * fpi + x3).to_u64() * 4u64 + ch2].to_u64()
+                    y3 += 1i64
+                }
+                ch2 += 1u64
+            }
+            x3 += 1i64
+        }
+        iter += 1u64
+    }
+    // write back tmp -> rough cell
+    let y4 = 0u64
+    while y4 < fp {
+        let x4 = 0u64
+        while x4 < fp {
+            let s4 = ((oy + y4) * a.w + ox + x4) * 4u64
+            let d4 = (y4 * fp + x4) * 4u64
+            a.rough[s4] = tmp[d4]
+            a.rough[s4 + 1u64] = tmp[d4 + 1u64]
+            a.rough[s4 + 2u64] = tmp[d4 + 2u64]
+            a.rough[s4 + 3u64] = tmp[d4 + 3u64]
+            x4 += 1u64
+        }
+        y4 += 1u64
+    }
+}
+
+/// Separable box blur of every face cell (radius `a.blur`, two iterations,
+/// clamp at each cell's edges) from `sharp` into `rough`. A zero radius copies
+/// the sharp faces unchanged. Equivalent to calling `env_atlas_blur_face` for
+/// faces 0..6.
+pub fn env_atlas_blur(mut a: EnvAtlas) -> () {
     let face = 0u64
     while face < ENV_FACE_COUNT {
-        let col = face % 3u64
-        let row = face / 3u64
-        let ox = col * fp
-        let oy = row * fp
-        // extract cell into tmp
-        let y = 0u64
-        while y < fp {
-            let x = 0u64
-            while x < fp {
-                let s = ((oy + y) * a.w + ox + x) * 4u64
-                let d = (y * fp + x) * 4u64
-                tmp[d] = a.rough[s]
-                tmp[d + 1u64] = a.rough[s + 1u64]
-                tmp[d + 2u64] = a.rough[s + 2u64]
-                tmp[d + 3u64] = a.rough[s + 3u64]
-                x += 1u64
-            }
-            y += 1u64
-        }
-        let iter = 0u64
-        while iter < 2u64 {
-            // horizontal pass: tmp -> tmp2
-            let y2 = 0u64
-            while y2 < fp {
-                let x2 = 0u64
-                while x2 < fp {
-                    let ch = 0u64
-                    while ch < 4u64 {
-                        let sum = 0u64
-                        let cnt = 0u64
-                        let k = -r.to_i64()
-                        while k <= r.to_i64() {
-                            let sx = x2.to_i64() + k
-                            let sx2 = if sx < 0i64 { 0i64 } else if sx >= fp.to_i64() { fp.to_i64() - 1i64 } else { sx }
-                            sum += tmp[(y2 * fp + sx2.to_u64()) * 4u64 + ch].to_u64()
-                            cnt += 1u64
-                            k += 1i64
-                        }
-                        let d2 = (y2 * fp + x2) * 4u64 + ch
-                        tmp2[d2] = (sum / cnt).to_u8()
-                        ch += 1u64
-                    }
-                    x2 += 1u64
-                }
-                y2 += 1u64
-            }
-            // vertical pass: tmp2 -> tmp
-            let y3 = 0u64
-            while y3 < fp {
-                let x3 = 0u64
-                while x3 < fp {
-                    let ch2 = 0u64
-                    while ch2 < 4u64 {
-                        let sum = 0u64
-                        let cnt = 0u64
-                        let k = -r.to_i64()
-                        while k <= r.to_i64() {
-                            let sy = y3.to_i64() + k
-                            let sy2 = if sy < 0i64 { 0i64 } else if sy >= fp.to_i64() { fp.to_i64() - 1i64 } else { sy }
-                            sum += tmp2[(sy2.to_u64() * fp + x3) * 4u64 + ch2].to_u64()
-                            cnt += 1u64
-                            k += 1i64
-                        }
-                        let d3 = (y3 * fp + x3) * 4u64 + ch2
-                        tmp[d3] = (sum / cnt).to_u8()
-                        ch2 += 1u64
-                    }
-                    x3 += 1u64
-                }
-                y3 += 1u64
-            }
-            iter += 1u64
-        }
-        // write back
-        let y4 = 0u64
-        while y4 < fp {
-            let x4 = 0u64
-            while x4 < fp {
-                let s4 = ((oy + y4) * a.w + ox + x4) * 4u64
-                let d4 = (y4 * fp + x4) * 4u64
-                a.rough[s4] = tmp[d4]
-                a.rough[s4 + 1u64] = tmp[d4 + 1u64]
-                a.rough[s4 + 2u64] = tmp[d4 + 2u64]
-                a.rough[s4 + 3u64] = tmp[d4 + 3u64]
-                x4 += 1u64
-            }
-            y4 += 1u64
-        }
+        env_atlas_blur_face(mut a, face)
         face += 1u64
     }
 }
@@ -238,14 +277,69 @@ pub fn GpuContext.clear_env_faces(ctx: GpuContext) -> () needs { gpu3d.GpuMetal 
     }
 }
 
-/// True when a face-set environment is bound on this context.
-pub fn GpuContext.env_faces_enabled(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
-    let info = Vec.with_capacity<f32>(4u64)
-    for _ in 0..4u64 {
+/// Face-set environment + deferred-capture state of a context (v0.15.0).
+@derive(Copy, Eq, Show)
+pub struct EnvFacesInfo {
+    /// `true` when a face-set environment is bound (`set_env_faces`).
+    pub bound: bool
+    /// Face side length in texels of the bound set (0 when none).
+    pub face_px: u64
+    /// Sharp atlas texture id (0 when none).
+    pub sharp_id: u64
+    /// Rough atlas texture id (0 when none).
+    pub rough_id: u64
+    /// `true` while an `EnvCapture` has faces left to capture (pending).
+    pub capture_active: bool
+    /// Faces captured so far by the current/last `EnvCapture` (0..6).
+    pub capture_done: u64
+    /// `true` when the last `EnvCapture` finished all 6 faces.
+    pub capture_complete: bool
+}
+
+/// Returns the context's face-set environment and deferred-capture state
+/// (v0.15.0). Callers driving a frame loop should keep rendering while
+/// `capture_active` is true — a static-view dirty-key skip that requires
+/// `capture_done == 6` before scheduling capture never starts one (the 0G
+/// no-op root cause).
+pub fn GpuContext.env_faces_info(ctx: GpuContext) -> EnvFacesInfo needs { gpu3d.GpuMetal } {
+    let info = Vec.with_capacity<f32>(7u64)
+    for _ in 0..7u64 {
         info.push(0.0)
     }
     let rc = GpuMetal.gpu3d_ctx_env_faces_info(ctx.handle, mut info)
-    rc == 1i64 && info[0] > 0.5
+    if rc != 1i64 {
+        return EnvFacesInfo {
+            bound: false, face_px: 0u64, sharp_id: 0u64, rough_id: 0u64,
+            capture_active: false, capture_done: 0u64, capture_complete: false
+        }
+    }
+    EnvFacesInfo {
+        bound: info[0] > 0.5,
+        face_px: info[1].to_u64(),
+        sharp_id: info[2].to_u64(),
+        rough_id: info[3].to_u64(),
+        capture_active: info[4] > 0.5,
+        capture_done: info[5].to_u64(),
+        capture_complete: info[6] > 0.5
+    }
+}
+
+/// True when a face-set environment is bound on this context.
+pub fn GpuContext.env_faces_enabled(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    ctx.env_faces_info().bound
+}
+
+/// True when an `EnvCapture` on this context still has faces to render
+/// (pending) — keep pumping frames while true (v0.15.0).
+pub fn GpuContext.env_capture_active(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    ctx.env_faces_info().capture_active
+}
+
+/// True when the last deferred capture completed all six faces (`EnvCapture`
+/// finished) or a face-set environment is already bound (v0.15.0).
+pub fn GpuContext.env_captured(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    let i = ctx.env_faces_info()
+    i.capture_complete || i.bound
 }
 
 fn env_capture_msl() -> str {
@@ -366,4 +460,179 @@ pub fn capture_env_faces(
     let set = ctx.env_faces_upload(a)?
     let t1 = std.perf.now_ns()
     (set, t1.to_f64() / 1000000.0 - t0.to_f64() / 1000000.0)
+}
+
+
+/// Default face size in texels for new face-set captures (v0.15.0): 256²
+/// (two 768×512 atlases = 3.0 MiB pair; 6 faces × 256² × 4 B × 2). Was 128²
+/// in v0.13/v0.14 (pair 0.75 MiB).
+pub const ENV_FACE_PX_DEFAULT: u64 = 256
+/// Fallback face size (v0.13/v0.14 default): 128² (pair 0.75 MiB). Passing
+/// 128 to the capture helpers reproduces v0.14 output byte-for-byte
+/// (including the two-iteration box-blur rough atlas).
+pub const ENV_FACE_PX_FALLBACK: u64 = 128
+
+/// Bytes held by an `EnvAtlas` pair (sharp + rough) for `face_px`-square
+/// faces: `2 * (3*face_px) * (2*face_px) * 4` (256² -> 3,145,728 B = 3.0 MiB;
+/// 128² -> 786,432 B = 0.75 MiB).
+pub fn env_faces_pair_bytes(face_px: u64) -> u64 {
+    face_px * face_px * 4u64 * ENV_FACE_COUNT * 2u64
+}
+
+/// Status of a deferred `EnvCapture` (v0.15.0).
+@derive(Copy, Eq, Show)
+pub enum EnvCaptureStatus {
+    /// Faces remain: call `step` again (keep the frame loop rendering).
+    Pending
+    /// All six faces captured: `upload` the atlas pair.
+    Complete
+}
+
+/// Deferred 6-face analytic-dome capture state (v0.15.0). `env_capture_begin`
+/// creates it; each `step` renders exactly one `face_px`-square face into the
+/// internal render target, adds it to the atlas and blurs that face with the
+/// O(1) per-face box blur (spreading the CPU blur cost across frames), then
+/// publishes progress on the context (`env_faces_info`, `env_capture_active`).
+/// `upload` binds the finished atlas pair (`env_faces_upload` + caller's
+/// `set_env_faces`). `cancel` releases internal resources without uploading.
+pub struct EnvCapture {
+    /// Face side in texels.
+    pub face_px: u64
+    /// Rough-atlas box-blur radius in texels (`max(1, face_px / 8)`).
+    pub blur: u64
+    /// Faces captured so far (0..6).
+    pub faces_done: u64
+    /// `.Pending` until the sixth face is captured, then `.Complete`.
+    pub status: EnvCaptureStatus
+    /// Atlas pair being assembled (sharp + per-face blurred rough).
+    pub atlas: EnvAtlas
+    priv shader: CustomShader
+    priv rt: RenderTarget
+}
+
+/// Starts a deferred analytic-dome face capture (v0.15.0) on `ctx` with
+/// `face_px`-square faces (`ENV_FACE_PX_DEFAULT` 256 recommended;
+/// `ENV_FACE_PX_FALLBACK` 128 = v0.14 bytes). Marks the context capture active
+/// (0 faces done) so `env_faces_info().capture_active` / `env_capture_active`
+/// read true until `step` completes the sixth face (or `cancel`). Fails
+/// `.BadInput` for `face_px` 0 or > 2048; `.Shader`/`.OutOfMemory`/etc. from
+/// the internal custom shader / render target creation.
+pub fn GpuContext.env_capture_begin(ctx: GpuContext, face_px: u64) -> EnvCapture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if face_px == 0u64 || face_px > 2048u64 {
+        fail .BadInput
+    }
+    let blur: u64 = if face_px / 8u64 < 1u64 { 1u64 } else { face_px / 8u64 }
+    let shader = ctx.custom_shader(env_capture_msl(), 28u64)?
+    let rt = ctx.target(face_px, face_px)?
+    let _ = GpuMetal.gpu3d_ctx_env_capture_state(ctx.handle, 1u64, 0u64, 0u64)
+    EnvCapture {
+        face_px: face_px,
+        blur: blur,
+        faces_done: 0u64,
+        status: .Pending,
+        atlas: env_atlas_new(face_px, blur),
+        shader: shader,
+        rt: rt
+    }
+}
+
+/// Remaining faces of a deferred capture.
+pub fn EnvCapture.remaining(cap: EnvCapture) -> u64 {
+    ENV_FACE_COUNT - cap.faces_done
+}
+
+/// Renders the next face of a deferred analytic-dome capture (one face per
+/// call, v0.15.0): renders the face with the internal MSL capture shader,
+/// reads it back, copies it into the atlas cell and blurs that face (O(1)). On
+/// the sixth face the status becomes `.Complete` and the context capture
+/// state flips to complete (`env_captured()` true once uploaded). Fails with
+/// the typed GPU error of the render/readback (`.FrameState`/`.BadHandle`/…).
+pub fn EnvCapture.step(
+    mut cap: EnvCapture,
+    ctx: GpuContext,
+    zenith: [f32; 3],
+    horizon: [f32; 3],
+    ground: [f32; 3],
+    sun_dir: [f32; 3],
+) -> EnvCaptureStatus needs { gpu3d.GpuMetal } fails { GpuError } {
+    let done_now = match cap.status {
+        .Complete => true
+        .Pending => false
+    }
+    if done_now {
+        return .Complete
+    }
+    let face = cap.faces_done
+    let (n, u, v) = env_face_basis(face)
+    let fp: f32 = cap.face_px.to_f32()
+    let uf = Vec.with_capacity<f32>(28u64)
+    uf.push(zenith[0])
+    uf.push(zenith[1])
+    uf.push(zenith[2])
+    uf.push(0.0)
+    uf.push(horizon[0])
+    uf.push(horizon[1])
+    uf.push(horizon[2])
+    uf.push(0.0)
+    uf.push(ground[0])
+    uf.push(ground[1])
+    uf.push(ground[2])
+    uf.push(0.0)
+    uf.push(sun_dir[0])
+    uf.push(sun_dir[1])
+    uf.push(sun_dir[2])
+    uf.push(0.0)
+    uf.push(n[0])
+    uf.push(n[1])
+    uf.push(n[2])
+    uf.push(fp)
+    uf.push(u[0])
+    uf.push(u[1])
+    uf.push(u[2])
+    uf.push(0.0)
+    uf.push(v[0])
+    uf.push(v[1])
+    uf.push(v[2])
+    uf.push(0.0)
+    cap.rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    cap.rt.draw_custom_fullscreen(cap.shader, uf.view_of())?
+    cap.rt.end_frame()?
+    let img = cap.rt.readback_rgba8()?
+    env_atlas_add(mut cap.atlas, face, img)
+    env_atlas_blur_face(mut cap.atlas, face)
+    cap.faces_done += 1u64
+    if cap.faces_done >= ENV_FACE_COUNT {
+        cap.status = .Complete
+        let _ = GpuMetal.gpu3d_ctx_env_capture_state(ctx.handle, 0u64, ENV_FACE_COUNT, 1u64)
+    } else {
+        let _ = GpuMetal.gpu3d_ctx_env_capture_state(ctx.handle, 1u64, cap.faces_done, 0u64)
+    }
+    cap.status
+}
+
+/// Uploads a completed deferred capture: uploads the atlas pair with
+/// `env_faces_upload` (does NOT bind it — call `set_env_faces` on the returned
+/// set), releases the internal shader/render target and marks the context
+/// capture complete. Fails `.BadInput` while faces remain (`.Pending`).
+pub fn EnvCapture.upload(mut cap: EnvCapture, ctx: GpuContext) -> EnvFaceSet needs { gpu3d.GpuMetal } fails { GpuError } {
+    let complete = match cap.status {
+        .Complete => true
+        .Pending => false
+    }
+    if !complete {
+        fail .BadInput
+    }
+    cap.shader.release(ctx)?
+    cap.rt.release()?
+    let set = ctx.env_faces_upload(cap.atlas)?
+    let _ = GpuMetal.gpu3d_ctx_env_capture_state(ctx.handle, 0u64, ENV_FACE_COUNT, 1u64)
+    set
+}
+
+/// Cancels a deferred capture: releases the internal shader/render target and
+/// clears the context capture-active state (no complete flag).
+pub fn EnvCapture.cancel(mut cap: EnvCapture, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } {
+    let _ = try { cap.shader.release(ctx)?; true } catch { _ => false }
+    let _ = try { cap.rt.release()?; true } catch { _ => false }
+    let _ = GpuMetal.gpu3d_ctx_env_capture_state(ctx.handle, 0u64, cap.faces_done, 0u64)
 }

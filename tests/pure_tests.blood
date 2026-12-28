@@ -124,7 +124,8 @@ test "mesh_uniform_floats packs 124 floats at the shader offsets" {
         normal_bias: 0.06,
         slope_bias: 0.0003,
         pcf: .Normal,
-        cutout_lod_max: -1.0
+        cutout_lod_max: -1.0,
+        softness: 1.0
     }
     let u = mesh_uniform_floats(
         model,
@@ -455,7 +456,8 @@ test "Pcf.Wide sets mesh uniform params.w and nothing else" {
         normal_bias: 0.06,
         slope_bias: 0.0003,
         pcf: .Normal,
-        cutout_lod_max: -1.0
+        cutout_lod_max: -1.0,
+        softness: 1.0
     }
     let wide = ShadowConfig {
         light_view_proj: base.light_view_proj,
@@ -464,7 +466,8 @@ test "Pcf.Wide sets mesh uniform params.w and nothing else" {
         normal_bias: 0.06,
         slope_bias: 0.0003,
         pcf: .Wide,
-        cutout_lod_max: -1.0
+        cutout_lod_max: -1.0,
+        softness: 1.0
     }
     let un = mesh_uniform_floats(
         model, view, vp, nm, sun, [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0],

@@ -89,6 +89,13 @@ enum {
     // v0.14.0: cached lod-clamped shadow cutout samplers (keyed by
     // "mip:wrap:lodmax"); lazily created.
     NSMutableDictionary<NSString *, id<MTLSamplerState>> *lod_samplers;
+    // v0.15.0: deferred env face-capture state (published by EnvCapture steps
+    // so callers can keep rendering while a capture is pending) and the
+    // context-wide SSR mode (0 = Add, 1 = ReplaceEnv).
+    uint32_t env_cap_active;
+    uint32_t env_cap_done;
+    uint32_t env_cap_complete;
+    uint32_t ssr_replace;
 }
 @end
 
@@ -183,6 +190,7 @@ enum {
     float slope_bias;
     uint32_t pcf_wide; // v0.7.0: 1 = Pcf.Wide (5x5 rotated-tap PCF)
     float cutout_lod_max; // v0.14.0: < 0 = off (shipped sampler), else sampler lodMaxClamp
+    float softness; // v0.15.0: Pcf.Wide tap-spread scale (1.0 default)
     id<MTLCommandBuffer> cb;
     id<MTLRenderCommandEncoder> enc;
     BOOL open;
@@ -221,6 +229,7 @@ enum {
     uint32_t ah;
     id<MTLTexture> raw;
     id<MTLTexture> blur;
+    uint32_t blur_full; // v0.15.0: 1 = full-res bilateral blur target, 0 = half-res
     double gpu_ms;
 }
 @end
@@ -253,6 +262,10 @@ enum {
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pipes;
     NSMutableDictionary<NSNumber *, NSString *> *pipe_errors;
     uint64_t compile_ns;
+    // v0.15.0: two optional texture slots bound at texture(0..1) / sampler(0..1)
+    // of the custom fullscreen shader (0 = unbound -> 1x1 white + linear clamp).
+    uint64_t tex_ids[2];
+    uint32_t samp_kinds[2];
 }
 @end
 
@@ -578,10 +591,11 @@ static NSString *const kG3DMslSource =
     "        // Grid rotated 45 degrees and scaled 1/sqrt(2) per axis -> wider footprint\n"
     "        // (up to 2*sqrt(2) texels) than the 3x3 normal kernel; same comparison.\n"
     "        const float rr = 0.70710678;\n"
+    "        float spread = u.params.w;\n"
     "        for (int j = -2; j <= 2; j++) {\n"
     "            for (int i = -2; i <= 2; i++) {\n"
     "                float2 off = float2(float(i - j) * rr, float(i + j) * rr);\n"
-    "                float2 tap = clamp(uv + off * texel, 0.0, 1.0);\n"
+    "                float2 tap = clamp(uv + off * texel * spread, 0.0, 1.0);\n"
     "                float sd = shadow_tex.sample(shadow_samp, tap).r;\n"
     "                lit += (sd >= cmp) ? 1.0 : 0.0;\n"
     "            }\n"
@@ -869,9 +883,14 @@ static NSString *const kG3DMslSource =
     "            }\n"
     "            float3 Fenv = F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(1.0 - ndv, 5.0);\n"
     "            env_c = sky * Fenv * env_reflect;\n"
-    "            ssr_w = clamp(max(Fenv.r, max(Fenv.g, Fenv.b)) * env_reflect, 0.0, 1.0);\n"
+    "            // v0.15.0: Fresnel weight is normalised (no env_reflect boost) in\n"
+    "            // Add mode; ReplaceEnv (flag 512) keeps the boosted weight and\n"
+    "            // routes the whole env term through the SSR pass (omitted here).\n"
+    "            float ssr_boost = ((xflags & 512) != 0) ? env_reflect : 1.0;\n"
+    "            ssr_w = clamp(max(Fenv.r, max(Fenv.g, Fenv.b)) * ssr_boost, 0.0, 1.0);\n"
     "        }\n"
-    "        outc = diffuse + spec_c + trans_c + env_c + em;\n"
+    "        if ((xflags & 512) != 0) { outc = diffuse + spec_c + trans_c + em; }\n"
+    "        else { outc = diffuse + spec_c + trans_c + env_c + em; }\n"
     "    }\n"
     "    if (has_fog && !pre_light) {\n"
     "        outc = mix(outc, u.fog_color.rgb, fogf);\n"
@@ -1060,7 +1079,20 @@ static NSString *const kG3DMslSource =
     "// Composite: scene + strength * sum_i lerp(f_i, 1.2 - f_i, radius) * V_i;\n"
     "// exposure / 0.6; exact three r160 ACESFilmicToneMapping; linear ACES written to the\n"
     "// Srgba8 output (hardware sRGB encode). u = [exposure, strength, radius, bloom_on,\n"
-    "// 0, halo_on, 0, 0]. HaloDilate alpha = max(scene.a, saturate(bloom_luma * strength)).\n"
+    "// 0, halo_on, ssr_on, 0, look_on, contrast, saturation, split_tone, vignette, shoulder, 0, 0].\n"
+    "// HaloDilate alpha = max(scene.a, saturate(bloom_luma * strength)).\n"
+    "static inline float3 g3d_l2s(float3 c) {\n"
+    "    c = saturate(c);\n"
+    "    float3 lo = c * 12.92;\n"
+    "    float3 hi = 1.055 * pow(max(c, float3(0.0)), float3(1.0 / 2.4)) - 0.055;\n"
+    "    return select(hi, lo, c <= float3(0.0031308));\n"
+    "}\n"
+    "static inline float3 g3d_s2l(float3 c) {\n"
+    "    c = saturate(c);\n"
+    "    float3 lo = c / 12.92;\n"
+    "    float3 hi = pow((c + 0.055) / 1.055, float3(2.4));\n"
+    "    return select(hi, lo, c <= float3(0.04045));\n"
+    "}\n"
     "fragment float4 g3d_post_composite_fs(G3DPostOut in [[stage_in]], constant float *u [[buffer(0)]],\n"
     "                                      texture2d<float> scene [[texture(0)]],\n"
     "                                      texture2d<float> b0 [[texture(1)]], texture2d<float> b1 [[texture(2)]],\n"
@@ -1099,6 +1131,27 @@ static NSString *const kG3DMslSource =
     "    col = a / b;\n"
     "    col = ACESOutputMat * col;\n"
     "    col = saturate(col);\n"
+    "    if (u[8] > 0.5) {\n"
+    "        // v0.15.0 post-ACES display grade (Look): contrast S-curve about 0.5\n"
+    "        // (shadow-protected), Rec.709 saturation, warm-highlight / cool-shadow\n"
+    "        // split-tone, radial vignette, highlight shoulder; back to linear for\n"
+    "        // the hardware sRGB encode.\n"
+    "        float3 srgb = g3d_l2s(col);\n"
+    "        float3 s = srgb * srgb * (3.0 - 2.0 * srgb);\n"
+    "        float3 con = saturate(srgb + 2.0 * (u[9] - 1.0) * (s - srgb));\n"
+    "        float l0 = dot(srgb, float3(0.2126, 0.7152, 0.0722));\n"
+    "        float wc = smoothstep(0.08, 0.35, l0);\n"
+    "        srgb = mix(srgb, con, wc);\n"
+    "        float l = dot(srgb, float3(0.2126, 0.7152, 0.0722));\n"
+    "        srgb = saturate(mix(float3(l), srgb, u[10]));\n"
+    "        float t = l * 2.0 - 1.0;\n"
+    "        srgb = saturate(srgb + float3(u[11] * t * 0.02, 0.0, -u[11] * t * 0.02));\n"
+    "        float2 vq = in.uv - 0.5;\n"
+    "        float vg = 1.0 - u[12] * 0.30 * dot(vq, vq);\n"
+    "        srgb = saturate(srgb * vg);\n"
+    "        if (u[13] > 0.0) { srgb = min(srgb, float3(u[13])); }\n"
+    "        col = g3d_s2l(srgb);\n"
+    "    }\n"
     "    float alpha = sc.a;\n"
     "    if (u[6] > 0.5) { alpha = min(alpha, 1.0); }\n"
     "    if (u[5] > 0.5) {\n"
@@ -1391,13 +1444,67 @@ static NSString *const kG3DMslSource =
     "        if (u.r.x > 1.5) { env_c = g3d_env_face_sample(rw, rough, env_sharp, env_rough, env_s); }\n"
     "        else { env_c = g3d_ssr_env_grad(rw, u); }\n"
     "    }\n"
+    "    if (u.r.z > 0.5) {\n"
+    "        // v0.15.0 ReplaceEnv: a hit substitutes the scene colour for the env\n"
+    "        // reflection; a miss emits the env colour (the mesh omits its env\n"
+    "        // term in this mode, so the blurred result is the full reflection).\n"
+    "        float3 contrib = hit ? sceneTex.sample(lin_s, uv_hit).rgb : env_c;\n"
+    "        return float4(contrib * weight, (weight > 0.0) ? 1.0 : 0.0);\n"
+    "    }\n"
     "    float3 delta = float3(0.0);\n"
     "    if (hit) { delta = sceneTex.sample(lin_s, uv_hit).rgb - env_c; }\n"
     "    return float4(delta * weight, hit ? 1.0 : 0.0);\n"
     "}\n"
-    "struct G3DSsrBlurU { float4 p; float4 q; };\n"
+    "struct G3DSsrBlurU { float4x4 inv_proj; float4 p; float4 q; };\n"
+    "// v0.15.0 depth-aware bilateral full-res upsample (full-res output, half-res raw).\n"
+    "// p = (strength, thickness_m, 0, 0), q = (w, h, aw, ah). 3x3 half-res gather\n"
+    "// weighted by exp(-|dz|/thickness) + spatial weights; rejects non-hit taps\n"
+    "// (raw alpha 0) and sky depth. The Fresnel weight is already in raw rgb.\n"
     "fragment float4 g3d_ssr_blur_fs(G3DPostOut in [[stage_in]],\n"
     "                               constant G3DSsrBlurU &u [[buffer(0)]],\n"
+    "                               texture2d<float> rawTex [[texture(0)]],\n"
+    "                               texture2d<float> sceneTex [[texture(1)]],\n"
+    "                               texture2d<float> depthTex [[texture(2)]],\n"
+    "                               sampler lin_s [[sampler(0)]],\n"
+    "                               sampler near_s [[sampler(1)]]) {\n"
+    "    float2 uv = in.pos.xy / float2(u.q.x, u.q.y);\n"
+    "    float4 scn = sceneTex.sample(lin_s, uv);\n"
+    "    float pv = clamp((scn.a - 1.0) * 1024.0, 0.0, 1023.0);\n"
+    "    float qrf = clamp(pv - floor(pv / 32.0 + 0.5) * 32.0, 0.0, 31.0);\n"
+    "    float rough = clamp(qrf / 31.0, 0.0, 1.0);\n"
+    "    float d0 = depthTex.sample(near_s, uv).r;\n"
+    "    float3 p0 = g3d_view_from_uv(uv, min(d0, 0.99999), u.inv_proj);\n"
+    "    float thick = max(u.p.y, 0.05);\n"
+    "    float2 texel2 = 1.0 / float2(u.q.z, u.q.w);\n"
+    "    float rad = 1.0 + rough * 2.5;\n"
+    "    float3 sum = float3(0.0);\n"
+    "    float wsum = 0.0;\n"
+    "    for (int j = -1; j <= 1; j++) {\n"
+    "        for (int i = -1; i <= 1; i++) {\n"
+    "            float2 uv2 = uv + float2(float(i), float(j)) * texel2 * rad;\n"
+    "            float4 r = rawTex.sample(lin_s, uv2);\n"
+    "            float w = 0.0;\n"
+    "            if (r.a > 0.5) {\n"
+    "                float dd = depthTex.sample(near_s, uv2).r;\n"
+    "                if (dd < 0.99999) {\n"
+    "                    float3 pp = g3d_view_from_uv(uv2, dd, u.inv_proj);\n"
+    "                    float dz = abs(pp.z - p0.z);\n"
+    "                    float wz = exp(-dz / thick);\n"
+    "                    float ws = (i == 0 && j == 0) ? 1.0 : ((i == 0 || j == 0) ? 0.6 : 0.35);\n"
+    "                    w = ws * wz;\n"
+    "                }\n"
+    "            }\n"
+    "            sum += r.rgb * w;\n"
+    "            wsum += w;\n"
+    "        }\n"
+    "    }\n"
+    "    float3 c = (wsum > 1e-4) ? (sum / wsum) : float3(0.0);\n"
+    "    return float4(c * u.p.x, 1.0);\n"
+    "}\n"
+    "// Half-res 8-tap blur fallback (Ssr.full_res_upsample = false).\n"
+    "struct G3DSsrBlurV14U { float4 p; float4 q; };\n"
+    "fragment float4 g3d_ssr_blur_v14_fs(G3DPostOut in [[stage_in]],\n"
+    "                               constant G3DSsrBlurV14U &u [[buffer(0)]],\n"
     "                               texture2d<float> rawTex [[texture(0)]],\n"
     "                               texture2d<float> sceneTex [[texture(1)]],\n"
     "                               sampler lin_s [[sampler(0)]]) {\n"
@@ -1406,7 +1513,6 @@ static NSString *const kG3DMslSource =
     "    float pv = clamp((scn.a - 1.0) * 1024.0, 0.0, 1023.0);\n"
     "    float qwf = floor(pv / 32.0 + 0.5);\n"
     "    float qrf = clamp(pv - qwf * 32.0, 0.0, 31.0);\n"
-    "    float weight = clamp(qwf / 31.0, 0.0, 1.0);\n"
     "    float rough = clamp(qrf / 31.0, 0.0, 1.0);\n"
     "    float2 texel = 1.0 / u.q.zw;\n"
     "    float rad = 1.0 + rough * 5.0;\n"
@@ -1419,7 +1525,7 @@ static NSString *const kG3DMslSource =
     "        sum += rawTex.sample(lin_s, uv + dirs[i] * texel * rad).rgb * w;\n"
     "        wsum += w;\n"
     "    }\n"
-    "    float3 c = (sum / wsum) * weight * u.p.x;\n"
+    "    float3 c = (sum / wsum) * u.p.x;\n"
     "    return float4(c, 1.0);\n"
     "}\n";
 
@@ -2072,16 +2178,49 @@ int64_t gpu3d_ctx_set_env_faces(uint64_t ch, uint64_t sharp_id, uint64_t rough_i
     return G3D_OK;
 }
 
-// out[0] = enabled (0/1), out[1] = face_px, out[2] = sharp object id, out[3] = rough object id.
+// out[0] = enabled (0/1), out[1] = face_px, out[2] = sharp object id, out[3] = rough object id,
+// out[4] = deferred capture active (0/1), out[5] = faces done (0..6), out[6] = last capture complete (0/1).
 int64_t gpu3d_ctx_env_faces_info(uint64_t ch, float *out, size_t out_n) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
-    if (!out || out_n < 4u) return G3D_E_INPUT;
+    if (!out || out_n < 7u) return G3D_E_INPUT;
     out[0] = c->env_faces_px > 0u ? 1.0f : 0.0f;
     out[1] = (float)c->env_faces_px;
     out[2] = (float)c->env_faces_sharp_id;
     out[3] = (float)c->env_faces_rough_id;
+    out[4] = c->env_cap_active ? 1.0f : 0.0f;
+    out[5] = (float)c->env_cap_done;
+    out[6] = c->env_cap_complete ? 1.0f : 0.0f;
     return G3D_OK;
+}
+
+// v0.15.0: publish deferred env face-capture state on the context so callers can
+// query pending/complete (env_faces_info / env_captured). active = in progress,
+// done = faces captured so far (0..6), complete = last capture finished.
+int64_t gpu3d_ctx_env_capture_state(uint64_t ch, uint64_t active, uint64_t faces_done, uint64_t complete) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (faces_done > 6u) return G3D_E_INPUT;
+    c->env_cap_active = active != 0u ? 1u : 0u;
+    c->env_cap_done = (uint32_t)faces_done;
+    c->env_cap_complete = complete != 0u ? 1u : 0u;
+    return G3D_OK;
+}
+
+// v0.15.0: context-wide SSR mode (0 = Add, 1 = ReplaceEnv). The mesh shader
+// reads the mode through the per-draw extra-flag bit 512 set by draw_mesh.
+int64_t gpu3d_ctx_set_ssr_mode(uint64_t ch, uint64_t mode) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (mode > 1u) return G3D_E_INPUT;
+    c->ssr_replace = (uint32_t)mode;
+    return G3D_OK;
+}
+
+int64_t gpu3d_ctx_ssr_replace(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    return c->ssr_replace ? 1 : 0;
 }
 
 // v0.13.0 wind time (seconds). Blood validates too; bridge re-checks finite.
@@ -2951,7 +3090,7 @@ int64_t gpu3d_draw_quad4(uint64_t ch, uint64_t tid, uint64_t texid, const float 
 
 // --- directional shadow maps (v0.6.0) ---------------------------------------------------------
 
-int64_t gpu3d_shadow_new(uint64_t ch, const float *lvp, size_t lvp_n, uint64_t size, float bias, float normal_bias, float slope_bias, uint64_t pcf_wide, float cutout_lod_max) {
+int64_t gpu3d_shadow_new(uint64_t ch, const float *lvp, size_t lvp_n, uint64_t size, float bias, float normal_bias, float slope_bias, uint64_t pcf_wide, float cutout_lod_max, float softness) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     if (!lvp || lvp_n < 16u || size < 16u || size > 4096u) return G3D_E_INPUT;
@@ -2971,6 +3110,7 @@ int64_t gpu3d_shadow_new(uint64_t ch, const float *lvp, size_t lvp_n, uint64_t s
         s->slope_bias = slope_bias;
         s->pcf_wide = pcf_wide != 0u ? 1u : 0u;
         s->cutout_lod_max = cutout_lod_max;
+        s->softness = softness;
         return (int64_t)g3d_obj_put(c, s);
     }
 }
@@ -3160,8 +3300,8 @@ int64_t gpu3d_target_shadow_info(uint64_t ch, uint64_t tid, float *out, size_t o
     id o = g3d_obj_get(c, tid);
     if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
     G3DTargetObj *t = (G3DTargetObj *)o;
-    if (!out || out_n < 21u) return G3D_E_INPUT;
-    for (int i = 0; i < 21; i++) out[i] = 0.0f;
+    if (!out || out_n < 22u) return G3D_E_INPUT;
+    for (int i = 0; i < 22; i++) out[i] = 0.0f;
     if (t->shadow) {
         memcpy(out, t->shadow->lvp, 16u * sizeof(float));
         out[16] = t->shadow->bias;
@@ -3169,6 +3309,7 @@ int64_t gpu3d_target_shadow_info(uint64_t ch, uint64_t tid, float *out, size_t o
         out[18] = 1.0f;
         out[19] = t->shadow->slope_bias;
         out[20] = t->shadow->pcf_wide ? 1.0f : 0.0f;
+        out[21] = t->shadow->softness;
     }
     return G3D_OK;
 }
@@ -3263,6 +3404,8 @@ int64_t gpu3d_custom_new(uint64_t ch, const uint8_t *src_bytes, size_t src_len, 
         G3DCustomObj *sh = [[G3DCustomObj alloc] init];
         sh->lib = lib;
         sh->uniform_floats = uniform_floats;
+        sh->tex_ids[0] = 0u; sh->tex_ids[1] = 0u;
+        sh->samp_kinds[0] = 0u; sh->samp_kinds[1] = 0u;
         sh->pipes = [NSMutableDictionary dictionary];
         sh->pipe_errors = [NSMutableDictionary dictionary];
         return (int64_t)g3d_obj_put(c, sh);
@@ -3278,8 +3421,29 @@ int64_t gpu3d_custom_free(uint64_t ch, uint64_t sid) {
     return G3D_OK;
 }
 
+// v0.15.0: bind one optional texture slot (0..1) of a custom shader. tex_id == 0
+// clears the slot (draws bind a 1x1 white texture). sampler_kind 0 linear clamp,
+// 1 linear repeat, 2 nearest clamp.
+int64_t gpu3d_custom_set_texture(uint64_t ch, uint64_t sid, uint64_t slot, uint64_t tex_id, uint64_t sampler_kind) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DCustomObj class]]) return G3D_E_HANDLE;
+    if (slot > 1u || sampler_kind > 2u) return G3D_E_INPUT;
+    if (tex_id != 0u) {
+        id to = g3d_obj_get(c, tex_id);
+        if (![to isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+    }
+    G3DCustomObj *sh = (G3DCustomObj *)o;
+    sh->tex_ids[slot] = tex_id;
+    sh->samp_kinds[slot] = (uint32_t)sampler_kind;
+    return G3D_OK;
+}
+
 // Draws the custom fullscreen triangle into the open frame's active colour attachment:
 // no depth test, no depth write, blending off, fragment uniform block at buffer(0).
+// v0.15.0: fragment texture(0..1) and sampler(0..1) carry the two optional
+// custom-shader texture slots (unbound -> 1x1 white + linear clamp).
 int64_t gpu3d_draw_custom(uint64_t ch, uint64_t tid, uint64_t sid, const float *uniforms, size_t n_floats,
                           char *msg, size_t msg_cap) {
     if (msg && msg_cap > 0) msg[0] = 0;
@@ -3308,6 +3472,19 @@ int64_t gpu3d_draw_custom(uint64_t ch, uint64_t tid, uint64_t sid, const float *
         [t->enc setCullMode:MTLCullModeNone];
         if (sh->uniform_floats > 0) {
             [t->enc setFragmentBytes:uniforms length:(NSUInteger)(sh->uniform_floats * 4u) atIndex:0];
+        }
+        for (uint64_t si = 0; si < 2u; si++) {
+            id<MTLTexture> ctex = g3d_white_tex(c);
+            if (sh->tex_ids[si] != 0u) {
+                id txo = g3d_obj_get(c, sh->tex_ids[si]);
+                if ([txo isKindOfClass:[G3DTextureObj class]]) ctex = ((G3DTextureObj *)txo)->tex;
+            }
+            id<MTLSamplerState> csmp = g3d_sampler(c);
+            if (sh->samp_kinds[si] == 1u) csmp = g3d_sampler_repeat(c);
+            else if (sh->samp_kinds[si] == 2u) csmp = g3d_sampler_shadow(c);
+            if (!ctex || !csmp) return G3D_E_ALLOC;
+            [t->enc setFragmentTexture:ctex atIndex:si];
+            [t->enc setFragmentSamplerState:csmp atIndex:si];
         }
         [t->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         return G3D_OK;
@@ -3394,7 +3571,9 @@ int64_t gpu3d_post_free(uint64_t ch, uint64_t pid) {
 // composite (scene + bloom -> exposure -> ACES -> Srgba8, hardware sRGB encode).
 static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t out_tid,
                                      float exposure, float strength, float radius, float threshold,
-                                     uint64_t bloom_enabled, uint64_t halo, uint64_t ssr_id) {
+                                     uint64_t bloom_enabled, uint64_t halo, uint64_t look_on,
+                                     float look_contrast, float look_saturation, float look_split_tone,
+                                     float look_vignette, float look_shoulder, uint64_t ssr_id) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     id po = g3d_obj_get(c, pid);
@@ -3446,7 +3625,7 @@ static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid
                 prev = p->vtex[i];
             }
         }
-        float cu[8];
+        float cu[16];
         cu[0] = exposure;
         cu[1] = strength;
         cu[2] = radius;
@@ -3455,6 +3634,14 @@ static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid
         cu[5] = halo != 0u ? 1.0f : 0.0f;
         cu[6] = ssr_tex != nil ? 1.0f : 0.0f;
         cu[7] = 0.0f;
+        cu[8] = look_on != 0u ? 1.0f : 0.0f;
+        cu[9] = look_contrast;
+        cu[10] = look_saturation;
+        cu[11] = look_split_tone;
+        cu[12] = look_vignette;
+        cu[13] = look_shoulder;
+        cu[14] = 0.0f;
+        cu[15] = 0.0f;
         g3d_encode_post_pass(c, cb, out->tex, p_comp, cu, sizeof(cu),
                              hdr->tex, p->vtex[0], p->vtex[1], p->vtex[2], p->vtex[3], p->vtex[4],
                              ssr_tex != nil ? ssr_tex : g3d_white_tex(c), 7);
@@ -3753,17 +3940,24 @@ int64_t gpu3d_ao_compute(uint64_t ch, uint64_t aid, uint64_t tid,
 
 int64_t gpu3d_post_process(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t out_tid,
                            float exposure, float strength, float radius, float threshold,
-                           uint64_t bloom_enabled, uint64_t halo) {
+                           uint64_t bloom_enabled, uint64_t halo,
+                           uint64_t look_on, float look_contrast, float look_saturation,
+                           float look_split_tone, float look_vignette, float look_shoulder) {
     return g3d_post_process_impl(ch, pid, hdr_tid, out_tid, exposure, strength, radius, threshold,
-                                 bloom_enabled, halo, 0u);
+                                 bloom_enabled, halo, look_on, look_contrast, look_saturation,
+                                 look_split_tone, look_vignette, look_shoulder, 0u);
 }
 
 int64_t gpu3d_post_process_ssr(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t out_tid,
                                float exposure, float strength, float radius, float threshold,
-                               uint64_t bloom_enabled, uint64_t halo, uint64_t ssr_id) {
+                               uint64_t bloom_enabled, uint64_t halo,
+                               uint64_t look_on, float look_contrast, float look_saturation,
+                               float look_split_tone, float look_vignette, float look_shoulder,
+                               uint64_t ssr_id) {
     if (ssr_id == 0u) return G3D_E_INPUT;
     return g3d_post_process_impl(ch, pid, hdr_tid, out_tid, exposure, strength, radius, threshold,
-                                 bloom_enabled, halo, ssr_id);
+                                 bloom_enabled, halo, look_on, look_contrast, look_saturation,
+                                 look_split_tone, look_vignette, look_shoulder, ssr_id);
 }
 
 // --- v0.14.0: SSR scene-post pass (half-res raw + blur) ----------------------------------------
@@ -3774,6 +3968,10 @@ static id<MTLRenderPipelineState> g3d_ssr_raw_pso(G3DContextObj *c) {
 
 static id<MTLRenderPipelineState> g3d_ssr_blur_pso(G3DContextObj *c) {
     return g3d_post_pso(c, @"ssr_blur", @"g3d_ssr_blur_fs", MTLPixelFormatRGBA16Float);
+}
+
+static id<MTLRenderPipelineState> g3d_ssr_blur_v14_pso(G3DContextObj *c) {
+    return g3d_post_pso(c, @"ssr_blur_v14", @"g3d_ssr_blur_v14_fs", MTLPixelFormatRGBA16Float);
 }
 
 static void g3d_encode_ssr_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<MTLRenderPipelineState> pso,
@@ -3828,7 +4026,8 @@ double gpu3d_ssr_ms(uint64_t ch, uint64_t sid) {
 int64_t gpu3d_ssr_compute(uint64_t ch, uint64_t sid, uint64_t tid,
                           const float *proj, size_t proj_n, const float *inv_proj, size_t inv_n,
                           const float *view, size_t view_n,
-                          float steps, float max_dist, float thickness, float strength) {
+                          float steps, float max_dist, float thickness, float strength,
+                          uint64_t full_res, uint64_t replace_env) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     id so = g3d_obj_get(c, sid);
@@ -3848,15 +4047,18 @@ int64_t gpu3d_ssr_compute(uint64_t ch, uint64_t sid, uint64_t tid,
     @autoreleasepool {
         uint32_t aw = (t->w + 1u) / 2u;
         uint32_t ah = (t->h + 1u) / 2u;
-        if (p->w != t->w || p->h != t->h || !p->raw || !p->blur) {
-            p->raw = nil; p->blur = nil; p->w = 0; p->h = 0;
+        uint32_t bf = full_res != 0u ? 1u : 0u;
+        uint32_t bw = bf ? t->w : aw;
+        uint32_t bh = bf ? t->h : ah;
+        if (p->w != t->w || p->h != t->h || p->blur_full != bf || !p->raw || !p->blur) {
+            p->raw = nil; p->blur = nil; p->w = 0; p->h = 0; p->blur_full = 0u;
             p->raw = g3d_post_tex(c, aw, ah);
-            p->blur = g3d_post_tex(c, aw, ah);
+            p->blur = g3d_post_tex(c, bw, bh);
             if (!p->raw || !p->blur) return G3D_E_ALLOC;
-            p->w = t->w; p->h = t->h; p->aw = aw; p->ah = ah;
+            p->w = t->w; p->h = t->h; p->aw = aw; p->ah = ah; p->blur_full = bf;
         }
         id<MTLRenderPipelineState> p_raw = g3d_ssr_raw_pso(c);
-        id<MTLRenderPipelineState> p_blur = g3d_ssr_blur_pso(c);
+        id<MTLRenderPipelineState> p_blur = bf ? g3d_ssr_blur_pso(c) : g3d_ssr_blur_v14_pso(c);
         if (!p_raw || !p_blur) return G3D_E_PIPELINE;
         // env face set (sharp/rough) from context, else white stand-ins.
         id<MTLTexture> env_sharp = g3d_white_tex(c);
@@ -3887,17 +4089,20 @@ int64_t gpu3d_ssr_compute(uint64_t ch, uint64_t sid, uint64_t tid,
         su[55] = (float)p->ah;
         su[56] = env_mode;
         su[57] = (float)c->env_faces_px;
-        su[58] = 0.0f;
+        su[58] = replace_env != 0u ? 1.0f : 0.0f;
         su[59] = 0.0f;
         // e0 = zenith rgb + sun.x, e1 = horizon rgb + sun.y, e2 = ground rgb + sun.z
         su[60] = c->env_zenith[0]; su[61] = c->env_zenith[1]; su[62] = c->env_zenith[2]; su[63] = c->env_sun[0];
         su[64] = c->env_horizon[0]; su[65] = c->env_horizon[1]; su[66] = c->env_horizon[2]; su[67] = c->env_sun[1];
         su[68] = c->env_ground[0]; su[69] = c->env_ground[1]; su[70] = c->env_ground[2]; su[71] = c->env_sun[2];
         su[72] = c->env_enabled ? 1.0f : 0.0f; su[73] = (float)c->env_faces_px; su[74] = 0.0f; su[75] = 0.0f;
-        // G3DSsrBlurU: p = (strength, 0, 0, 0), q = (w, h, aw, ah)
-        float bu[8];
-        bu[0] = strength; bu[1] = 0.0f; bu[2] = 0.0f; bu[3] = 0.0f;
-        bu[4] = (float)t->w; bu[5] = (float)t->h; bu[6] = (float)p->aw; bu[7] = (float)p->ah;
+        // G3DSsrBlurU (full-res bilateral): inv_proj[16], p = (strength, thickness, 0, 0),
+        // q = (w, h, aw, ah) = 24 floats. v14 fallback: p = (strength, 0, 0, 0), q = (w, h, aw, ah).
+        float bu[24];
+        memset(bu, 0, sizeof(bu));
+        memcpy(bu, inv_proj, 16u * sizeof(float));
+        bu[16] = strength; bu[17] = thickness; bu[18] = 0.0f; bu[19] = 0.0f;
+        bu[20] = (float)t->w; bu[21] = (float)t->h; bu[22] = (float)p->aw; bu[23] = (float)p->ah;
         id<MTLSamplerState> near_s = g3d_sampler_shadow(c);
         id<MTLSamplerState> lin_s = g3d_sampler(c);
         if (!near_s || !lin_s) return G3D_E_ALLOC;
@@ -3906,9 +4111,18 @@ int64_t gpu3d_ssr_compute(uint64_t ch, uint64_t sid, uint64_t tid,
         g3d_encode_ssr_pass(cb, p->raw, p_raw, su, sizeof(su),
                             depth_tex, t->tex, env_sharp, env_rough, 4,
                             near_s, lin_s, lin_s, 3);
-        g3d_encode_ssr_pass(cb, p->blur, p_blur, bu, sizeof(bu),
-                            p->raw, t->tex, nil, nil, 2,
-                            lin_s, nil, nil, 1);
+        if (bf) {
+            g3d_encode_ssr_pass(cb, p->blur, p_blur, bu, sizeof(bu),
+                                p->raw, t->tex, depth_tex, nil, 3,
+                                lin_s, near_s, nil, 2);
+        } else {
+            float bv[8];
+            bv[0] = strength; bv[1] = 0.0f; bv[2] = 0.0f; bv[3] = 0.0f;
+            bv[4] = (float)t->w; bv[5] = (float)t->h; bv[6] = (float)p->aw; bv[7] = (float)p->ah;
+            g3d_encode_ssr_pass(cb, p->blur, p_blur, bv, sizeof(bv),
+                                p->raw, t->tex, nil, nil, 2,
+                                lin_s, nil, nil, 1);
+        }
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {

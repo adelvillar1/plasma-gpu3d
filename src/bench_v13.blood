@@ -415,12 +415,14 @@ priv fn b3_pcf(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } 
     let sc_n = ShadowConfig {
         light_view_proj: lvp, map_size: 1024u64, bias: -0.0004, normal_bias: 0.05,
         slope_bias: 0.0003, pcf: .Normal,
-        cutout_lod_max: -1.0
+        cutout_lod_max: -1.0,
+        softness: 1.0
     }
     let sc_w = ShadowConfig {
         light_view_proj: lvp, map_size: 1024u64, bias: -0.0004, normal_bias: 0.05,
         slope_bias: 0.0003, pcf: .Wide,
-        cutout_lod_max: -1.0
+        cutout_lod_max: -1.0,
+        softness: 1.0
     }
     let smn = ctx.shadow_map(sc_n)?
     let smw = ctx.shadow_map(sc_w)?

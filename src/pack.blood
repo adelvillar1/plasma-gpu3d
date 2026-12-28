@@ -463,10 +463,12 @@ pub fn mesh_uniform_floats(
     out.push(emissive_map_strength)
     out.push(alpha)
     out.push(0.0)
+    // v0.15.0: `params.w` (the old pcf_wide flag) carries the Pcf.Wide tap
+    // spread = softness (1.0 default -> exact v0.14 arithmetic); 0.0 = Normal/off.
     let pcf_wide: f32 = match shadow {
         .Some(s) => match s.pcf {
             .Normal => 0.0,
-            .Wide => 1.0
+            .Wide => s.softness
         }
         .None => 0.0
     }
