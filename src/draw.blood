@@ -84,11 +84,27 @@ pub struct Wind {
     pub height: f32
     /// World XZ wind direction (finite, non-zero; normalised in the shader).
     pub dir: [f32; 2]
+    /// Per-vertex leaf flutter amplitude in world metres (v0.14.0; `>= 0`,
+    /// finite; default 0 = off / exact v0.13 sway).
+    pub flutter_amp: f32
+    /// Flutter angular frequency in rad/s (finite; default 0 = off).
+    pub flutter_freq: f32
 }
 
 /// Builds a `Wind` from `(amp, freq, height, dir)`; see `Wind` for the formula.
 pub fn Wind.new(amp: f32, freq: f32, height: f32, dir: [f32; 2]) -> Wind {
-    Wind { amp: amp, freq: freq, height: height, dir: dir }
+    Wind { amp: amp, freq: freq, height: height, dir: dir, flutter_amp: 0.0, flutter_freq: 0.0 }
+}
+
+/// Builds a `Wind` with sway + leaf flutter (`flutter_amp` metres at the top,
+/// `flutter_freq` rad/s; both 0 = the v0.13 sway-only path, byte-identical).
+pub fn Wind.new_flutter(
+    amp: f32, freq: f32, height: f32, dir: [f32; 2], flutter_amp: f32, flutter_freq: f32,
+) -> Wind {
+    Wind {
+        amp: amp, freq: freq, height: height, dir: dir,
+        flutter_amp: flutter_amp, flutter_freq: flutter_freq,
+    }
 }
 
 /// True when `w` is a valid `Wind`: all fields finite, `amp >= 0`, `height > 0`,
@@ -99,7 +115,9 @@ pub fn wind_valid(w: Wind) -> bool {
     let fin = fin && w.freq - w.freq == 0.0
     let fin = fin && w.height - w.height == 0.0
     let fin = fin && w.dir[0] - w.dir[0] == 0.0 && w.dir[1] - w.dir[1] == 0.0
-    fin && w.amp >= 0.0 && w.height > 0.0 && (w.dir[0] != 0.0 || w.dir[1] != 0.0)
+    let fin = fin && w.flutter_amp - w.flutter_amp == 0.0
+    let fin = fin && w.flutter_freq - w.flutter_freq == 0.0
+    fin && w.amp >= 0.0 && w.flutter_amp >= 0.0 && w.height > 0.0 && (w.dir[0] != 0.0 || w.dir[1] != 0.0)
 }
 
 /// Per-mesh aerial-perspective in-scatter for `MeshOpts.aerial` (v0.13.0;
@@ -366,6 +384,27 @@ pub struct MeshOpts {
     /// cards keep a warm rim glow (~0.35 recommended). `0.0` is exact v0.12.
     /// Validated; only active when `translucency > 0`.
     pub backlight_floor: f32
+    /// Detail layer B normal tile at slot 8 / sampler 6 (v0.14.0; reassigned
+    /// from the deferred interior slot — KI-46 NO-GO; `.None` = off).
+    pub detail2_texture: Option<Texture>
+    /// Detail layer B UV scale (default 1.0, finite > 0; mesh UV only).
+    pub detail2_scale: f32
+    /// Detail layer B normal strength in `[0, 1]` (default 0.0 = off); masked
+    /// by ORM alpha when an ORM map is bound.
+    pub detail2_strength: f32
+    /// Steep-parallax height scale in UV units (default 0.0 = off; `[0, 0.5]`);
+    /// height comes from the slot-9 detail tile alpha channel.
+    pub detail_parallax: f32
+    /// Parallax layer taps (`8` or `16`; valid `1..=32`, default 8).
+    pub detail_parallax_steps: u64
+    /// Foliage transmission mode (v0.14.0; default false = exact v0.13
+    /// formula). When true, `translucency` transmission is masked by ORM alpha
+    /// and gains a view-dependent forward-scatter term `0.5 * (V·L)^4`.
+    pub leaf_transmission: bool
+    /// Marks this mesh as a screen-space-reflection receiver (v0.14.0;
+    /// default false). The mesh fragment packs a 5+5-bit Fresnel weight and
+    /// roughness into the scene target alpha for `SsrPass.compute`.
+    pub ssr: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -471,6 +510,13 @@ pub fn MeshOpts.default() -> MeshOpts {
         aerial: .None,
         wind: .None,
         backlight_floor: 0.0,
+        detail2_texture: .None,
+        detail2_scale: 1.0,
+        detail2_strength: 0.0,
+        detail_parallax: 0.0,
+        detail_parallax_steps: 8u64,
+        leaf_transmission: false,
+        ssr: false,
     }
 }
 
@@ -499,6 +545,12 @@ pub fn mat_params_valid(opts: MeshOpts) -> bool {
     let ok = ok && opts.detail_scale - opts.detail_scale == 0.0 && opts.detail_scale > 0.0
     let ok = ok && opts.detail_strength - opts.detail_strength == 0.0
     let ok = ok && opts.detail_strength >= 0.0 && opts.detail_strength <= 1.0
+    let ok = ok && opts.detail2_scale - opts.detail2_scale == 0.0 && opts.detail2_scale > 0.0
+    let ok = ok && opts.detail2_strength - opts.detail2_strength == 0.0
+    let ok = ok && opts.detail2_strength >= 0.0 && opts.detail2_strength <= 1.0
+    let ok = ok && opts.detail_parallax - opts.detail_parallax == 0.0
+    let ok = ok && opts.detail_parallax >= 0.0 && opts.detail_parallax <= 0.5
+    let ok = ok && opts.detail_parallax_steps >= 1u64 && opts.detail_parallax_steps <= 32u64
     match opts.aerial {
         .Some(a) => {
             let a_ok = a.colour[0] - a.colour[0] == 0.0 && a.colour[0] >= 0.0
@@ -669,7 +721,8 @@ priv fn draw_shadow_opt(rt: RenderTarget, opts: MeshOpts) -> Option<ShadowConfig
             bias: info[16],
             normal_bias: info[17],
             slope_bias: info[19],
-            pcf: if info[20] > 0.5 { .Wide } else { .Normal }
+            pcf: if info[20] > 0.5 { .Wide } else { .Normal },
+            cutout_lod_max: -1.0
         })
     } else {
         .None
@@ -811,6 +864,10 @@ pub fn RenderTarget.draw_mesh(
         .Some(t) => t.id
         .None => 0u64
     }
+    let detail2_id: u64 = match opts.detail2_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
@@ -828,6 +885,7 @@ pub fn RenderTarget.draw_mesh(
         normal_id,
         orm_id,
         detail_id,
+        detail2_id,
         uniforms.view_of(),
         flags,
         opts.alpha_cutoff,
@@ -897,6 +955,10 @@ pub fn RenderTarget.draw_mesh_instanced(
         .Some(t) => t.id
         .None => 0u64
     }
+    let detail2_id: u64 = match opts.detail2_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
     let flags: u64 =
         (if opts.cull_back { 1u64 } else { 0u64 })
         + (if opts.depth_test { 2u64 } else { 0u64 })
@@ -915,6 +977,7 @@ pub fn RenderTarget.draw_mesh_instanced(
         normal_id,
         orm_id,
         detail_id,
+        detail2_id,
         uniforms.view_of(),
         flags,
         opts.alpha_cutoff,

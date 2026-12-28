@@ -461,7 +461,8 @@ test "instanced shadow depth pass matches per-instance shadow casters and cast_s
             normal_bias: 0.0,
             slope_bias: 0.0,
             pcf: .Normal,
-        }
+        cutout_lod_max: -1.0
+    }
         let sm = ctx.shadow_map(cfg)?
         rt.set_shadow(.Some(sm))?
 

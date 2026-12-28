@@ -11,7 +11,7 @@ pub const MESH_VERTEX_FLOATS: u64 = 8
 /// 640 bytes. Five always-zero `.w` lanes of the v0.12 prefix are reclaimed for
 /// v0.13 scalar parameters (ambient.w, emissive.w, tint.w, fog_params.w,
 /// hemi_ground.w); defaults write 0.0 there, so v0.12 output stays byte-identical.
-pub const MESH_UNIFORM_FLOATS: u64 = 160
+pub const MESH_UNIFORM_FLOATS: u64 = 168
 /// Floats per instance record in an `InstanceBatch` (v0.12.0): 16-float
 /// column-major model matrix + tint RGB + uv_flip.
 pub const INSTANCE_FLOATS: u64 = 20
@@ -389,6 +389,16 @@ pub fn mesh_uniform_floats(
     }
     let detail_scale: f32 = if detail_on { mat.detail_scale } else { 0.0 }
     let detail_strength: f32 = if detail_on { mat.detail_strength } else { 0.0 }
+    let detail2_on: bool = match mat.detail2_texture {
+        .Some(_) => detail_on && mat.detail2_strength > 0.0,
+        .None => false
+    }
+    let parallax_on: bool = detail_on && mat.detail_normal && mat.detail_parallax > 0.0
+        && !mat.detail_world_uv
+    let detail2_scale: f32 = if detail2_on { mat.detail2_scale } else { 0.0 }
+    let detail2_strength: f32 = if detail2_on { mat.detail2_strength } else { 0.0 }
+    let parallax_scale: f32 = if parallax_on { mat.detail_parallax } else { 0.0 }
+    let parallax_steps: f32 = if parallax_on { mat.detail_parallax_steps.to_f32() } else { 0.0 }
     let aerial_on = false
     let aerial_c0 = 0.0
     let aerial_c1 = 0.0
@@ -418,6 +428,9 @@ pub fn mesh_uniform_floats(
         + (if detail_on && mat.detail_world_uv { 4u64 } else { 0u64 })
         + (if aerial_on { 8u64 } else { 0u64 })
         + (if detail_on && mat.detail_normal { 32u64 } else { 0u64 })
+        + (if mat.ssr { 64u64 } else { 0u64 })
+        + (if mat.leaf_transmission { 128u64 } else { 0u64 })
+        + (if detail2_on { 256u64 } else { 0u64 })
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
     for i in 0..16u64 {
         out.push(model.m[i])
@@ -579,6 +592,23 @@ pub fn mesh_uniform_floats(
     out.push(aerial_c1)
     out.push(aerial_c2)
     out.push(aerial_density)
+    // v0.14.0 tail: mat_params7 (detail2/parallax), mat_params8 (flutter)
+    out.push(detail2_scale)
+    out.push(detail2_strength)
+    out.push(parallax_scale)
+    out.push(parallax_steps)
+    match mat.wind {
+        .Some(w) => {
+            out.push(w.flutter_amp)
+            out.push(w.flutter_freq)
+        }
+        .None => {
+            out.push(0.0)
+            out.push(0.0)
+        }
+    }
+    out.push(0.0)
+    out.push(0.0)
     out
 }
 

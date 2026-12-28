@@ -172,3 +172,45 @@ pub fn PostChain.process(
         fail map_error(rc)
     }
 }
+
+/// v0.14.0: post-process with an SSR scene-post result added to the scene
+/// colour before exposure/ACES (half-res blurred reflection delta). `hdr` must
+/// be the target the `SsrPass.compute` ran on (same size).
+pub fn PostChain.process_ssr(
+    chain: PostChain,
+    hdr: RenderTarget,
+    out: RenderTarget,
+    settings: PostSettings,
+    ssr: SsrPass,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if hdr.format is .Srgba8 {
+        fail .UnsupportedFormat
+    }
+    if out.format is .Rgba16f {
+        fail .UnsupportedFormat
+    }
+    if hdr.w != out.w || hdr.h != out.h {
+        fail .BadInput
+    }
+    let bloom: u64 = if settings.bloom_enabled { 1u64 } else { 0u64 }
+    let halo: u64 = match settings.alpha_mode {
+        .SceneAlpha => 0u64
+        .HaloDilate => 1u64
+    }
+    let rc = GpuMetal.gpu3d_post_process_ssr(
+        hdr.ctx.handle,
+        chain.id,
+        hdr.id,
+        out.id,
+        settings.exposure,
+        settings.bloom_strength,
+        settings.bloom_radius,
+        settings.bloom_threshold,
+        bloom,
+        halo,
+        ssr.id,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

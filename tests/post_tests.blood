@@ -1251,16 +1251,18 @@ test "Pcf.Wide widens the shadow penumbra and Pcf.Normal matches the default" {
             bias: 0.0,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        }
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    }
         let cfg_wide = ShadowConfig {
             light_view_proj: lvp,
             map_size: 64u64,
             bias: 0.0,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Wide
-        }
+            pcf: .Wide,
+        cutout_lod_max: -1.0
+    }
         let img_n = render_pcf_ground(rt, ctx, ground, box, cam, sun_up, cfg_norm)?
         // Default Normal render is byte-identical to the explicit Normal config.
         let img_def = render_pcf_ground(rt, ctx, ground, box, cam, sun_up, cfg_new)?

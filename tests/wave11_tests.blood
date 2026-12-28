@@ -1,0 +1,1521 @@
+/// Wave 11 engine surface (gpu3d v0.14.0): SSR scene-post pass, detail
+/// layer B at slot 8 + parallax, foliage transmission + wind flutter/normals,
+/// shadow-pass cutout LOD clamp dapple. Headless Metal; also prints probe
+/// numbers for BENCH.md.
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w11_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w11_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn w11_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w11_luma_at(img: png.Image, x: u64, y: u64) -> f64 {
+    let p = w11_px(img, x, y)
+    0.299 * p[0].to_f64() + 0.587 * p[1].to_f64() + 0.114 * p[2].to_f64()
+}
+
+priv fn w11_max_diff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let d = w11_adiff(a.rgba[i], b.rgba[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+priv fn w11_cam(eye: [f64; 3], target: [f64; 3], fov: f32) -> Camera {
+    let up: [f64; 3] = [0.0, 1.0, 0.0]
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(target[0], target[1], target[2]),
+        geom.Vec3.new(up[0], up[1], up[2]),
+        fov, 0.05, 200.0,
+    )
+}
+
+/// Vertical wall quad x in [-hw, hw], y in [0, hh], z = 0, normal +Z, UV 0..1.
+priv fn w11_wall(ctx: GpuContext, hw: f32, hh: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    // BL, BR, TR, TL (front CCW seen from +Z)
+    pos.push(-hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(hh)
+    pos.push(0.0)
+    pos.push(-hw)
+    pos.push(hh)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Ground quad y=0, xz in [-half, half], normal +Y.
+priv fn w11_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w11_box_face(
+    mut pos: Vec<f32>, mut nrm: Vec<f32>, mut uv: Vec<f32>, mut idx: Vec<u32>,
+    cx: f32, cy: f32, cz: f32,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> () {
+    let base = pos.len() / 3u64
+    let xs: [f32; 4] = [cx - ax - bx, cx + ax - bx, cx + ax + bx, cx - ax + bx]
+    let ys: [f32; 4] = [cy - ay - by, cy + ay - by, cy + ay + by, cy - ay + by]
+    let zs: [f32; 4] = [cz - az - bz, cz + az - bz, cz + az + bz, cz - az + bz]
+    for i in 0..4u64 {
+        pos.push(xs[i])
+        pos.push(ys[i])
+        pos.push(zs[i])
+        nrm.push(nx)
+        nrm.push(ny)
+        nrm.push(nz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    idx.push(base.to_u32())
+    idx.push((base + 1u64).to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push(base.to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push((base + 3u64).to_u32())
+}
+
+priv fn w11_box(
+    ctx: GpuContext,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(24u64 * 3u64)
+    let nrm = Vec.with_capacity<f32>(24u64 * 3u64)
+    let uv = Vec.with_capacity<f32>(24u64 * 2u64)
+    let idx = Vec.with_capacity<u32>(36u64)
+    w11_box_face(mut pos, mut nrm, mut uv, mut idx, cx + hx, cy, cz, 0.0, hy, 0.0, 0.0, 0.0, hz, 1.0, 0.0, 0.0)
+    w11_box_face(mut pos, mut nrm, mut uv, mut idx, cx - hx, cy, cz, 0.0, 0.0, hz, 0.0, hy, 0.0, -1.0, 0.0, 0.0)
+    w11_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy + hy, cz, 0.0, 0.0, hz, hx, 0.0, 0.0, 0.0, 1.0, 0.0)
+    w11_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy - hy, cz, hx, 0.0, 0.0, 0.0, 0.0, hz, 0.0, -1.0, 0.0)
+    w11_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz + hz, hx, 0.0, 0.0, 0.0, hy, 0.0, 0.0, 0.0, 1.0)
+    w11_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz - hz, 0.0, hy, 0.0, hx, 0.0, 0.0, 0.0, 0.0, -1.0)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w11_solid_rgba(side: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for _ in 0..(side * side) {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(a)
+    }
+    v
+}
+
+priv fn w11_atlas_solid(mut a: EnvAtlas, face: u64, r: u8, g: u8, b: u8) -> () {
+    let fp = a.face_px
+    let col = face % 3u64
+    let row = face / 3u64
+    let y = 0u64
+    while y < fp {
+        let x = 0u64
+        while x < fp {
+            let d = ((row * fp + y) * a.w + col * fp + x) * 4u64
+            a.sharp[d] = r
+            a.sharp[d + 1u64] = g
+            a.sharp[d + 2u64] = b
+            a.sharp[d + 3u64] = 255u8
+            a.rough[d] = r
+            a.rough[d + 1u64] = g
+            a.rough[d + 2u64] = b
+            a.rough[d + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+/// Sky-like six-face atlas: +X warm, -X cool, +Y blue zenith, -Y dark ground,
+/// +Z bright horizon, -Z dark cool.
+priv fn w11_atlas_sky(px: u64) -> EnvAtlas {
+    let a = env_atlas_new(px, 0u64)
+    let fs: [[u8; 3]; 6] = [
+        [210, 160, 115], [95, 120, 155], [110, 165, 235],
+        [72, 66, 58], [225, 200, 165], [58, 68, 88],
+    ]
+    for f in 0..6u64 {
+        w11_atlas_solid(mut a, f, fs[f][0], fs[f][1], fs[f][2])
+    }
+    a
+}
+
+/// Rect stats (mean luma, variance, count) in sRGB luma units on img rect.
+priv fn w11_rect_stats(img: png.Image, x0: u64, y0: u64, x1: u64, y1: u64) -> (f64, f64, u64) {
+    let n = 0u64
+    let sum = 0.0
+    let ss = 0.0
+    let y = y0
+    while y < y1 && y < img.h {
+        let x = x0
+        while x < x1 && x < img.w {
+            let v = w11_luma_at(img, x, y)
+            sum += v
+            ss += v * v
+            n += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if n == 0u64 {
+        return (0.0, 0.0, 0u64)
+    }
+    let mean = sum / n.to_f64()
+    let var = ss / n.to_f64() - mean * mean
+    (mean, var, n)
+}
+
+priv fn w11_mean_linear_ratio(on: png.Image, off: png.Image, thresh: u8) -> (f64, f64, u64) {
+    let sum = 0.0
+    let n = 0u64
+    let sum_on = 0.0
+    let sum_off = 0.0
+    for i in 0..(off.w * off.h) {
+        let at = i * 4u64
+        if off.rgba[at + 1u64] > thresh {
+            let a = linear_from_srgb8(off.rgba[at + 1u64]).to_f64() + linear_from_srgb8(off.rgba[at]).to_f64() * 0.5
+            let b = linear_from_srgb8(on.rgba[at + 1u64]).to_f64() + linear_from_srgb8(on.rgba[at]).to_f64() * 0.5
+            sum_on += b
+            sum_off += a
+            if a > 0.0001 {
+                sum += b / a
+                n += 1u64
+            }
+        }
+    }
+    let mr = if n == 0u64 { 0.0 } else { sum / n.to_f64() }
+    (mr, if sum_off > 0.0 { sum_on / sum_off } else { 0.0 }, n)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure: uniform budget + validation of the new fields
+// ---------------------------------------------------------------------------------------------
+
+test "wave11 uniform 168 floats: detail2/parallax/flutter lanes and validation" {
+    assert MESH_UNIFORM_FLOATS == 168u64
+    let env = EnvSky.off()
+    let o = MeshOpts.default()
+    assert o.detail2_texture is .None && o.detail2_strength == 0.0 && o.detail_parallax == 0.0
+    assert o.detail_parallax_steps == 8u64 && !o.leaf_transmission && !o.ssr
+    o.detail_texture = .Some(Texture { id: 1u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None })
+    o.detail_normal = true
+    o.detail_world_uv = false
+    o.detail2_texture = .Some(Texture { id: 2u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None })
+    o.detail2_scale = 8.0
+    o.detail2_strength = 0.4
+    o.detail_parallax = 0.04
+    o.detail_parallax_steps = 16u64
+    o.leaf_transmission = true
+    o.ssr = true
+    o.wind = .Some(Wind.new_flutter(0.3, 1.2, 2.0, [1.0, 0.0], 0.05, 7.0))
+    let u = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u.len() == 168u64
+    // extra flags: detail 2 | detail_normal 32 | ssr 64 | leaf 128 | detail2 256 = 482
+    assert u[155] == 482.0
+    // mat_params7: (detail2_scale, detail2_strength, parallax_scale, parallax_steps)
+    assert u[160] == 8.0 && u[161] == 0.4 && u[162] == 0.04 && u[163] == 16.0
+    // mat_params8: (flutter_amp, flutter_freq, 0, 0)
+    assert u[164] == 0.05 && u[165] == 7.0 && u[166] == 0.0 && u[167] == 0.0
+    assert mat_params_valid(o)
+    let b1 = MeshOpts.default()
+    b1.detail2_scale = 0.0
+    assert !mat_params_valid(b1)
+    let b2 = MeshOpts.default()
+    b2.detail2_strength = 1.5
+    assert !mat_params_valid(b2)
+    let b3 = MeshOpts.default()
+    b3.detail_parallax = 0.9
+    assert !mat_params_valid(b3)
+    let b4 = MeshOpts.default()
+    b4.detail_parallax_steps = 64u64
+    assert !mat_params_valid(b4)
+    assert wind_valid(Wind.new_flutter(0.2, 1.0, 2.0, [1.0, 0.0], 0.05, 7.0))
+    assert !wind_valid(Wind.new_flutter(0.2, 1.0, 2.0, [1.0, 0.0], -0.05, 7.0))
+    assert Ssr.default().steps == 24u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. SSR scene-post pass
+// ---------------------------------------------------------------------------------------------
+
+test "wave11 SSR scene-post: quality vs env, steps 12/24/48 GPU ms, off byte-identical" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let ctx = GpuContext.new()?
+        let w = 1280u64
+        let h = 880u64
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 4u64, depth_readable: true })?
+        let hdr = hdr
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let sp = ctx.ssr_pass()?
+        let ground = w11_ground(ctx, 80.0)?
+        let tower = w11_box(ctx, 0.0, 9.0, -4.0, 4.0, 9.0, 4.0)?
+        let b1 = w11_box(ctx, -9.0, 2.0, -1.0, 2.0, 2.0, 2.0)?
+        let b2 = w11_box(ctx, 8.0, 3.0, -2.0, 2.0, 3.0, 2.0)?
+        let b3 = w11_box(ctx, 4.5, 1.2, 3.2, 1.2, 1.2, 1.2)?
+        let b4 = w11_box(ctx, -4.5, 6.5, 4.5, 2.5, 6.5, 1.5)?
+        let t_ground = ctx.texture(w11_solid_rgba(4u64, 190u8, 190u8, 185u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_tower = ctx.texture(w11_solid_rgba(4u64, 70u8, 80u8, 95u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_orange = ctx.texture(w11_solid_rgba(4u64, 230u8, 120u8, 50u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_teal = ctx.texture(w11_solid_rgba(4u64, 40u8, 170u8, 160u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_red = ctx.texture(w11_solid_rgba(4u64, 210u8, 60u8, 70u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let t_orm = ctx.texture(w11_solid_rgba(4u64, 255u8, 40u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let atlas = w11_atlas_sky(64u64)
+        let set = ctx.env_faces_upload(atlas)?
+        ctx.set_env([0.16, 0.28, 0.50], [0.55, 0.62, 0.70], [0.12, 0.11, 0.10], [0.4, 0.6, 0.5])?
+        ctx.set_env_faces(set)?
+        let cam = w11_cam([6.0, 2.2, 12.0], [-1.0, 5.5, -3.0], 1.1)
+        let sun = geom.Vec3.new(0.45, 0.8, 0.35)
+        let base = MeshOpts.default()
+        base.sun_dir = sun
+        base.sun_color = [0.95, 0.88, 0.78]
+        base.ambient = [0.15, 0.16, 0.19]
+        base.hemi = .Some(Hemi.new([0.26, 0.30, 0.36], [0.08, 0.08, 0.09]))
+        base.roughness = 0.85
+        base.specular = 0.25
+        let og = base.clone()
+        og.albedo = .Some(t_ground)
+        let ot = base.clone()
+        ot.albedo = .Some(t_tower)
+        ot.orm_texture = .Some(t_orm)
+        ot.roughness = 1.0
+        ot.specular = 1.0
+        ot.metallic = 0.0
+        ot.env_reflect = 8.0
+        ot.ssr = true
+        let ob1 = base.clone()
+        ob1.albedo = .Some(t_orange)
+        let ob2 = base.clone()
+        ob2.albedo = .Some(t_teal)
+        let ob3 = base.clone()
+        ob3.albedo = .Some(t_red)
+        let ob4 = base.clone()
+        ob4.albedo = .Some(t_orange)
+        let clear: [f32; 4] = [0.05, 0.07, 0.11, 1.0]
+        let settings = PostSettings.default()
+        // draw one scene frame helper inline: ground, blocks, tower glass
+        // (a) render scene once with SSR flags packed in alpha.
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, og)?
+        hdr.draw_mesh(b1, cam, ob1)?
+        hdr.draw_mesh(b2, cam, ob2)?
+        hdr.draw_mesh(b3, cam, ob3)?
+        hdr.draw_mesh(b4, cam, ob4)?
+        hdr.draw_mesh(tower, cam, ot)?
+        hdr.end_frame()?
+        // env-only output (SSR off)
+        chain.process(hdr, out, settings)?
+        let img_off = out.readback_rgba8()?
+        let png_off = readback_png(out)?
+        std.sys.Fs.write("tests/out/wave11_ssr_off.png", png_off)?
+        // SSR on (24 steps)
+        let ssr24 = Ssr.new(24u64, 30.0, 0.5, 1.0)
+        sp.compute(hdr, cam, ssr24)?
+        chain.process_ssr(hdr, out, settings, sp)?
+        let img_on = out.readback_rgba8()?
+        let png_on = readback_png(out)?
+        std.sys.Fs.write("tests/out/wave11_ssr_on.png", png_on)?
+        // tower pane probe: fixed box around the projected front-face centre (0, 7, 0)
+        let aspect = w.to_f32() / h.to_f32()
+        let tx0: u64 = 540u64
+        let ty0: u64 = 120u64
+        let tx1: u64 = 740u64
+        let ty1: u64 = 420u64
+        if cam.project(aspect, w.to_f32(), h.to_f32(), geom.Vec3.new(0.0, 7.0, 0.0)) is .Some(pt) {
+            let cx = pt.0.to_f64()
+            let cy = pt.1.to_f64()
+            w11_out("ssr_probe_center=${cx},${cy}\n")
+        }
+        // count pixels changed by > 8 DN (reflection visible)
+        let nchg = 0u64
+        for i in 0..(w * h) {
+            let at = i * 4u64
+            let d0 = w11_adiff(img_off.rgba[at], img_on.rgba[at])
+            let d1 = w11_adiff(img_off.rgba[at + 1u64], img_on.rgba[at + 1u64])
+            let d2 = w11_adiff(img_off.rgba[at + 2u64], img_on.rgba[at + 2u64])
+            if d0 > 8u64 || d1 > 8u64 || d2 > 8u64 { nchg += 1u64 }
+        }
+        let (mo, vo, no) = w11_rect_stats(img_off, tx0, ty0, tx1, ty1)
+        let (mn, vn, nn) = w11_rect_stats(img_on, tx0, ty0, tx1, ty1)
+        let ratio = if vo > 0.0001 { vn / vo } else { 0.0 }
+        let changed = w11_max_diff(img_off, img_on)
+        // (b) off byte-identical: scene without ssr flag; process vs process_ssr equal.
+        let ot_nossr = base.clone()
+        ot_nossr.albedo = .Some(t_tower)
+        ot_nossr.orm_texture = .Some(t_orm)
+        ot_nossr.roughness = 1.0
+        ot_nossr.specular = 1.0
+        ot_nossr.env_reflect = 8.0
+        ot_nossr.ssr = false
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, og)?
+        hdr.draw_mesh(tower, cam, ot_nossr)?
+        hdr.end_frame()?
+        chain.process(hdr, out, settings)?
+        let off_a = out.readback_rgba8()?
+        sp.compute(hdr, cam, ssr24)?
+        chain.process_ssr(hdr, out, settings, sp)?
+        let off_b = out.readback_rgba8()?
+        let off_ident = w11_max_diff(off_a, off_b)
+        // (c) timing: interleaved A/B blocks (scene+post vs scene+SSR+post_ssr),
+        // 3 blocks of 20 frames each; median delta GPU ms per 1280x880 frame.
+        let frames = 20u64
+        let warm = 8u64
+        let steps_arr: [u64; 3] = [12u64, 24u64, 48u64]
+        for si in 0..3u64 {
+            let st = steps_arr[si]
+            let ssr = Ssr.new(st, 30.0, 0.5, 1.0)
+            let deltas: [f64; 3] = [0.0, 0.0, 0.0]
+            let ssrv: [f64; 3] = [0.0, 0.0, 0.0]
+            let postv: [f64; 3] = [0.0, 0.0, 0.0]
+            let basev: [f64; 3] = [0.0, 0.0, 0.0]
+            for bi in 0..3u64 {
+                // warm
+                for _ in 0..warm {
+                    hdr.begin_frame(clear, 1.0)?
+                    hdr.draw_mesh(ground, cam, og)?
+                    hdr.draw_mesh(b1, cam, ob1)?
+                    hdr.draw_mesh(b2, cam, ob2)?
+                    hdr.draw_mesh(b3, cam, ob3)?
+                    hdr.draw_mesh(b4, cam, ob4)?
+                    hdr.draw_mesh(tower, cam, ot)?
+                    hdr.end_frame()?
+                    chain.process(hdr, out, settings)?
+                    hdr.begin_frame(clear, 1.0)?
+                    hdr.draw_mesh(ground, cam, og)?
+                    hdr.draw_mesh(b1, cam, ob1)?
+                    hdr.draw_mesh(b2, cam, ob2)?
+                    hdr.draw_mesh(b3, cam, ob3)?
+                    hdr.draw_mesh(b4, cam, ob4)?
+                    hdr.draw_mesh(tower, cam, ot)?
+                    hdr.end_frame()?
+                    sp.compute(hdr, cam, ssr)?
+                    chain.process_ssr(hdr, out, settings, sp)?
+                }
+                // A: scene + post (SSR off)
+                let base_sum = 0.0
+                for _ in 0..frames {
+                    hdr.begin_frame(clear, 1.0)?
+                    hdr.draw_mesh(ground, cam, og)?
+                    hdr.draw_mesh(b1, cam, ob1)?
+                    hdr.draw_mesh(b2, cam, ob2)?
+                    hdr.draw_mesh(b3, cam, ob3)?
+                    hdr.draw_mesh(b4, cam, ob4)?
+                    hdr.draw_mesh(tower, cam, ot)?
+                    hdr.end_frame()?
+                    chain.process(hdr, out, settings)?
+                    base_sum += hdr.gpu_ms_last() + out.gpu_ms_last()
+                }
+                // B: scene + SSR compute + post_ssr
+                let ssr_sum = 0.0
+                let rg_sum = 0.0
+                let pg_sum = 0.0
+                for _ in 0..frames {
+                    hdr.begin_frame(clear, 1.0)?
+                    hdr.draw_mesh(ground, cam, og)?
+                    hdr.draw_mesh(b1, cam, ob1)?
+                    hdr.draw_mesh(b2, cam, ob2)?
+                    hdr.draw_mesh(b3, cam, ob3)?
+                    hdr.draw_mesh(b4, cam, ob4)?
+                    hdr.draw_mesh(tower, cam, ot)?
+                    hdr.end_frame()?
+                    sp.compute(hdr, cam, ssr)?
+                    chain.process_ssr(hdr, out, settings, sp)?
+                    ssr_sum += hdr.gpu_ms_last() + sp.gpu_ms_last(ctx) + out.gpu_ms_last()
+                    rg_sum += sp.gpu_ms_last(ctx)
+                    pg_sum += out.gpu_ms_last()
+                }
+                let bm = base_sum / frames.to_f64()
+                let sm = ssr_sum / frames.to_f64()
+                basev[bi] = bm
+                ssrv[bi] = rg_sum / frames.to_f64()
+                postv[bi] = pg_sum / frames.to_f64()
+                deltas[bi] = sm - bm
+            }
+            // medians of 3
+            let dmed = deltas[0] + deltas[1] + deltas[2] - std.f64.min(deltas[0], std.f64.min(deltas[1], deltas[2])) - std.f64.max(deltas[0], std.f64.max(deltas[1], deltas[2]))
+            let rmed = ssrv[0] + ssrv[1] + ssrv[2] - std.f64.min(ssrv[0], std.f64.min(ssrv[1], ssrv[2])) - std.f64.max(ssrv[0], std.f64.max(ssrv[1], ssrv[2]))
+            let pmed = postv[0] + postv[1] + postv[2] - std.f64.min(postv[0], std.f64.min(postv[1], postv[2])) - std.f64.max(postv[0], std.f64.max(postv[1], postv[2]))
+            let bmed = basev[0] + basev[1] + basev[2] - std.f64.min(basev[0], std.f64.min(basev[1], basev[2])) - std.f64.max(basev[0], std.f64.max(basev[1], basev[2]))
+            w11_out("wave11_ssr steps=${st} target=1280x880 frames=${frames} blocks=3 base_frame_gpu_ms=${bmed} ssr_gpu_ms=${rmed} post_ssr_gpu_ms=${pmed} delta_gpu_ms=${dmed} delta_blocks=${deltas[0]},${deltas[1]},${deltas[2]} ssr_blocks=${ssrv[0]},${ssrv[1]},${ssrv[2]} tower_rect=${tx0},${ty0}-${tx1},${ty1} n=${no} off_mean=${mo} off_var=${vo} on_mean=${mn} on_var=${vn} var_ratio=${ratio} max_diff_on_off=${changed} off_identical_diff=${off_ident}\n")
+        }
+        // cleanup
+        sp.release(ctx)?
+        chain.release(ctx)?
+        set.sharp.release(ctx)?
+        set.rough.release(ctx)?
+        t_orm.release(ctx)?
+        t_red.release(ctx)?
+        t_teal.release(ctx)?
+        t_orange.release(ctx)?
+        t_tower.release(ctx)?
+        t_ground.release(ctx)?
+        b4.release(ctx)?
+        b3.release(ctx)?
+        b2.release(ctx)?
+        b1.release(ctx)?
+        tower.release(ctx)?
+        ground.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Procedural texture builders (wall bricks + foliage cutout)
+// ---------------------------------------------------------------------------------------------
+
+priv fn w11_clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Brick height field (0 mortar .. 1 brick face), running bond, side x side.
+priv fn w11_brick_height(side: u64, rows: u64, cols: u64) -> Vec<f32> {
+    let hs = Vec.with_capacity<f32>(side * side)
+    let rh = side / rows
+    let cw = side / cols
+    for y in 0..side {
+        for x in 0..side {
+            let r = y / rh
+            let xx = if r % 2u64 == 1u64 { (x + cw / 2u64) % side } else { x }
+            let lx = (xx % cw).to_f32() / cw.to_f32()
+            let ly = (y % rh).to_f32() / rh.to_f32()
+            let ex = (if lx < 0.5 { lx } else { 1.0 - lx }) * 2.0
+            let ey = (if ly < 0.5 { ly } else { 1.0 - ly }) * 2.0
+            let e = if ex < ey { ex } else { ey }
+            let t = w11_clampf((e - 0.10) / 0.22, 0.0, 1.0)
+            let h = t * t * (3.0 - 2.0 * t)
+            hs.push(h)
+        }
+    }
+    hs
+}
+
+/// Tangent-space normal + alpha height RGBA tile from a height field (+v = down).
+priv fn w11_normal_tile(hs: [f32], side: u64, strength: f32) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for y in 0..side {
+        for x in 0..side {
+            let xl = (x + side - 1u64) % side
+            let xr = (x + 1u64) % side
+            let yu = (y + side - 1u64) % side
+            let yd = (y + 1u64) % side
+            let nx = (hs[y * side + xl] - hs[y * side + xr]) * strength
+            let ny = (hs[yu * side + x] - hs[yd * side + x]) * strength
+            let inv = 1.0 / std.f32.sqrt(nx * nx + ny * ny + 1.0)
+            let r = w11_clampf(0.5 + 0.5 * nx * inv, 0.0, 1.0) * 255.0 + 0.5
+            let g = w11_clampf(0.5 + 0.5 * ny * inv, 0.0, 1.0) * 255.0 + 0.5
+            let b = w11_clampf(0.5 + 0.5 * inv, 0.0, 1.0) * 255.0 + 0.5
+            let a = w11_clampf(hs[y * side + x], 0.0, 1.0) * 255.0 + 0.5
+            v.push(r.to_u8())
+            v.push(g.to_u8())
+            v.push(b.to_u8())
+            v.push(a.to_u8())
+        }
+    }
+    v
+}
+
+priv fn w11_brick_albedo(side: u64, rows: u64, cols: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    let rh = side / rows
+    let cw = side / cols
+    for y in 0..side {
+        for x in 0..side {
+            let r = y / rh
+            let xx = if r % 2u64 == 1u64 { (x + cw / 2u64) % side } else { x }
+            let lx = (xx % cw).to_f32() / cw.to_f32()
+            let ly = (y % rh).to_f32() / rh.to_f32()
+            let ex = (if lx < 0.5 { lx } else { 1.0 - lx }) * 2.0
+            let ey = (if ly < 0.5 { ly } else { 1.0 - ly }) * 2.0
+            let e = if ex < ey { ex } else { ey }
+            if e < 0.10 {
+                v.push(150u8)
+                v.push(145u8)
+                v.push(138u8)
+                v.push(255u8)
+            } else {
+                let tint = ((r * 7u64 + (xx / cw)) % 5u64).to_f32() * 6.0
+                let nz = (std.f64.sin(x.to_f64() * 1.7 + y.to_f64() * 2.3) * 10.0).to_f32()
+                v.push(w11_clampf(165.0 + tint + nz, 0.0, 255.0).to_u8())
+                v.push(w11_clampf(92.0 + tint * 0.5 + nz, 0.0, 255.0).to_u8())
+                v.push(w11_clampf(62.0 + nz, 0.0, 255.0).to_u8())
+                v.push(255u8)
+            }
+        }
+    }
+    v
+}
+
+/// Coarse swirl height for detail layer B.
+priv fn w11_swirl_height(side: u64) -> Vec<f32> {
+    let hs = Vec.with_capacity<f32>(side * side)
+    for y in 0..side {
+        for x in 0..side {
+            let fx = x.to_f64() / side.to_f64()
+            let fy = y.to_f64() / side.to_f64()
+            let a = std.f64.sin(fx * 6.2831853 * 2.0) * std.f64.sin(fy * 6.2831853 * 2.0)
+            let b = std.f64.sin(fx * 6.2831853 * 5.0 + 1.0) * 0.35
+            let h = 0.5 + 0.35 * a + 0.12 * b
+            hs.push(w11_clampf(h.to_f32(), 0.0, 1.0))
+        }
+    }
+    hs
+}
+
+/// Leaf cutout tile: 6x6 opaque dots on an 8x8 period (56% coverage) with green
+/// variation; under mips the averaged alpha stays > 0.5 (cuts erode to solid).
+priv fn w11_leaf_rgba(side: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for y in 0..side {
+        for x in 0..side {
+            let inside = (x % 8u64) < 6u64 && (y % 8u64) < 6u64
+            let nz = (std.f64.sin(x.to_f64() * 1.9 + y.to_f64() * 2.7) * 18.0).to_f32()
+            if inside {
+                v.push(w11_clampf(70.0 + nz, 0.0, 255.0).to_u8())
+                v.push(w11_clampf(130.0 + nz, 0.0, 255.0).to_u8())
+                v.push(w11_clampf(48.0 + nz * 0.5, 0.0, 255.0).to_u8())
+                v.push(255u8)
+            } else {
+                v.push(60u8)
+                v.push(110u8)
+                v.push(40u8)
+                v.push(0u8)
+            }
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Detail layer B at slot 8 + parallax (slot-9 alpha height)
+// ---------------------------------------------------------------------------------------------
+
+test "wave11 detail layer B + parallax: A/B pixels, vision sheet, GPU ms per draw" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let ctx = GpuContext.new()?
+        let w = 1280u64
+        let h = 880u64
+        let rt = ctx.target(w, h)?
+        let wall = w11_wall(ctx, 4.0, 5.0)?
+        let cam = w11_cam([3.0, 2.4, 3.2], [0.0, 2.0, 0.0], 0.9)
+        let clear: [f32; 4] = [0.05, 0.06, 0.08, 1.0]
+        // textures: 128 brick base/detail A, 64 swirl detail B
+        let hb = w11_brick_height(128u64, 4u64, 3u64)
+        let t_alb = ctx.texture_mip(w11_brick_albedo(128u64, 4u64, 3u64).view_of(), 128u64, 128u64, true, true)?
+        let t_nrm = ctx.texture_mip(w11_normal_tile(hb.view_of(), 128u64, 3.0).view_of(), 128u64, 128u64, false, true)?
+        let t_detA = ctx.texture_mip(w11_normal_tile(hb.view_of(), 128u64, 6.0).view_of(), 128u64, 128u64, false, true)?
+        let hs = w11_swirl_height(64u64)
+        let t_detB = ctx.texture_mip(w11_normal_tile(hs.view_of(), 64u64, 4.0).view_of(), 64u64, 64u64, false, true)?
+        let t_orm = ctx.texture(w11_solid_rgba(4u64, 255u8, 200u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+        let atlas = w11_atlas_sky(32u64)
+        let set = ctx.env_faces_upload(atlas)?
+        ctx.set_env_faces(set)?
+        let base = MeshOpts.default()
+        base.sun_dir = geom.Vec3.new(-0.75, 0.45, 0.5)
+        base.sun_color = [1.0, 0.95, 0.85]
+        base.ambient = [0.07, 0.075, 0.09]
+        base.hemi = .Some(Hemi.new([0.18, 0.2, 0.24], [0.05, 0.05, 0.05]))
+        base.specular = 0.5
+        base.roughness = 1.0
+        base.env_reflect = 0.4
+        base.albedo = .Some(t_alb)
+        base.normal_texture = .Some(t_nrm)
+        base.normal_strength = 0.6
+        base.orm_texture = .Some(t_orm)
+        base.detail_texture = .Some(t_detA)
+        base.detail_scale = 3.0
+        base.detail_strength = 0.7
+        base.detail_world_uv = false
+        base.detail_normal = true
+        let v0 = base.clone()
+        let v1 = base.clone()
+        v1.detail2_texture = .Some(t_detB)
+        v1.detail2_scale = 6.0
+        v1.detail2_strength = 0.6
+        let v2 = v1.clone()
+        v2.detail_parallax = 0.06
+        v2.detail_parallax_steps = 8u64
+        let v3 = v1.clone()
+        v3.detail_parallax = 0.06
+        v3.detail_parallax_steps = 16u64
+        // render A/B outputs and save sheets
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(wall, cam, v0)?
+        rt.end_frame()?
+        let i0 = rt.readback_rgba8()?
+        std.sys.Fs.write("tests/out/wave11_detail_v0_base.png", readback_png(rt)?)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(wall, cam, v1)?
+        rt.end_frame()?
+        let i1 = rt.readback_rgba8()?
+        std.sys.Fs.write("tests/out/wave11_detail_v1_layerB.png", readback_png(rt)?)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(wall, cam, v2)?
+        rt.end_frame()?
+        let i2 = rt.readback_rgba8()?
+        std.sys.Fs.write("tests/out/wave11_detail_v2_parallax8.png", readback_png(rt)?)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(wall, cam, v3)?
+        rt.end_frame()?
+        let i3 = rt.readback_rgba8()?
+        std.sys.Fs.write("tests/out/wave11_detail_v3_parallax16.png", readback_png(rt)?)?
+        let d01 = w11_max_diff(i0, i1)
+        let d12 = w11_max_diff(i1, i2)
+        let d23 = w11_max_diff(i2, i3)
+        // mean luma of each variant and mean |abs diff| V0 vs V3
+        let sum0 = 0.0
+        let sum1 = 0.0
+        let sum2 = 0.0
+        let sum3 = 0.0
+        let sad03 = 0.0
+        for i in 0..(w * h) {
+            let x = i % w
+            let y = i / w
+            let l0 = w11_luma_at(i0, x, y)
+            let l1 = w11_luma_at(i1, x, y)
+            let l2 = w11_luma_at(i2, x, y)
+            let l3 = w11_luma_at(i3, x, y)
+            sum0 += l0
+            sum1 += l1
+            sum2 += l2
+            sum3 += l3
+            let dd = l3 - l0
+            sad03 += if dd < 0.0 { -dd } else { dd }
+        }
+        let npx = (w * h).to_f64()
+        // timing: 8 draws per frame, 30 frames, warmup 5
+        let frames = 25u64
+        let warm = 5u64
+        let draws = 8u64
+        let variants: [MeshOpts; 4] = [v0, v1, v2, v3]
+        let gpu_arr: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for vi in 0..4u64 {
+            let ov = variants[vi]
+            for _ in 0..warm {
+                rt.begin_frame(clear, 1.0)?
+                for _ in 0..draws {
+                    rt.draw_mesh(wall, cam, ov)?
+                }
+                rt.end_frame()?
+            }
+            let blocks: [f64; 3] = [0.0, 0.0, 0.0]
+            for bi in 0..3u64 {
+                let g = 0.0
+                for _ in 0..frames {
+                    rt.begin_frame(clear, 1.0)?
+                    for _ in 0..draws {
+                        rt.draw_mesh(wall, cam, ov)?
+                    }
+                    rt.end_frame()?
+                    g += rt.gpu_ms_last()
+                }
+                blocks[bi] = g / frames.to_f64()
+            }
+            let mn = blocks[0]
+            let mx = blocks[0]
+            for bi in 1..3u64 {
+                if blocks[bi] < mn { mn = blocks[bi] }
+                if blocks[bi] > mx { mx = blocks[bi] }
+            }
+            gpu_arr[vi] = blocks[0] + blocks[1] + blocks[2] - mn - mx
+        }
+        w11_out("wave11_detail target=1280x880 frames=${frames} draws=${draws} v0_gpu_ms=${gpu_arr[0]} v1_layerB_gpu_ms=${gpu_arr[1]} v2_par8_gpu_ms=${gpu_arr[2]} v3_par16_gpu_ms=${gpu_arr[3]} delta_layerB_gpu_ms_per_draw=${(gpu_arr[1] - gpu_arr[0]) / draws.to_f64()} delta_par8_over_v1_gpu_ms_per_draw=${(gpu_arr[2] - gpu_arr[1]) / draws.to_f64()} delta_par16_over_v1_gpu_ms_per_draw=${(gpu_arr[3] - gpu_arr[1]) / draws.to_f64()} maxdiff_v0_v1=${d01} maxdiff_v1_v2=${d12} maxdiff_v2_v3=${d23} mean_v0=${sum0 / npx} mean_v1=${sum1 / npx} mean_v2=${sum2 / npx} mean_v3=${sum3 / npx} mean_absdiff_v0_v3=${sad03 / npx}\n")
+        ctx.clear_env_faces()?
+        set.sharp.release(ctx)?
+        set.rough.release(ctx)?
+        t_orm.release(ctx)?
+        t_detB.release(ctx)?
+        t_detA.release(ctx)?
+        t_nrm.release(ctx)?
+        t_alb.release(ctx)?
+        wall.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Foliage transmission + wind flutter / normal rotation
+// ---------------------------------------------------------------------------------------------
+
+test "wave11 foliage transmission + wind flutter/normals: A/B ratio, determinism, GPU ms" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let ctx = GpuContext.new()?
+        let w = 1280u64
+        let h = 880u64
+        let rt = ctx.target(w, h)?
+        let clear: [f32; 4] = [0.02, 0.03, 0.05, 1.0]
+        let t_leaf = ctx.texture_mip(w11_leaf_rgba(128u64).view_of(), 128u64, 128u64, true, true)?
+        let t_orm = ctx.texture(w11_solid_rgba(4u64, 255u8, 180u8, 0u8, 200u8).view_of(), 4u64, 4u64, false)?
+        let t_orm0 = ctx.texture(w11_solid_rgba(4u64, 255u8, 180u8, 0u8, 0u8).view_of(), 4u64, 4u64, false)?
+        let card = w11_wall(ctx, 1.0, 2.0)?
+        let cam = w11_cam([0.0, 1.0, 4.0], [0.0, 1.0, 0.0], 0.8)
+        let o = MeshOpts.default()
+        o.albedo = .Some(t_leaf)
+        o.orm_texture = .Some(t_orm)
+        o.alpha_test = true
+        o.alpha_cutoff = 0.5
+        o.double_sided = true
+        o.translucency = 0.85
+        o.receive_shadow = false
+        o.sun_dir = geom.Vec3.new(0.12, 0.08, -0.99)
+        o.sun_color = [1.0, 0.92, 0.8]
+        o.ambient = [0.02, 0.02, 0.03]
+        // A: exact v0.13 translucency; B: leaf_transmission on (ORM alpha + view term)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, o)?
+        rt.end_frame()?
+        let i_off = rt.readback_rgba8()?
+        std.sys.Fs.write("tests/out/wave11_foliage_trans_off.png", readback_png(rt)?)?
+        let ot = o.clone()
+        ot.leaf_transmission = true
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, ot)?
+        rt.end_frame()?
+        let i_on = rt.readback_rgba8()?
+        std.sys.Fs.write("tests/out/wave11_foliage_trans_on.png", readback_png(rt)?)?
+        let (mr, sr, npx) = w11_mean_linear_ratio(i_on, i_off, 70u8)
+        // mask 0 -> transmission gone (black card)
+        let oz = ot.clone()
+        oz.orm_texture = .Some(t_orm0)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, oz)?
+        rt.end_frame()?
+        let i_zero = rt.readback_rgba8()?
+        let (mz, _sz, _nz) = w11_mean_linear_ratio(i_zero, i_off, 70u8)
+        // backlight orientation: sun in front instead of behind -> no back-lit term;
+        // the view term (-V.L)^4 also drops (looking away from sun). Compare
+        // front-on vs front-off (same sun) so only the transmission mode differs.
+        let of = ot.clone()
+        of.sun_dir = geom.Vec3.new(0.12, 0.08, 0.99)
+        let of0 = o.clone()
+        of0.sun_dir = geom.Vec3.new(0.12, 0.08, 0.99)
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, of)?
+        rt.end_frame()?
+        let i_front = rt.readback_rgba8()?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, of0)?
+        rt.end_frame()?
+        let i_front0 = rt.readback_rgba8()?
+        let (mf, _sf, _nf) = w11_mean_linear_ratio(i_front, i_front0, 70u8)
+        // wind: determinism at fixed t, differs across t, flutter differs from sway-only
+        let ow = ot.clone()
+        ow.receive_shadow = true
+        ow.wind = .Some(Wind.new_flutter(0.35, 1.4, 2.0, [1.0, 0.2], 0.06, 7.0))
+        let osway = ot.clone()
+        osway.receive_shadow = true
+        osway.wind = .Some(Wind.new(0.35, 1.4, 2.0, [1.0, 0.2]))
+        ctx.set_time(1.25)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, ow)?
+        rt.end_frame()?
+        let w_a = rt.readback_rgba8()?
+        ctx.set_time(1.25)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, ow)?
+        rt.end_frame()?
+        let w_b = rt.readback_rgba8()?
+        let det_same = std.hash.fnv1a(w_a.rgba) == std.hash.fnv1a(w_b.rgba)
+        ctx.set_time(1.9)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, ow)?
+        rt.end_frame()?
+        let w_c = rt.readback_rgba8()?
+        let det_diff_t = w11_max_diff(w_a, w_c)
+        ctx.set_time(1.25)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(card, cam, osway)?
+        rt.end_frame()?
+        let w_sway = rt.readback_rgba8()?
+        let flutter_diff = w11_max_diff(w_a, w_sway)
+        // shadow follows wind: ground receiver under a wind-driven caster
+        let ground = w11_ground(ctx, 6.0)?
+        let sun = geom.Vec3.new(0.35, 0.85, 0.40)
+        let lvp = geom.Mat4.mul(
+            ortho_projection(5.0, 5.0, 0.5, 30.0),
+            geom.Mat4.look_at(geom.Vec3.new(0.9, 10.0, 2.4), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0)),
+        )
+        let sc = ShadowConfig {
+            light_view_proj: lvp, map_size: 256u64, bias: -0.0004, normal_bias: 0.05,
+            slope_bias: 0.0003, pcf: .Normal, cutout_lod_max: -1.0,
+        }
+        let sm = ctx.shadow_map(sc)?
+        let gopts = MeshOpts.default()
+        gopts.albedo = .None
+        gopts.sun_dir = sun
+        gopts.sun_color = [1.0, 1.0, 1.0]
+        gopts.ambient = [0.1, 0.1, 0.1]
+        let copts = ow.clone()
+        copts.sun_dir = sun
+        copts.sun_color = [1.0, 1.0, 1.0]
+        copts.ambient = [0.1, 0.1, 0.1]
+        copts.cast_shadow = true
+        copts.wind = osway.wind
+        copts.receive_shadow = false
+        let scam = w11_cam([0.0, 3.0, 7.0], [0.0, 0.8, 0.0], 0.8)
+        rt.set_shadow(.Some(sm))?
+        ctx.set_time(1.25)?
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, card, copts)?
+        sm.end(ctx)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, scam, gopts)?
+        rt.draw_mesh(card, scam, copts)?
+        rt.end_frame()?
+        let sh_att = rt.readback_rgba8()?
+        ctx.set_time(0.0)?
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, card, copts)?
+        sm.end(ctx)?
+        ctx.set_time(1.25)?
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(ground, scam, gopts)?
+        rt.draw_mesh(card, scam, copts)?
+        rt.end_frame()?
+        let sh_det = rt.readback_rgba8()?
+        let shadow_follow_diff = w11_max_diff(sh_att, sh_det)
+        rt.set_shadow(.None)?
+        // AO depth pre-pass follows flutter
+        let rtd = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true })?
+        let dopt = osway.clone()
+        ctx.set_time(0.0)?
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth(card, cam, dopt)?
+        rtd.end_frame()?
+        let d0 = rtd.readback_depth_f32()?
+        ctx.set_time(1.25)?
+        rtd.begin_frame(clear, 1.0)?
+        rtd.draw_mesh_depth(card, cam, dopt)?
+        rtd.end_frame()?
+        let d1 = rtd.readback_depth_f32()?
+        let ndiff = 0u64
+        for i in 0..d0.len() {
+            let dd = d0[i] - d1[i]
+            let ad = if dd < 0.0 { -dd } else { dd }
+            if ad > 1.0e-4 { ndiff += 1u64 }
+        }
+        // timing: 576 instanced leaf cards, 1 draw per frame
+        let leaf_mesh = w11_wall(ctx, 0.3, 0.6)?
+        let ib = instance_batch_new()
+        for iy in 0..18u64 {
+            for ix in 0..32u64 {
+                let px = (ix.to_f64() - 16.0) * 0.55
+                let pz = -(iy.to_f64()) * 0.5
+                instance_batch_add(mut ib, geom.Mat4.translation(geom.Vec3.new(px, 0.0, pz)), [1.0, 1.0, 1.0], false)
+            }
+        }
+        let batch = ctx.instance_batch(ib.view_of())?
+        let icam = w11_cam([0.0, 2.0, 9.0], [0.0, 1.4, -4.0], 0.95)
+        let base = MeshOpts.default()
+        base.albedo = .Some(t_leaf)
+        base.orm_texture = .Some(t_orm)
+        base.alpha_test = true
+        base.alpha_cutoff = 0.5
+        base.double_sided = true
+        base.translucency = 0.85
+        base.receive_shadow = false
+        base.leaf_transmission = true
+        base.sun_dir = geom.Vec3.new(0.12, 0.08, -0.99)
+        base.sun_color = [1.0, 0.92, 0.8]
+        base.ambient = [0.02, 0.02, 0.03]
+        let b_plain = base.clone()
+        let b_sway = base.clone()
+        b_sway.wind = .Some(Wind.new(0.35, 1.4, 0.6, [1.0, 0.2]))
+        let b_flut = base.clone()
+        b_flut.wind = .Some(Wind.new_flutter(0.35, 1.4, 0.6, [1.0, 0.2], 0.05, 7.0))
+        let frames = 25u64
+        let warm = 5u64
+        let draws = 4u64
+        let variants: [MeshOpts; 3] = [b_plain, b_sway, b_flut]
+        let gpu_arr: [f64; 3] = [0.0, 0.0, 0.0]
+        ctx.set_time(1.25)?
+        for vi in 0..3u64 {
+            let ov = variants[vi]
+            for _ in 0..warm {
+                rt.begin_frame(clear, 1.0)?
+                for _ in 0..draws {
+                    rt.draw_mesh_instanced(leaf_mesh, icam, batch, ov)?
+                }
+                rt.end_frame()?
+            }
+            let blocks: [f64; 3] = [0.0, 0.0, 0.0]
+            for bi in 0..3u64 {
+                let g = 0.0
+                for _ in 0..frames {
+                    rt.begin_frame(clear, 1.0)?
+                    for _ in 0..draws {
+                        rt.draw_mesh_instanced(leaf_mesh, icam, batch, ov)?
+                    }
+                    rt.end_frame()?
+                    g += rt.gpu_ms_last()
+                }
+                blocks[bi] = g / frames.to_f64()
+            }
+            let mn = blocks[0]
+            let mx = blocks[0]
+            for bi in 1..3u64 {
+                if blocks[bi] < mn { mn = blocks[bi] }
+                if blocks[bi] > mx { mx = blocks[bi] }
+            }
+            gpu_arr[vi] = blocks[0] + blocks[1] + blocks[2] - mn - mx
+        }
+        w11_out("wave11_foliage target=1280x880 trans_ratio_mask=${mr} sum_ratio=${sr} npx=${npx} trans_mask0_ratio=${mz} front_ratio=${mf} wind_same_t=${det_same} wind_diff_t_max=${det_diff_t} flutter_vs_sway_max=${flutter_diff} shadow_attach_diff=${shadow_follow_diff} ao_depth_diff_px=${ndiff} cards=576 draws=4 plain_gpu_ms=${gpu_arr[0]} sway_gpu_ms=${gpu_arr[1]} flutter_gpu_ms=${gpu_arr[2]} delta_sway_gpu_ms=${(gpu_arr[1] - gpu_arr[0]) / draws.to_f64()} delta_flutter_gpu_ms=${(gpu_arr[2] - gpu_arr[0]) / draws.to_f64()}\n")
+        ctx.clear_env_faces()?
+        batch.release(ctx)?
+        leaf_mesh.release(ctx)?
+        rtd.release()?
+        sm.release(ctx)?
+        ground.release(ctx)?
+        card.release(ctx)?
+        t_orm0.release(ctx)?
+        t_orm.release(ctx)?
+        t_leaf.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Shadow-pass cutout sampler LOD clamp (dapple under crowns)
+// ---------------------------------------------------------------------------------------------
+
+priv fn w11_crown(ctx: GpuContext, cards: u64) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(cards * 12u64)
+    let nrm = Vec.with_capacity<f32>(cards * 12u64)
+    let uv = Vec.with_capacity<f32>(cards * 8u64)
+    let idx = Vec.with_capacity<u32>(cards * 6u64)
+    let tau = 6.28318530718
+    for k in 0..cards {
+        let kf = k.to_f64()
+        let u = kf * 0.6180339887 - std.f64.floor(kf * 0.6180339887)
+        let v = kf * 0.7548776662 - std.f64.floor(kf * 0.7548776662)
+        let w = kf * 0.5698402910 - std.f64.floor(kf * 0.5698402910)
+        let ang = tau * u
+        let zc = 2.0 * v - 1.0
+        let rr = std.f64.sqrt(1.0 - zc * zc)
+        let rad = 0.45 + 0.55 * w
+        let cx = 2.4 * rad * rr * std.f64.cos(ang)
+        let cy = 4.5 + 1.9 * rad * zc
+        let cz = 2.4 * rad * rr * std.f64.sin(ang)
+        let yaw = tau * (kf * 0.4142135623 - std.f64.floor(kf * 0.4142135623))
+        let tilt = tau * (kf * 0.7320508075 - std.f64.floor(kf * 0.7320508075))
+        let rx = std.f64.cos(yaw) * 0.42
+        let rz = std.f64.sin(yaw) * 0.42
+        let ux = -std.f64.sin(yaw) * 0.3 * std.f64.sin(tilt)
+        let uy = 0.46
+        let uz = std.f64.cos(yaw) * 0.3 * std.f64.sin(tilt)
+        // normal = right x up (any direction; cards are double-sided)
+        let nx = (rz * uy - 0.0 * uz).to_f32()
+        let ny = (0.0 * ux - rx * uz).to_f32()
+        let nz = (rx * uy - rz * ux).to_f32()
+        let base = pos.len() / 3u64
+        let cxs: [f32; 4] = [(cx - rx - ux).to_f32(), (cx + rx - ux).to_f32(), (cx + rx + ux).to_f32(), (cx - rx + ux).to_f32()]
+        let cys: [f32; 4] = [(cy - uy).to_f32(), (cy - uy).to_f32(), (cy + uy).to_f32(), (cy + uy).to_f32()]
+        let czs: [f32; 4] = [(cz - rz - uz).to_f32(), (cz + rz - uz).to_f32(), (cz + rz + uz).to_f32(), (cz - rz + uz).to_f32()]
+        let us: [f32; 4] = [0.0, 1.0, 1.0, 0.0]
+        let vs: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+        for j in 0..4u64 {
+            pos.push(cxs[j])
+            pos.push(cys[j])
+            pos.push(czs[j])
+            nrm.push(nx)
+            nrm.push(ny)
+            nrm.push(nz)
+            uv.push(us[j])
+            uv.push(vs[j])
+        }
+        idx.push(base.to_u32())
+        idx.push((base + 1u64).to_u32())
+        idx.push((base + 2u64).to_u32())
+        idx.push(base.to_u32())
+        idx.push((base + 2u64).to_u32())
+        idx.push((base + 3u64).to_u32())
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+test "wave11 shadow cutout LOD clamp: dapple variance under crowns with/without Ao.full_res" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let ctx = GpuContext.new()?
+        let w = 1280u64
+        let h = 880u64
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true })?
+        let clear: [f32; 4] = [0.05, 0.06, 0.08, 1.0]
+        let ground = w11_ground(ctx, 200.0)?
+        let crown = w11_crown(ctx, 90u64)?
+        let t_leaf = ctx.texture_mip(w11_leaf_rgba(256u64).view_of(), 256u64, 256u64, true, true)?
+        let t_grey = ctx.texture(w11_solid_rgba(4u64, 180u8, 180u8, 175u8, 255u8).view_of(), 4u64, 4u64, true)?
+        let cam = w11_cam([0.0, 11.0, 10.0], [0.0, 1.5, 0.0], 0.75)
+        let sun = geom.Vec3.new(0.35, 0.85, 0.40)
+        let lvp = geom.Mat4.mul(
+            ortho_projection(18.0, 18.0, 1.0, 80.0),
+            geom.Mat4.look_at(geom.Vec3.new(0.35 * 40.0, 0.85 * 40.0, 0.40 * 40.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0)),
+        )
+        let gbase = MeshOpts.default()
+        gbase.albedo = .Some(t_grey)
+        gbase.sun_dir = sun
+        gbase.sun_color = [1.0, 0.96, 0.88]
+        gbase.ambient = [0.22, 0.24, 0.27]
+        gbase.hemi = .Some(Hemi.new([0.22, 0.25, 0.29], [0.09, 0.09, 0.10]))
+        let cbase = MeshOpts.default()
+        cbase.albedo = .Some(t_leaf)
+        cbase.alpha_test = true
+        cbase.alpha_cutoff = 0.5
+        cbase.double_sided = true
+        cbase.cast_shadow = true
+        cbase.receive_shadow = false
+        cbase.sun_dir = sun
+        cbase.sun_color = [1.0, 0.96, 0.88]
+        cbase.ambient = [0.22, 0.24, 0.27]
+        cbase.hemi = .Some(Hemi.new([0.22, 0.25, 0.29], [0.09, 0.09, 0.10]))
+        // ground patch rect from projected world corners (+-4.5 m)
+        let aspect = w.to_f32() / h.to_f32()
+        let tx0: u64 = 200u64
+        let ty0: u64 = 200u64
+        let tx1: u64 = 1080u64
+        let ty1: u64 = 780u64
+        let clamps: [f32; 4] = [-1.0, 0.0, 1.0, 2.0]
+        let cl_names: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+        let aopass = ctx.ao_pass()?
+        let ao = Ao.new()
+        ao.radius_m = 0.5
+        ao.strength = 0.35
+        ao.bias_m = 0.02
+        ao.samples = 12u64
+        ao.full_res = true
+        let _ = (aspect, tx0, ty0, tx1, ty1, cl_names)
+        for ci in 0..4u64 {
+            let cl = clamps[ci]
+            for cti in 0..2u64 {
+                let contact = cti == 1u64
+                let sc = ShadowConfig {
+                    light_view_proj: lvp, map_size: 512u64, bias: -0.0006, normal_bias: 0.05,
+                    slope_bias: 0.0004, pcf: .Normal, cutout_lod_max: cl,
+                }
+                let sm = ctx.shadow_map(sc)?
+                sm.begin(ctx)?
+                sm.draw_mesh(ctx, crown, cbase)?
+                sm.end(ctx)?
+                rt.set_shadow(.Some(sm))?
+                let gopts = gbase.clone()
+                let copts = cbase.clone()
+                gopts.ao = contact
+                copts.ao = contact
+                if contact {
+                    rt.begin_frame(clear, 1.0)?
+                    rt.draw_mesh_depth(ground, cam, gbase)?
+                    rt.draw_mesh_depth(crown, cam, cbase)?
+                    rt.end_frame()?
+                    aopass.compute(rt, cam, ao)?
+                }
+                rt.begin_frame(clear, 1.0)?
+                rt.draw_mesh(ground, cam, gopts)?
+                rt.draw_mesh(crown, cam, copts)?
+                rt.end_frame()?
+                let img = rt.readback_rgba8()?
+                // ground-only stats: neutral-grey pixels (excludes green leaf cards)
+                let ng = 0u64
+                let _dummy0 = 0u64
+                let gsum = 0.0
+                let gss = 0.0
+                let ns = 0u64
+                let ssum = 0.0
+                let sss = 0.0
+                for i in 0..(w * h) {
+                    let at = i * 4u64
+                    let r = img.rgba[at].to_f64()
+                    let gg = img.rgba[at + 1u64].to_f64()
+                    let b = img.rgba[at + 2u64].to_f64()
+                    let dr = r - gg
+                    let db = gg - b
+                    let adr = if dr < 0.0 { -dr } else { dr }
+                    let adb = if db < 0.0 { -db } else { db }
+                    if adr < 10.0 && adb < 10.0 {
+                        let lv = 0.299 * r + 0.587 * gg + 0.114 * b
+                        ng += 1u64
+                        gsum += lv
+                        gss += lv * lv
+                    }
+                }
+                let mean = if ng == 0u64 { 0.0 } else { gsum / ng.to_f64() }
+                let var = if ng == 0u64 { 0.0 } else { gss / ng.to_f64() - mean * mean }
+                let npx = ng
+                let thr = mean - 8.0
+                for i in 0..(w * h) {
+                    let at = i * 4u64
+                    let r = img.rgba[at].to_f64()
+                    let gg = img.rgba[at + 1u64].to_f64()
+                    let b = img.rgba[at + 2u64].to_f64()
+                    let dr = r - gg
+                    let db = gg - b
+                    let adr = if dr < 0.0 { -dr } else { dr }
+                    let adb = if db < 0.0 { -db } else { db }
+                    if adr < 10.0 && adb < 10.0 {
+                        let lv = 0.299 * r + 0.587 * gg + 0.114 * b
+                        if lv < thr {
+                            ns += 1u64
+                            ssum += lv
+                            sss += lv * lv
+                        }
+                    }
+                }
+                let smean = if ns == 0u64 { 0.0 } else { ssum / ns.to_f64() }
+                let svar = if ns == 0u64 { 0.0 } else { sss / ns.to_f64() - smean * smean }
+                if ci == 0u64 && cti == 0u64 {
+                    std.sys.Fs.write("tests/out/wave11_dapple_off.png", readback_png(rt)?)?
+                }
+                if ci == 1u64 && cti == 0u64 {
+                    std.sys.Fs.write("tests/out/wave11_dapple_clamp0.png", readback_png(rt)?)?
+                }
+                if ci == 1u64 && cti == 1u64 {
+                    std.sys.Fs.write("tests/out/wave11_dapple_clamp0_contact.png", readback_png(rt)?)?
+                }
+                w11_out("wave11_dapple clamp=${cl} contact=${contact} map=512 cards=90 patch_n=${npx} mean=${mean} var=${var} shadow_px=${ns} shadow_mean=${smean} shadow_var=${svar}\n")
+                rt.set_shadow(.None)?
+                sm.release(ctx)?
+            }
+        }
+        aopass.release(ctx)?
+        t_grey.release(ctx)?
+        t_leaf.release(ctx)?
+        crown.release(ctx)?
+        ground.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Typed validation for the v0.14 fields and SSR pass
+// ---------------------------------------------------------------------------------------------
+
+test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        // Pure: default uniform tail is zero (168 floats, lanes 160..167).
+        let u0 = mesh_uniform_floats(
+            geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+            geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+            [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, EnvSky.off(), MeshOpts.default(),
+            [0.0, 0.0, 0.0], false, 1.0,
+        )
+        assert u0.len() == 168u64
+        for i in 160..168u64 {
+            assert u0[i] == 0.0
+        }
+        // Ssr defaults and constructor.
+        let sd = Ssr.default()
+        assert sd.steps == 24u64 && sd.max_distance_m == 30.0 && sd.thickness_m == 0.5 && sd.strength == 1.0
+        let sn = Ssr.new(12u64, 20.0, 0.25, 0.5)
+        assert sn.steps == 12u64 && sn.max_distance_m == 20.0 && sn.thickness_m == 0.25 && sn.strength == 0.5
+
+        let ctx = GpuContext.new()?
+        let rt16 = ctx.target(16u64, 16u64)?
+        let rt32 = ctx.target(32u64, 32u64)?
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true })?
+        let hdr_nd = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: false })?
+        let wall = w11_wall(ctx, 1.0, 1.0)?
+        let cam = w11_cam([0.0, 0.5, 3.0], [0.0, 0.5, 0.0], 0.9)
+        let b = instance_batch_new()
+        instance_batch_add(mut b, geom.Mat4.identity(), [1.0, 1.0, 1.0], false)
+        let batch = ctx.instance_batch(b.view_of())?
+        let lvp = geom.Mat4.mul(
+            ortho_projection(3.0, 3.0, 0.1, 20.0),
+            geom.Mat4.look_at(geom.Vec3.new(0.0, 0.0, 5.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0)),
+        )
+
+        // ShadowConfig.cutout_lod_max: NaN / > 8 fail BadInput; -1 / 1.0 accepted.
+        let sc_nan = ShadowConfig {
+            light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: std.f32.NAN,
+        }
+        let sc_hi = ShadowConfig {
+            light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 9.0,
+        }
+        let bad_sc1 = try {
+            let _ = ctx.shadow_map(sc_nan)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert bad_sc1 == 1u64
+        let bad_sc2 = try {
+            let _ = ctx.shadow_map(sc_hi)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert bad_sc2 == 1u64
+        let sc_ok = ShadowConfig {
+            light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 1.0,
+        }
+        let sm = ctx.shadow_map(sc_ok)?
+        assert sm.cfg.cutout_lod_max == 1.0
+
+        // Invalid detail2 / parallax / flutter MeshOpts fail BadInput on both mesh paths.
+        let bad_d2s = MeshOpts.default()
+        bad_d2s.detail2_scale = 0.0
+        let bad_d2st = MeshOpts.default()
+        bad_d2st.detail2_strength = 1.5
+        let bad_px = MeshOpts.default()
+        bad_px.detail_parallax = 0.9
+        let bad_ps = MeshOpts.default()
+        bad_ps.detail_parallax_steps = 64u64
+        let bad_fl = MeshOpts.default()
+        bad_fl.wind = .Some(Wind.new_flutter(0.2, 1.0, 2.0, [1.0, 0.0], -0.05, 7.0))
+        let bad_ff = MeshOpts.default()
+        bad_ff.wind = .Some(Wind.new_flutter(0.2, 1.0, 2.0, [1.0, 0.0], 0.05, std.f32.NAN))
+        let bads: [MeshOpts; 5] = [bad_d2s, bad_d2st, bad_px, bad_ps, bad_ff]
+        for bi in 0..5u64 {
+            let bo = bads[bi]
+            rt16.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            let r1 = try {
+                rt16.draw_mesh(wall, cam, bo)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            rt16.end_frame()?
+            assert r1 == 1u64
+            rt16.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            let r2 = try {
+                rt16.draw_mesh_instanced(wall, cam, batch, bo)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            rt16.end_frame()?
+            assert r2 == 1u64
+        }
+        // Shadow draw path validates flutter too (and the main path covers bad_fl).
+        rt16.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let rfl = try {
+            rt16.draw_mesh(wall, cam, bad_fl)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rt16.end_frame()?
+        assert rfl == 1u64
+        let bad_fl_sh = bad_fl.clone()
+        bad_fl_sh.cast_shadow = true
+        let rsh = try {
+            sm.draw_mesh(ctx, wall, bad_fl_sh)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert rsh == 1u64
+        sm.release(ctx)?
+
+        // SSR pass: format / frame / setting validation.
+        let sp = ctx.ssr_pass()?
+        let chain = ctx.post_chain()?
+        let settings = PostSettings.default()
+        // Srgba8 target -> UnsupportedFormat.
+        let rfmt = try {
+            sp.compute(rt16, cam, Ssr.default())?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert rfmt == 1u64
+        // Rgba16f without depth_readable -> UnsupportedFormat.
+        let rfmt2 = try {
+            sp.compute(hdr_nd, cam, Ssr.default())?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert rfmt2 == 1u64
+        // Rgba16f depth_readable, no completed frame -> FrameState.
+        let rfr = try {
+            sp.compute(hdr, cam, Ssr.default())?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert rfr == 1u64
+        // Render a frame, then invalid settings -> BadInput.
+        hdr.begin_frame([0.03, 0.04, 0.06, 1.0], 1.0)?
+        hdr.draw_mesh(wall, cam, MeshOpts.default())?
+        hdr.end_frame()?
+        let bad_ssrs: [Ssr; 5] = [
+            Ssr.new(0u64, 30.0, 0.5, 1.0),
+            Ssr.new(65u64, 30.0, 0.5, 1.0),
+            Ssr.new(24u64, 0.0, 0.5, 1.0),
+            Ssr.new(24u64, 30.0, std.f32.NAN, 1.0),
+            Ssr.new(24u64, 30.0, 0.5, 1.5),
+        ]
+        for si in 0..5u64 {
+            let bs = bad_ssrs[si]
+            let rb = try {
+                sp.compute(hdr, cam, bs)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            assert rb == 1u64
+        }
+        // Valid compute, then process_ssr format/size validation and success.
+        sp.compute(hdr, cam, Ssr.new(12u64, 30.0, 0.5, 1.0))?
+        assert sp.gpu_ms_last(ctx) >= 0.0
+        // mismatched output size -> BadInput
+        let rsize = try {
+            chain.process_ssr(hdr, rt32, settings, sp)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert rsize == 1u64
+        // hdr is not Srgba8 but out is Rgba16f -> UnsupportedFormat
+        let rfmt3 = try {
+            chain.process_ssr(hdr, hdr_nd, settings, sp)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert rfmt3 == 1u64
+        chain.process_ssr(hdr, rt16, settings, sp)?
+        // SSR pass of one size used on a different-size hdr -> BadInput
+        let hdr32 = ctx.target_opts(TargetOpts { w: 32u64, h: 32u64, format: .Rgba16f, samples: 1u64, depth_readable: true })?
+        let rt32b = ctx.target(32u64, 32u64)?
+        hdr32.begin_frame([0.03, 0.04, 0.06, 1.0], 1.0)?
+        hdr32.draw_mesh(wall, cam, MeshOpts.default())?
+        hdr32.end_frame()?
+        let rsize2 = try {
+            chain.process_ssr(hdr32, rt32b, settings, sp)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert rsize2 == 1u64
+        // Double release -> BadHandle.
+        sp.release(ctx)?
+        let rrel = try {
+            sp.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert rrel == 1u64
+        chain.release(ctx)?
+        batch.release(ctx)?
+        wall.release(ctx)?
+        hdr32.release()?
+        rt32b.release()?
+        hdr_nd.release()?
+        hdr.release()?
+        rt32.release()?
+        rt16.release()?
+        ctx.drop()
+    }
+}

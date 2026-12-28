@@ -1,0 +1,136 @@
+/// Screen-space reflections (SSR) scene-post pass (v0.14.0).
+///
+/// Runs after the HDR scene frame (needs an `Rgba16f` target created with
+/// `depth_readable = true`): a half-res raw pass reconstructs view-space
+/// position + depth-derived normal, ray-marches the resolved depth buffer in
+/// view space (`Ssr.steps` steps with 6 binary-refine iterations), samples the
+/// scene colour at the hit and subtracts the env face-set (or analytic sky)
+/// colour along the same reflection vector (the miss colour); a half-res blur
+/// pass smooths the delta by the per-pixel roughness (read back from the mesh
+/// fragment's 5+5-bit pack in the scene alpha) and applies the Fresnel weight
+/// and `Ssr.strength`. `PostChain.process_ssr` adds the blurred delta to the
+/// scene colour before exposure/ACES (byte-identical to `PostChain.process`
+/// when SSR is not used).
+namespace gpu3d
+
+/// Minimum accepted `Ssr.steps`.
+pub const SSR_STEPS_MIN: u64 = 1
+/// Maximum accepted `Ssr.steps` (shader loop bound).
+pub const SSR_STEPS_MAX: u64 = 64
+/// Default SSR settings: 24 steps, 30 m max ray distance, 0.5 m thickness, strength 1.
+pub const SSR_DEFAULT_STEPS: u64 = 24
+/// Default max ray distance in metres.
+pub const SSR_DEFAULT_MAX_DISTANCE_M: f32 = 30.0
+/// Default depth thickness in metres.
+pub const SSR_DEFAULT_THICKNESS_M: f32 = 0.5
+/// Default reflection blend strength.
+pub const SSR_DEFAULT_STRENGTH: f32 = 1.0
+
+/// Screen-space reflection settings for `SsrPass.compute` (v0.14.0).
+@derive(Copy)
+pub struct Ssr {
+    /// Ray-march steps in `1..=64` (12 / 24 / 48 measured in BENCH.md).
+    pub steps: u64
+    /// Maximum ray distance in metres (`> 0`).
+    pub max_distance_m: f32
+    /// Depth thickness tolerance in metres (`> 0`).
+    pub thickness_m: f32
+    /// Blend strength in `[0, 1]`.
+    pub strength: f32
+}
+
+/// Builds an `Ssr` from `(steps, max_distance_m, thickness_m, strength)`.
+pub fn Ssr.new(steps: u64, max_distance_m: f32, thickness_m: f32, strength: f32) -> Ssr {
+    Ssr { steps: steps, max_distance_m: max_distance_m, thickness_m: thickness_m, strength: strength }
+}
+
+/// Default SSR settings: 24 steps, 30 m, 0.5 m thickness, strength 1.0.
+pub fn Ssr.default() -> Ssr {
+    Ssr {
+        steps: SSR_DEFAULT_STEPS,
+        max_distance_m: SSR_DEFAULT_MAX_DISTANCE_M,
+        thickness_m: SSR_DEFAULT_THICKNESS_M,
+        strength: SSR_DEFAULT_STRENGTH,
+    }
+}
+
+/// Context-owned SSR scene-post pass (half-res raw + blur RGBA16F targets,
+/// 4.30 MiB at 1280x880; lazily sized per target).
+@derive(Copy, Eq, Show)
+pub struct SsrPass {
+    priv id: u64
+}
+
+/// Creates an SSR pass owned by `ctx` (`.BadHandle` on a stale context).
+pub fn GpuContext.ssr_pass(ctx: GpuContext) -> SsrPass needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ssr_new(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    SsrPass { id: rc.to_u64() }
+}
+
+/// Releases the SSR pass textures (`.BadHandle` on a second release).
+pub fn SsrPass.release(pass: SsrPass, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ssr_free(ctx.handle, pass.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// GPU time of the last completed SSR compute in milliseconds.
+pub fn SsrPass.gpu_ms_last(pass: SsrPass, ctx: GpuContext) -> f64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ssr_ms(ctx.handle, pass.id)
+}
+
+/// Computes half-res screen-space reflections for `rt` (must be `Rgba16f`,
+/// `depth_readable = true`, with a completed frame) and stores the blurred
+/// reflection delta for `PostChain.process_ssr`. One command buffer (raw +
+/// blur), commit + wait; updates `pass.gpu_ms_last()`.
+pub fn SsrPass.compute(
+    pass: SsrPass,
+    rt: RenderTarget,
+    cam: Camera,
+    ssr: Ssr,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if ssr.steps < SSR_STEPS_MIN || ssr.steps > SSR_STEPS_MAX {
+        fail .BadInput
+    }
+    if !(ssr.max_distance_m > 0.0) || ssr.max_distance_m - ssr.max_distance_m != 0.0 {
+        fail .BadInput
+    }
+    if !(ssr.thickness_m > 0.0) || ssr.thickness_m - ssr.thickness_m != 0.0 {
+        fail .BadInput
+    }
+    if !(ssr.strength >= 0.0 && ssr.strength <= 1.0) {
+        fail .BadInput
+    }
+    if rt.format is .Srgba8 {
+        fail .UnsupportedFormat
+    }
+    if !rt.depth_readable {
+        fail .UnsupportedFormat
+    }
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let proj = cam.projection(aspect)
+    let inv_proj = match geom.Mat4.inverse(proj) {
+        .Some(inv) => inv
+        .None => fail .BadInput
+    }
+    let view = cam.view()
+    let rc = GpuMetal.gpu3d_ssr_compute(
+        rt.ctx.handle,
+        pass.id,
+        rt.id,
+        proj.m,
+        inv_proj.m,
+        view.m,
+        ssr.steps.to_f32(),
+        ssr.max_distance_m,
+        ssr.thickness_m,
+        ssr.strength,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

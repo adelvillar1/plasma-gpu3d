@@ -321,7 +321,7 @@ priv fn m3_face_view(face: u64) -> (geom.Mat4, [f64; 3], [f64; 3]) {
 // ---------------------------------------------------------------------------------------------
 
 test "v0.13.0 uniform 160 floats: wind/backlight/flags/aerial/detail lanes and validation" {
-    assert MESH_UNIFORM_FLOATS == 160u64
+    assert MESH_UNIFORM_FLOATS == 168u64
     let env = EnvSky.new([0.11, 0.22, 0.33], [0.44, 0.55, 0.66], [0.77, 0.88, 0.99], [0.3, 0.4, 0.5])
     // Default MeshOpts: every v0.13 field neutral -> v0.12 tail and reclaimed lanes are 0.
     let u0 = mesh_uniform_floats(
@@ -330,7 +330,7 @@ test "v0.13.0 uniform 160 floats: wind/backlight/flags/aerial/detail lanes and v
         [1.0, 1.0, 1.0], .None, .Some(Hemi.new([0.2, 0.2, 0.2], [0.1, 0.1, 0.1])), 0.0, 1.0, .None,
         env, MeshOpts.default(), [4.0, 5.0, 6.0], false, 0.0,
     )
-    assert u0.len() == 160u64
+    assert u0.len() == 168u64
     assert u0[75] == 0.0 && u0[79] == 0.0 && u0[87] == 0.0 && u0[95] == 0.0 && u0[103] == 0.0
     for i in 148..160u64 {
         assert u0[i] == 0.0
@@ -354,7 +354,7 @@ test "v0.13.0 uniform 160 floats: wind/backlight/flags/aerial/detail lanes and v
         [1.0, 1.0, 1.0], .None, .Some(Hemi.new([0.2, 0.2, 0.2], [0.1, 0.1, 0.1])), 0.0, 1.0, .None,
         env, o, [0.0, 0.0, 0.0], false, 2.5,
     )
-    assert u1.len() == 160u64
+    assert u1.len() == 168u64
     // mat_params4 wind: amp, freq, height, time
     assert u1[148] == 0.5 && u1[149] == 1.6 && u1[150] == 2.6 && u1[151] == 2.5
     // mat_params5: dir xy, backlight_floor, extra flags bitmask 1|2|4|8 = 15
@@ -893,7 +893,8 @@ test "wind sway: all VS paths, t determinism, shadow and AO depth follow" {
             normal_bias: 0.05,
             slope_bias: 0.0003,
             pcf: .Normal,
-        }
+        cutout_lod_max: -1.0
+    }
         let sm = ctx.shadow_map(sc)?
         let gopts = MeshOpts.default()
         gopts.sun_dir = sun
@@ -1073,7 +1074,8 @@ test "backlight floor keeps shadowed translucency above the floor and is a no-op
             normal_bias: 0.05,
             slope_bias: 0.0003,
             pcf: .Normal,
-        }
+        cutout_lod_max: -1.0
+    }
         let sm = ctx.shadow_map(sc)?
         let copts = MeshOpts.default()
         copts.model = geom.Mat4.translation(geom.Vec3.new(0.0, 0.0, -0.5))
@@ -1658,7 +1660,8 @@ test "v0.13 validation: invalid wind/aerial/detail/backlight/time fail typed err
             normal_bias: 0.05,
             slope_bias: 0.0003,
             pcf: .Normal,
-        }
+        cutout_lod_max: -1.0
+    }
         let sm = ctx.shadow_map(sc)?
 
         let badw = MeshOpts.default()

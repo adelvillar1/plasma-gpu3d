@@ -39,8 +39,8 @@ pub extern service GpuMetal {
     fn gpu3d_tex_free(ctx: u64, id: u64) -> i64 = "gpu3d_tex_free"
 
     fn gpu3d_draw_points(ctx: u64, target: u64, cloud: u64, vp: [f32], additive: u64, up: [f32]) -> i64 = "gpu3d_draw_points"
-    fn gpu3d_draw_mesh(ctx: u64, target: u64, mesh: u64, albedo: u64, emissive: u64, normal: u64, orm: u64, detail: u64, uniforms: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_draw_mesh"
-    fn gpu3d_draw_mesh_inst(ctx: u64, target: u64, mesh: u64, inst: u64, albedo: u64, emissive: u64, normal: u64, orm: u64, detail: u64, uniforms: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_draw_mesh_inst"
+    fn gpu3d_draw_mesh(ctx: u64, target: u64, mesh: u64, albedo: u64, emissive: u64, normal: u64, orm: u64, detail: u64, detail2: u64, uniforms: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_draw_mesh"
+    fn gpu3d_draw_mesh_inst(ctx: u64, target: u64, mesh: u64, inst: u64, albedo: u64, emissive: u64, normal: u64, orm: u64, detail: u64, detail2: u64, uniforms: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_draw_mesh_inst"
     fn gpu3d_draw_mesh_depth(ctx: u64, target: u64, mesh: u64, albedo: u64, model: [f32], vp: [f32], wind: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_draw_mesh_depth"
     fn gpu3d_draw_mesh_depth_inst(ctx: u64, target: u64, mesh: u64, inst: u64, albedo: u64, model: [f32], vp: [f32], wind: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_draw_mesh_depth_inst"
     fn gpu3d_inst_new(ctx: u64, data: [f32], count: u64) -> i64 = "gpu3d_inst_new"
@@ -52,7 +52,7 @@ pub extern service GpuMetal {
     fn gpu3d_target_set_shadow(ctx: u64, target: u64, shadow: u64) -> i64 = "gpu3d_target_set_shadow"
     fn gpu3d_target_shadow_info(ctx: u64, target: u64, mut out: [f32]) -> i64 = "gpu3d_target_shadow_info"
 
-    fn gpu3d_shadow_new(ctx: u64, lvp: [f32], size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf_wide: u64) -> i64 = "gpu3d_shadow_new"
+    fn gpu3d_shadow_new(ctx: u64, lvp: [f32], size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf_wide: u64, cutout_lod_max: f32) -> i64 = "gpu3d_shadow_new"
     fn gpu3d_shadow_free(ctx: u64, id: u64) -> i64 = "gpu3d_shadow_free"
     fn gpu3d_shadow_begin(ctx: u64, id: u64) -> i64 = "gpu3d_shadow_begin"
     fn gpu3d_shadow_draw(ctx: u64, id: u64, mesh: u64, albedo: u64, uniforms: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_shadow_draw"
@@ -66,6 +66,12 @@ pub extern service GpuMetal {
     fn gpu3d_post_new(ctx: u64) -> i64 = "gpu3d_post_new"
     fn gpu3d_post_free(ctx: u64, id: u64) -> i64 = "gpu3d_post_free"
     fn gpu3d_post_process(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64) -> i64 = "gpu3d_post_process"
+    fn gpu3d_post_process_ssr(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64, ssr: u64) -> i64 = "gpu3d_post_process_ssr"
+
+    fn gpu3d_ssr_new(ctx: u64) -> i64 = "gpu3d_ssr_new"
+    fn gpu3d_ssr_free(ctx: u64, id: u64) -> i64 = "gpu3d_ssr_free"
+    fn gpu3d_ssr_ms(ctx: u64, id: u64) -> f64 = "gpu3d_ssr_ms"
+    fn gpu3d_ssr_compute(ctx: u64, id: u64, target: u64, proj: [f32], inv_proj: [f32], view: [f32], steps: f32, max_dist: f32, thickness: f32, strength: f32) -> i64 = "gpu3d_ssr_compute"
 
     fn gpu3d_ao_new(ctx: u64) -> i64 = "gpu3d_ao_new"
     fn gpu3d_ao_free(ctx: u64, id: u64) -> i64 = "gpu3d_ao_free"

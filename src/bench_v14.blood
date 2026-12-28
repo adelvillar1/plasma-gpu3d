@@ -1,0 +1,678 @@
+/// v0.14.0 bench scenes (Wave 11 Phase 1): SSR scene-post pass cost at
+/// 12/24/48 steps vs the base scene+post frame, detail layer B + parallax
+/// (8/16 taps) per-draw GPU cost on an oblique wall, and wind flutter + normal
+/// shear on 576 instanced leaf cards. Called from `bench_run`
+/// (src/bench.blood); every scene gates at >= 30 fps wall at 1280x880.
+namespace gpu3d
+
+const B4_W: u64 = 1280
+const B4_H: u64 = 880
+const B4_FRAMES: u64 = 20
+const B4_WARMUP: u64 = 8
+const B4_GATE_FPS: f64 = 30.0
+
+priv fn b4_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b4_cam(eye: [f64; 3], target: [f64; 3], fov: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(target[0], target[1], target[2]),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        fov, 0.05, 200.0,
+    )
+}
+
+/// Ground quad y=0, xz in [-half, half], normal +Y.
+priv fn b4_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Vertical wall quad x in [-hw, hw], y in [0, hh], z = 0, normal +Z, UV 0..1.
+priv fn b4_wall(ctx: GpuContext, hw: f32, hh: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(hh)
+    pos.push(0.0)
+    pos.push(-hw)
+    pos.push(hh)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b4_box_face(
+    mut pos: Vec<f32>, mut nrm: Vec<f32>, mut uv: Vec<f32>, mut idx: Vec<u32>,
+    cx: f32, cy: f32, cz: f32,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> () {
+    let base = pos.len() / 3u64
+    let xs: [f32; 4] = [cx - ax - bx, cx + ax - bx, cx + ax + bx, cx - ax + bx]
+    let ys: [f32; 4] = [cy - ay - by, cy + ay - by, cy + ay + by, cy - ay + by]
+    let zs: [f32; 4] = [cz - az - bz, cz + az - bz, cz + az + bz, cz - az + bz]
+    for i in 0..4u64 {
+        pos.push(xs[i])
+        pos.push(ys[i])
+        pos.push(zs[i])
+        nrm.push(nx)
+        nrm.push(ny)
+        nrm.push(nz)
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    idx.push(base.to_u32())
+    idx.push((base + 1u64).to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push(base.to_u32())
+    idx.push((base + 2u64).to_u32())
+    idx.push((base + 3u64).to_u32())
+}
+
+priv fn b4_box(
+    ctx: GpuContext,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(24u64 * 3u64)
+    let nrm = Vec.with_capacity<f32>(24u64 * 3u64)
+    let uv = Vec.with_capacity<f32>(24u64 * 2u64)
+    let idx = Vec.with_capacity<u32>(36u64)
+    b4_box_face(mut pos, mut nrm, mut uv, mut idx, cx + hx, cy, cz, 0.0, hy, 0.0, 0.0, 0.0, hz, 1.0, 0.0, 0.0)
+    b4_box_face(mut pos, mut nrm, mut uv, mut idx, cx - hx, cy, cz, 0.0, 0.0, hz, 0.0, hy, 0.0, -1.0, 0.0, 0.0)
+    b4_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy + hy, cz, 0.0, 0.0, hz, hx, 0.0, 0.0, 0.0, 1.0, 0.0)
+    b4_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy - hy, cz, hx, 0.0, 0.0, 0.0, 0.0, hz, 0.0, -1.0, 0.0)
+    b4_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz + hz, hx, 0.0, 0.0, 0.0, hy, 0.0, 0.0, 0.0, 1.0)
+    b4_box_face(mut pos, mut nrm, mut uv, mut idx, cx, cy, cz - hz, 0.0, hy, 0.0, hx, 0.0, 0.0, 0.0, 0.0, -1.0)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b4_solid_rgba(side: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for _ in 0..(side * side) {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(a)
+    }
+    v
+}
+
+priv fn b4_atlas_solid(mut a: EnvAtlas, face: u64, r: u8, g: u8, b: u8) -> () {
+    let fp = a.face_px
+    let col = face % 3u64
+    let row = face / 3u64
+    let y = 0u64
+    while y < fp {
+        let x = 0u64
+        while x < fp {
+            let d = ((row * fp + y) * a.w + col * fp + x) * 4u64
+            a.sharp[d] = r
+            a.sharp[d + 1u64] = g
+            a.sharp[d + 2u64] = b
+            a.sharp[d + 3u64] = 255u8
+            a.rough[d] = r
+            a.rough[d + 1u64] = g
+            a.rough[d + 2u64] = b
+            a.rough[d + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+/// Sky-like six-face atlas: +X warm, -X cool, +Y zenith, -Y ground, +Z horizon, -Z dark.
+priv fn b4_atlas_sky(px: u64) -> EnvAtlas {
+    let a = env_atlas_new(px, 0u64)
+    let fs: [[u8; 3]; 6] = [
+        [210, 160, 115], [95, 120, 155], [110, 165, 235],
+        [72, 66, 58], [225, 200, 165], [58, 68, 88],
+    ]
+    for f in 0..6u64 {
+        b4_atlas_solid(mut a, f, fs[f][0], fs[f][1], fs[f][2])
+    }
+    a
+}
+
+priv fn b4_median3(a: f64, b: f64, c: f64) -> f64 {
+    a + b + c - std.f64.min(a, std.f64.min(b, c)) - std.f64.max(a, std.f64.max(b, c))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scene 1: SSR scene-post pass at 12/24/48 steps
+// ---------------------------------------------------------------------------------------------
+
+priv fn b4_ssr_draw_scene(
+    hdr: RenderTarget, cam: Camera, ground: Mesh, b1: Mesh, b2: Mesh, b3: Mesh, b4: Mesh, tower: Mesh,
+    og: MeshOpts, ob1: MeshOpts, ob2: MeshOpts, ob3: MeshOpts, ob4: MeshOpts, ot: MeshOpts,
+    clear: [f32; 4],
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    hdr.begin_frame(clear, 1.0)?
+    hdr.draw_mesh(ground, cam, og)?
+    hdr.draw_mesh(b1, cam, ob1)?
+    hdr.draw_mesh(b2, cam, ob2)?
+    hdr.draw_mesh(b3, cam, ob3)?
+    hdr.draw_mesh(b4, cam, ob4)?
+    hdr.draw_mesh(tower, cam, ot)?
+    hdr.end_frame()?
+}
+
+/// Bench 1: interleaved A (scene + post) / B (scene + SSR compute + post_ssr)
+/// blocks, 3 blocks x 20 frames, median deltas at 12/24/48 steps.
+priv fn b4_ssr(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let hdr = ctx.target_opts(TargetOpts { w: B4_W, h: B4_H, format: .Rgba16f, samples: 4u64, depth_readable: true })?
+    let out = ctx.target(B4_W, B4_H)?
+    let chain = ctx.post_chain()?
+    let sp = ctx.ssr_pass()?
+    let ground = b4_ground(ctx, 80.0)?
+    let tower = b4_box(ctx, 0.0, 9.0, -4.0, 4.0, 9.0, 4.0)?
+    let b1 = b4_box(ctx, -9.0, 2.0, -1.0, 2.0, 2.0, 2.0)?
+    let b2 = b4_box(ctx, 8.0, 3.0, -2.0, 2.0, 3.0, 2.0)?
+    let b3 = b4_box(ctx, 4.5, 1.2, 3.2, 1.2, 1.2, 1.2)?
+    let b4 = b4_box(ctx, -4.5, 6.5, 4.5, 2.5, 6.5, 1.5)?
+    let t_ground = ctx.texture(b4_solid_rgba(4u64, 190u8, 190u8, 185u8, 255u8).view_of(), 4u64, 4u64, true)?
+    let t_tower = ctx.texture(b4_solid_rgba(4u64, 70u8, 80u8, 95u8, 255u8).view_of(), 4u64, 4u64, true)?
+    let t_orange = ctx.texture(b4_solid_rgba(4u64, 230u8, 120u8, 50u8, 255u8).view_of(), 4u64, 4u64, true)?
+    let t_teal = ctx.texture(b4_solid_rgba(4u64, 40u8, 170u8, 160u8, 255u8).view_of(), 4u64, 4u64, true)?
+    let t_red = ctx.texture(b4_solid_rgba(4u64, 210u8, 60u8, 70u8, 255u8).view_of(), 4u64, 4u64, true)?
+    let t_orm = ctx.texture(b4_solid_rgba(4u64, 255u8, 40u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+    let atlas = b4_atlas_sky(64u64)
+    let set = ctx.env_faces_upload(atlas)?
+    ctx.set_env([0.16, 0.28, 0.50], [0.55, 0.62, 0.70], [0.12, 0.11, 0.10], [0.4, 0.6, 0.5])?
+    ctx.set_env_faces(set)?
+    let cam = b4_cam([6.0, 2.2, 12.0], [-1.0, 5.5, -3.0], 1.1)
+    let base = MeshOpts.default()
+    base.sun_dir = geom.Vec3.new(0.45, 0.8, 0.35)
+    base.sun_color = [0.95, 0.88, 0.78]
+    base.ambient = [0.15, 0.16, 0.19]
+    base.hemi = .Some(Hemi.new([0.26, 0.30, 0.36], [0.08, 0.08, 0.09]))
+    base.roughness = 0.85
+    base.specular = 0.25
+    let og = base.clone()
+    og.albedo = .Some(t_ground)
+    let ot = base.clone()
+    ot.albedo = .Some(t_tower)
+    ot.orm_texture = .Some(t_orm)
+    ot.roughness = 1.0
+    ot.specular = 1.0
+    ot.metallic = 0.0
+    ot.env_reflect = 8.0
+    ot.ssr = true
+    let ob1 = base.clone()
+    ob1.albedo = .Some(t_orange)
+    let ob2 = base.clone()
+    ob2.albedo = .Some(t_teal)
+    let ob3 = base.clone()
+    ob3.albedo = .Some(t_red)
+    let ob4 = base.clone()
+    ob4.albedo = .Some(t_orange)
+    let clear: [f32; 4] = [0.05, 0.07, 0.11, 1.0]
+    let settings = PostSettings.default()
+    let steps_arr: [u64; 3] = [12u64, 24u64, 48u64]
+    let ok = true
+    for si in 0..3u64 {
+        let st = steps_arr[si]
+        let ssr = Ssr.new(st, 30.0, 0.5, 1.0)
+        let basev: [f64; 3] = [0.0, 0.0, 0.0]
+        let ssrv: [f64; 3] = [0.0, 0.0, 0.0]
+        let postv: [f64; 3] = [0.0, 0.0, 0.0]
+        let framv: [f64; 3] = [0.0, 0.0, 0.0]
+        let wbasev: [f64; 3] = [0.0, 0.0, 0.0]
+        let wb_v: [f64; 3] = [0.0, 0.0, 0.0]
+        for bi in 0..3u64 {
+            for _ in 0..B4_WARMUP {
+                b4_ssr_draw_scene(hdr, cam, ground, b1, b2, b3, b4, tower, og, ob1, ob2, ob3, ob4, ot, clear)?
+                chain.process(hdr, out, settings)?
+                b4_ssr_draw_scene(hdr, cam, ground, b1, b2, b3, b4, tower, og, ob1, ob2, ob3, ob4, ot, clear)?
+                sp.compute(hdr, cam, ssr)?
+                chain.process_ssr(hdr, out, settings, sp)?
+            }
+            // A: scene + post (SSR off)
+            let base_sum = 0.0
+            let wa_sum = 0.0
+            for _ in 0..B4_FRAMES {
+                let t0 = std.perf.now_ns()
+                b4_ssr_draw_scene(hdr, cam, ground, b1, b2, b3, b4, tower, og, ob1, ob2, ob3, ob4, ot, clear)?
+                chain.process(hdr, out, settings)?
+                let t1 = std.perf.now_ns()
+                base_sum += hdr.gpu_ms_last() + out.gpu_ms_last()
+                wa_sum += (t1 - t0).to_f64() / 1000000.0
+            }
+            // B: scene + SSR compute + post_ssr
+            let ssr_sum = 0.0
+            let rg_sum = 0.0
+            let pg_sum = 0.0
+            let wb_sum = 0.0
+            for _ in 0..B4_FRAMES {
+                let t0 = std.perf.now_ns()
+                b4_ssr_draw_scene(hdr, cam, ground, b1, b2, b3, b4, tower, og, ob1, ob2, ob3, ob4, ot, clear)?
+                sp.compute(hdr, cam, ssr)?
+                chain.process_ssr(hdr, out, settings, sp)?
+                let t1 = std.perf.now_ns()
+                ssr_sum += hdr.gpu_ms_last() + sp.gpu_ms_last(ctx) + out.gpu_ms_last()
+                rg_sum += sp.gpu_ms_last(ctx)
+                pg_sum += out.gpu_ms_last()
+                wb_sum += (t1 - t0).to_f64() / 1000000.0
+            }
+            let nf = B4_FRAMES.to_f64()
+            basev[bi] = base_sum / nf
+            ssrv[bi] = rg_sum / nf
+            postv[bi] = pg_sum / nf
+            framv[bi] = ssr_sum / nf
+            wbasev[bi] = wa_sum / nf
+            wb_v[bi] = wb_sum / nf
+        }
+        let bmed = b4_median3(basev[0], basev[1], basev[2])
+        let fmed = b4_median3(framv[0], framv[1], framv[2])
+        let rmed = b4_median3(ssrv[0], ssrv[1], ssrv[2])
+        let pmed = b4_median3(postv[0], postv[1], postv[2])
+        let wamed = b4_median3(wbasev[0], wbasev[1], wbasev[2])
+        let wbmed = b4_median3(wb_v[0], wb_v[1], wb_v[2])
+        let fps = 1000.0 / wbmed
+        let sok = fps >= B4_GATE_FPS
+        if !sok { ok = false }
+        b4_out("v14_ssr target=${B4_W}x${B4_H} frames=${B4_FRAMES} blocks=3 steps=${st} base_frame_gpu_ms=${bmed} base_frame_wall_ms=${wamed} ssr_frame_gpu_ms=${fmed} ssr_frame_wall_ms=${wbmed} ssr_pass_gpu_ms=${rmed} post_ssr_gpu_ms=${pmed} delta_gpu_ms=${fmed - bmed} delta_wall_ms=${wbmed - wamed} ssr_frame_fps=${fps} gate_30fps=${sok}\n")
+    }
+    sp.release(ctx)?
+    chain.release(ctx)?
+    set.sharp.release(ctx)?
+    set.rough.release(ctx)?
+    t_orm.release(ctx)?
+    t_red.release(ctx)?
+    t_teal.release(ctx)?
+    t_orange.release(ctx)?
+    t_tower.release(ctx)?
+    t_ground.release(ctx)?
+    b4.release(ctx)?
+    b3.release(ctx)?
+    b2.release(ctx)?
+    b1.release(ctx)?
+    tower.release(ctx)?
+    ground.release(ctx)?
+    out.release()?
+    hdr.release()?
+    ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scene 2: detail layer B + parallax (8/16 taps) per-draw cost
+// ---------------------------------------------------------------------------------------------
+
+priv fn b4_clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Brick height field (0 mortar .. 1 brick face), running bond.
+priv fn b4_brick_height(side: u64, rows: u64, cols: u64) -> Vec<f32> {
+    let hs = Vec.with_capacity<f32>(side * side)
+    let rh = side / rows
+    let cw = side / cols
+    for y in 0..side {
+        for x in 0..side {
+            let r = y / rh
+            let xx = if r % 2u64 == 1u64 { (x + cw / 2u64) % side } else { x }
+            let lx = (xx % cw).to_f32() / cw.to_f32()
+            let ly = (y % rh).to_f32() / rh.to_f32()
+            let ex = (if lx < 0.5 { lx } else { 1.0 - lx }) * 2.0
+            let ey = (if ly < 0.5 { ly } else { 1.0 - ly }) * 2.0
+            let e = if ex < ey { ex } else { ey }
+            let t = b4_clampf((e - 0.10) / 0.22, 0.0, 1.0)
+            hs.push(t * t * (3.0 - 2.0 * t))
+        }
+    }
+    hs
+}
+
+/// Tangent-space normal + alpha height RGBA tile from a height field.
+priv fn b4_normal_tile(hs: [f32], side: u64, strength: f32) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for y in 0..side {
+        for x in 0..side {
+            let xl = (x + side - 1u64) % side
+            let xr = (x + 1u64) % side
+            let yu = (y + side - 1u64) % side
+            let yd = (y + 1u64) % side
+            let nx = (hs[y * side + xl] - hs[y * side + xr]) * strength
+            let ny = (hs[yu * side + x] - hs[yd * side + x]) * strength
+            let inv = 1.0 / std.f32.sqrt(nx * nx + ny * ny + 1.0)
+            let r = b4_clampf(0.5 + 0.5 * nx * inv, 0.0, 1.0) * 255.0 + 0.5
+            let g = b4_clampf(0.5 + 0.5 * ny * inv, 0.0, 1.0) * 255.0 + 0.5
+            let b = b4_clampf(0.5 + 0.5 * inv, 0.0, 1.0) * 255.0 + 0.5
+            let a = b4_clampf(hs[y * side + x], 0.0, 1.0) * 255.0 + 0.5
+            v.push(r.to_u8())
+            v.push(g.to_u8())
+            v.push(b.to_u8())
+            v.push(a.to_u8())
+        }
+    }
+    v
+}
+
+priv fn b4_brick_albedo(side: u64, rows: u64, cols: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    let rh = side / rows
+    let cw = side / cols
+    for y in 0..side {
+        for x in 0..side {
+            let r = y / rh
+            let xx = if r % 2u64 == 1u64 { (x + cw / 2u64) % side } else { x }
+            let lx = (xx % cw).to_f32() / cw.to_f32()
+            let ly = (y % rh).to_f32() / rh.to_f32()
+            let ex = (if lx < 0.5 { lx } else { 1.0 - lx }) * 2.0
+            let ey = (if ly < 0.5 { ly } else { 1.0 - ly }) * 2.0
+            let e = if ex < ey { ex } else { ey }
+            if e < 0.10 {
+                v.push(150u8)
+                v.push(145u8)
+                v.push(138u8)
+                v.push(255u8)
+            } else {
+                let tint = ((r * 7u64 + (xx / cw)) % 5u64).to_f32() * 6.0
+                let nz = (std.f64.sin(x.to_f64() * 1.7 + y.to_f64() * 2.3) * 10.0).to_f32()
+                v.push(b4_clampf(165.0 + tint + nz, 0.0, 255.0).to_u8())
+                v.push(b4_clampf(92.0 + tint * 0.5 + nz, 0.0, 255.0).to_u8())
+                v.push(b4_clampf(62.0 + nz, 0.0, 255.0).to_u8())
+                v.push(255u8)
+            }
+        }
+    }
+    v
+}
+
+/// Coarse swirl height for detail layer B.
+priv fn b4_swirl_height(side: u64) -> Vec<f32> {
+    let hs = Vec.with_capacity<f32>(side * side)
+    for y in 0..side {
+        for x in 0..side {
+            let fx = x.to_f64() / side.to_f64()
+            let fy = y.to_f64() / side.to_f64()
+            let a = std.f64.sin(fx * 6.2831853 * 2.0) * std.f64.sin(fy * 6.2831853 * 2.0)
+            let b = std.f64.sin(fx * 6.2831853 * 5.0 + 1.0) * 0.35
+            hs.push(b4_clampf((0.5 + 0.35 * a + 0.12 * b).to_f32(), 0.0, 1.0))
+        }
+    }
+    hs
+}
+
+/// Bench 2: V0 = detail A normal only; V1 = +layer B (slot 8); V2 = V1 +
+/// parallax 8 taps; V3 = V1 + parallax 16 taps; 8 full-screen draws per frame.
+priv fn b4_parallax(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(B4_W, B4_H)?
+    let wall = b4_wall(ctx, 4.0, 5.0)?
+    let cam = b4_cam([3.0, 2.4, 3.2], [0.0, 2.0, 0.0], 0.9)
+    let clear: [f32; 4] = [0.05, 0.06, 0.08, 1.0]
+    let hb = b4_brick_height(128u64, 4u64, 3u64)
+    let t_alb = ctx.texture_mip(b4_brick_albedo(128u64, 4u64, 3u64).view_of(), 128u64, 128u64, true, true)?
+    let t_nrm = ctx.texture_mip(b4_normal_tile(hb.view_of(), 128u64, 3.0).view_of(), 128u64, 128u64, false, true)?
+    let t_detA = ctx.texture_mip(b4_normal_tile(hb.view_of(), 128u64, 6.0).view_of(), 128u64, 128u64, false, true)?
+    let hs = b4_swirl_height(64u64)
+    let t_detB = ctx.texture_mip(b4_normal_tile(hs.view_of(), 64u64, 4.0).view_of(), 64u64, 64u64, false, true)?
+    let t_orm = ctx.texture(b4_solid_rgba(4u64, 255u8, 200u8, 0u8, 255u8).view_of(), 4u64, 4u64, false)?
+    let atlas = b4_atlas_sky(32u64)
+    let set = ctx.env_faces_upload(atlas)?
+    ctx.set_env_faces(set)?
+    let base = MeshOpts.default()
+    base.sun_dir = geom.Vec3.new(-0.75, 0.45, 0.5)
+    base.sun_color = [1.0, 0.95, 0.85]
+    base.ambient = [0.07, 0.075, 0.09]
+    base.hemi = .Some(Hemi.new([0.18, 0.2, 0.24], [0.05, 0.05, 0.05]))
+    base.specular = 0.5
+    base.roughness = 1.0
+    base.env_reflect = 0.4
+    base.albedo = .Some(t_alb)
+    base.normal_texture = .Some(t_nrm)
+    base.normal_strength = 0.6
+    base.orm_texture = .Some(t_orm)
+    base.detail_texture = .Some(t_detA)
+    base.detail_scale = 3.0
+    base.detail_strength = 0.7
+    base.detail_world_uv = false
+    base.detail_normal = true
+    let v0 = base.clone()
+    let v1 = base.clone()
+    v1.detail2_texture = .Some(t_detB)
+    v1.detail2_scale = 6.0
+    v1.detail2_strength = 0.6
+    let v2 = v1.clone()
+    v2.detail_parallax = 0.06
+    v2.detail_parallax_steps = 8u64
+    let v3 = v1.clone()
+    v3.detail_parallax = 0.06
+    v3.detail_parallax_steps = 16u64
+    let frames = 25u64
+    let warm = 5u64
+    let draws = 8u64
+    let variants: [MeshOpts; 4] = [v0, v1, v2, v3]
+    let gpu_arr: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let wall_arr: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for vi in 0..4u64 {
+        let ov = variants[vi]
+        for _ in 0..warm {
+            rt.begin_frame(clear, 1.0)?
+            for _ in 0..draws {
+                rt.draw_mesh(wall, cam, ov)?
+            }
+            rt.end_frame()?
+        }
+        let blocks: [f64; 3] = [0.0, 0.0, 0.0]
+        let wblocks: [f64; 3] = [0.0, 0.0, 0.0]
+        for bi in 0..3u64 {
+            let g = 0.0
+            let w = 0.0
+            for _ in 0..frames {
+                let t0 = std.perf.now_ns()
+                rt.begin_frame(clear, 1.0)?
+                for _ in 0..draws {
+                    rt.draw_mesh(wall, cam, ov)?
+                }
+                rt.end_frame()?
+                let t1 = std.perf.now_ns()
+                g += rt.gpu_ms_last()
+                w += (t1 - t0).to_f64() / 1000000.0
+            }
+            blocks[bi] = g / frames.to_f64()
+            wblocks[bi] = w / frames.to_f64()
+        }
+        gpu_arr[vi] = b4_median3(blocks[0], blocks[1], blocks[2])
+        wall_arr[vi] = b4_median3(wblocks[0], wblocks[1], wblocks[2])
+    }
+    let pd = draws.to_f64()
+    let fps = 1000.0 / wall_arr[3]
+    let ok = fps >= B4_GATE_FPS
+    b4_out("v14_parallax target=${B4_W}x${B4_H} frames=${frames} draws=${draws} v0_gpu_ms=${gpu_arr[0]} v1_layerB_gpu_ms=${gpu_arr[1]} v2_par8_gpu_ms=${gpu_arr[2]} v3_par16_gpu_ms=${gpu_arr[3]} delta_layerB_gpu_ms_per_draw=${(gpu_arr[1] - gpu_arr[0]) / pd} delta_par8_over_v1_gpu_ms_per_draw=${(gpu_arr[2] - gpu_arr[1]) / pd} delta_par16_over_v1_gpu_ms_per_draw=${(gpu_arr[3] - gpu_arr[1]) / pd} v3_wall_ms=${wall_arr[3]} v3_fps=${fps} gate_30fps=${ok}\n")
+    ctx.clear_env_faces()?
+    set.sharp.release(ctx)?
+    set.rough.release(ctx)?
+    t_orm.release(ctx)?
+    t_detB.release(ctx)?
+    t_detA.release(ctx)?
+    t_nrm.release(ctx)?
+    t_alb.release(ctx)?
+    wall.release(ctx)?
+    rt.release()?
+    ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scene 3: wind flutter + normal shear on 576 instanced leaf cards
+// ---------------------------------------------------------------------------------------------
+
+/// Leaf cutout tile: 6x6 opaque dots on an 8x8 period (56% coverage).
+priv fn b4_leaf_rgba(side: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(side * side * 4u64)
+    for y in 0..side {
+        for x in 0..side {
+            let inside = (x % 8u64) < 6u64 && (y % 8u64) < 6u64
+            let nz = (std.f64.sin(x.to_f64() * 1.9 + y.to_f64() * 2.7) * 18.0).to_f32()
+            if inside {
+                v.push(b4_clampf(70.0 + nz, 0.0, 255.0).to_u8())
+                v.push(b4_clampf(130.0 + nz, 0.0, 255.0).to_u8())
+                v.push(b4_clampf(48.0 + nz * 0.5, 0.0, 255.0).to_u8())
+                v.push(255u8)
+            } else {
+                v.push(60u8)
+                v.push(110u8)
+                v.push(40u8)
+                v.push(0u8)
+            }
+        }
+    }
+    v
+}
+
+/// Bench 3: 576 instanced cutout leaf cards, 4 instanced draws/frame: plain vs
+/// sway-only vs sway + flutter (normal shear) at fixed t = 1.25.
+priv fn b4_flutter(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(B4_W, B4_H)?
+    let clear: [f32; 4] = [0.02, 0.03, 0.05, 1.0]
+    let t_leaf = ctx.texture_mip(b4_leaf_rgba(128u64).view_of(), 128u64, 128u64, true, true)?
+    let t_orm = ctx.texture(b4_solid_rgba(4u64, 255u8, 180u8, 0u8, 200u8).view_of(), 4u64, 4u64, false)?
+    let leaf_mesh = b4_wall(ctx, 0.3, 0.6)?
+    let ib = instance_batch_new()
+    for iy in 0..18u64 {
+        for ix in 0..32u64 {
+            let px = (ix.to_f64() - 16.0) * 0.55
+            let pz = -(iy.to_f64()) * 0.5
+            instance_batch_add(mut ib, geom.Mat4.translation(geom.Vec3.new(px, 0.0, pz)), [1.0, 1.0, 1.0], false)
+        }
+    }
+    let batch = ctx.instance_batch(ib.view_of())?
+    let cam = b4_cam([0.0, 2.0, 9.0], [0.0, 1.4, -4.0], 0.95)
+    let base = MeshOpts.default()
+    base.albedo = .Some(t_leaf)
+    base.orm_texture = .Some(t_orm)
+    base.alpha_test = true
+    base.alpha_cutoff = 0.5
+    base.double_sided = true
+    base.translucency = 0.85
+    base.receive_shadow = false
+    base.leaf_transmission = true
+    base.sun_dir = geom.Vec3.new(0.12, 0.08, -0.99)
+    base.sun_color = [1.0, 0.92, 0.8]
+    base.ambient = [0.02, 0.02, 0.03]
+    let b_plain = base.clone()
+    let b_sway = base.clone()
+    b_sway.wind = .Some(Wind.new(0.35, 1.4, 0.6, [1.0, 0.2]))
+    let b_flut = base.clone()
+    b_flut.wind = .Some(Wind.new_flutter(0.35, 1.4, 0.6, [1.0, 0.2], 0.05, 7.0))
+    let frames = 25u64
+    let warm = 5u64
+    let draws = 4u64
+    let variants: [MeshOpts; 3] = [b_plain, b_sway, b_flut]
+    let gpu_arr: [f64; 3] = [0.0, 0.0, 0.0]
+    let wall_arr: [f64; 3] = [0.0, 0.0, 0.0]
+    ctx.set_time(1.25)?
+    for vi in 0..3u64 {
+        let ov = variants[vi]
+        for _ in 0..warm {
+            rt.begin_frame(clear, 1.0)?
+            for _ in 0..draws {
+                rt.draw_mesh_instanced(leaf_mesh, cam, batch, ov)?
+            }
+            rt.end_frame()?
+        }
+        let blocks: [f64; 3] = [0.0, 0.0, 0.0]
+        let wblocks: [f64; 3] = [0.0, 0.0, 0.0]
+        for bi in 0..3u64 {
+            let g = 0.0
+            let w = 0.0
+            for _ in 0..frames {
+                let t0 = std.perf.now_ns()
+                rt.begin_frame(clear, 1.0)?
+                for _ in 0..draws {
+                    rt.draw_mesh_instanced(leaf_mesh, cam, batch, ov)?
+                }
+                rt.end_frame()?
+                let t1 = std.perf.now_ns()
+                g += rt.gpu_ms_last()
+                w += (t1 - t0).to_f64() / 1000000.0
+            }
+            blocks[bi] = g / frames.to_f64()
+            wblocks[bi] = w / frames.to_f64()
+        }
+        gpu_arr[vi] = b4_median3(blocks[0], blocks[1], blocks[2])
+        wall_arr[vi] = b4_median3(wblocks[0], wblocks[1], wblocks[2])
+    }
+    let pd = draws.to_f64()
+    let fps = 1000.0 / wall_arr[2]
+    let ok = fps >= B4_GATE_FPS
+    b4_out("v14_flutter target=${B4_W}x${B4_H} frames=${frames} cards=576 draws=${draws} plain_gpu_ms=${gpu_arr[0]} sway_gpu_ms=${gpu_arr[1]} flutter_gpu_ms=${gpu_arr[2]} delta_sway_gpu_ms_per_draw=${(gpu_arr[1] - gpu_arr[0]) / pd} delta_flutter_gpu_ms_per_draw=${(gpu_arr[2] - gpu_arr[0]) / pd} flutter_wall_ms=${wall_arr[2]} flutter_fps=${fps} gate_30fps=${ok}\n")
+    ctx.set_time(0.0)?
+    batch.release(ctx)?
+    leaf_mesh.release(ctx)?
+    t_orm.release(ctx)?
+    t_leaf.release(ctx)?
+    rt.release()?
+    ok
+}
+
+pub fn bench_v14(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let okssr = b4_ssr(ctx)?
+    let okpar = b4_parallax(ctx)?
+    let okflut = b4_flutter(ctx)?
+    okssr && okpar && okflut
+}

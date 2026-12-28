@@ -74,6 +74,10 @@ pub struct ShadowConfig {
     /// PCF kernel: `.Normal` (3×3, v0.6.0 default) or `.Wide` (5×5 rotated-tap,
     /// v0.7.0: wider softer penumbra). Default `.Normal`.
     pub pcf: Pcf
+    /// Shadow-pass cutout sampler LOD clamp (v0.14.0; `< 0` = off,
+    /// default -1.0 = shipped sampler). `>= 0` sets the cutout albedo sampler
+    /// `lodMaxClamp` so crown shadows keep high-frequency dapple at coarse mips.
+    pub cutout_lod_max: f32
 }
 
 /// Builds a default shadow configuration for `light_view_proj`: `map_size`
@@ -86,7 +90,8 @@ pub fn ShadowConfig.new(light_view_proj: geom.Mat4) -> ShadowConfig {
         bias: 0.0,
         normal_bias: 0.0,
         slope_bias: 0.0,
-        pcf: .Normal
+        pcf: .Normal,
+        cutout_lod_max: -1.0
     }
 }
 
@@ -116,6 +121,9 @@ pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap ne
     if cfg.map_size < SHADOW_MAP_MIN || cfg.map_size > SHADOW_MAP_MAX {
         fail .BadInput
     }
+    if cfg.cutout_lod_max - cfg.cutout_lod_max != 0.0 || cfg.cutout_lod_max > 8.0 {
+        fail .BadInput
+    }
     let rc = GpuMetal.gpu3d_shadow_new(
         ctx.handle,
         cfg.light_view_proj.m,
@@ -124,6 +132,7 @@ pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap ne
         cfg.normal_bias,
         cfg.slope_bias,
         if cfg.pcf is .Wide { 1u64 } else { 0u64 },
+        cfg.cutout_lod_max,
     )
     if rc < 0i64 {
         fail map_error(rc)

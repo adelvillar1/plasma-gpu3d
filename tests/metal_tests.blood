@@ -1893,8 +1893,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
             bias: 0.0,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        }
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    }
         let sm = ctx.shadow_map(cfg_up)?
         assert sm.map_size == 64u64 && sm.cfg.map_size == 64u64 && sm.cfg.bias == 0.0
         run_shadow_pass(sm, ctx, box, true)?
@@ -1925,8 +1926,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
             bias: 0.0,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        })?
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
         run_shadow_pass(sm_x, ctx, box, true)?
         rt.set_shadow(.Some(sm_x))?
         shadow_scene(rt, cam, ground, box, sun_x, sun, amb, .None, true)?
@@ -1944,8 +1946,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
             bias: 0.0,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        })?
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
         run_shadow_pass(sm_z, ctx, box, true)?
         rt.set_shadow(.Some(sm_z))?
         shadow_scene(rt, cam, ground, box, sun_z, sun, amb, .None, true)?
@@ -2004,8 +2007,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
             bias: 0.0,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        })?
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
         run_shadow_pass(sm_small, ctx, box, true)?
         rt.set_shadow(.Some(sm_small))?
         shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
@@ -2027,8 +2031,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
             bias: 0.9,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        })?
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
         run_shadow_pass(sm_pos, ctx, box, true)?
         rt.set_shadow(.Some(sm_pos))?
         shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
@@ -2041,8 +2046,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
             bias: -0.5,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        })?
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
         run_shadow_pass(sm_neg, ctx, box, true)?
         rt.set_shadow(.Some(sm_neg))?
         shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
@@ -2060,8 +2066,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
             bias: 0.0,
             normal_bias: 10.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        })?
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
         run_shadow_pass(sm_nb, ctx, box, true)?
         rt.set_shadow(.Some(sm_nb))?
         shadow_scene(rt, cam, ground, box, sun_up, sun, amb, .None, true)?
@@ -2092,8 +2099,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
                 bias: 0.0,
                 normal_bias: 0.0,
                 slope_bias: 0.0,
-                pcf: .Normal
-            }
+                pcf: .Normal,
+        cutout_lod_max: -1.0
+    }
             let sm0 = ctx.shadow_map(cfg0)?
             sm0.begin(ctx)?
             let oc = MeshOpts.default()
@@ -2130,8 +2138,9 @@ test "directional shadow darkens the ground under a caster and moves with the li
                 bias: 0.0,
                 normal_bias: 0.0,
                 slope_bias: 0.008,
-                pcf: .Normal
-            }
+                pcf: .Normal,
+        cutout_lod_max: -1.0
+    }
             let sm1 = ctx.shadow_map(cfg1)?
             sm1.begin(ctx)?
             let oc = MeshOpts.default()
@@ -2200,7 +2209,9 @@ test "shadow map lifecycle, binding and errors are typed" {
 
         // Bad map sizes -> BadInput.
         let bad0 = try {
-            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 0u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0, pcf: .Normal })?
+            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 0u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0, pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
             0u64
         } catch {
             GpuError.BadInput { .. } => 1u64
@@ -2208,7 +2219,9 @@ test "shadow map lifecycle, binding and errors are typed" {
         }
         assert bad0 == 1u64
         let bad_big = try {
-            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 8192u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0 , pcf: .Normal})?
+            let _ = ctx.shadow_map(ShadowConfig { light_view_proj: geom.Mat4.identity(), map_size: 8192u64, bias: 0.0, normal_bias: 0.0, slope_bias: 0.0 , pcf: .Normal,
+        cutout_lod_max: -1.0
+    })?
             0u64
         } catch {
             GpuError.BadInput { .. } => 1u64
@@ -2222,8 +2235,9 @@ test "shadow map lifecycle, binding and errors are typed" {
             bias: 0.0,
             normal_bias: 0.0,
             slope_bias: 0.0,
-            pcf: .Normal
-        }
+            pcf: .Normal,
+        cutout_lod_max: -1.0
+    }
         let sm = ctx.shadow_map(cfg)?
 
         // draw_mesh / end without begin -> FrameState (cast_shadow=false draws
