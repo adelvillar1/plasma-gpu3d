@@ -1011,6 +1011,17 @@ v023 mesh meshlets=1024 classic_ms=0.370084 meshsh_ms=20.372833 rt256_plain_ms=0
   setup cached per scene, 2× intersection calls per ray) (KI-93).
 
 
+## v0.26.0 — MetalFX TemporalDenoised over the G-buffer-lite (loaded, annotated)
+
+Host: Apple M4, `blood run --release gpu3d.main -- --bench`, **host load average ~1.5–2.5** (shared machine; min-of-5 returned GPU ms after a synchronous first call):
+
+```text
+v026 mfx_denoised in=640x440 out=1280x880 frames=5 first_gpu_ms=8.014875411987305 min_gpu_ms=2.861999988555908 gate_ok=true
+```
+
+- **Denoised scaler cost:** 640×440 → 1280×880 (2× content scale) over the five-attachment G-buffer: **2.86 ms GPU min-of-5**; the first call with `requiresSynchronousInitialization = YES` costs **8.01 ms** (denoiser compile). A 16-frame jitter+velocity+depth+G-buffer sequence is deterministic byte-identical across runs (FNV `8243954438025201965`, centre pixel sum 633 of 765 — non-black).
+- Correctness/limits: `tests/wave26_tests.blood` (format/target/size/scale/opts/open-frame typed errors, support + scale-range probes); denoise quality is not judged by this bench — it is plumbing for the RT reflection pass (KI-96).
+
 ## v0.25.0 — G-buffer-lite MRT + depth-reprojected RT accumulation (loaded, annotated)
 
 Host: Apple M4, `blood run --release gpu3d.main -- --bench`, **host load average ~1.5–2.5** (shared machine; 1–2 warm-ups + min-of-5 GPU ms via `RenderTarget.gpu_ms_last()`):

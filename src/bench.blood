@@ -816,8 +816,9 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, gpu3d.
     let okv23 = bench_v23(ctx)?
     let okv24 = bench_v24(ctx)?
     let okv25 = bench_v25(ctx)?
+    let okv26 = bench_v26(ctx)?
     ctx.drop()
-    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 && okv15 && okv16 && okv18 && okv20 && okv21 && okv22 && okv23 && okv24 && okv25 {
+    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 && okv15 && okv16 && okv18 && okv20 && okv21 && okv22 && okv23 && okv24 && okv25 && okv26 {
         out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
         0u8
     } else {

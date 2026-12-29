@@ -1,0 +1,123 @@
+/// v0.26.0 feature bench (Wave 15 batch 3 A5): MetalFX TemporalDenoised
+/// denoise+upscale cost 640×440 → 1280×880 over the G-buffer-lite, min-of-N
+/// GPU ms returned by `process_metalfx_temporal_denoised`. Called from `bench_run`.
+namespace gpu3d
+
+const B26_FRAMES: u64 = 5
+
+priv fn b26_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b26_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 32u64
+    let v = Vec.with_capacity<u8>(n * n * 4u64)
+    let y = 0u64
+    while y < n {
+        let x = 0u64
+        while x < n {
+            let c = (((x / 8u64) + (y / 8u64)) % 2u64) == 0u64
+            v.push(if c { 220u8 } else { 60u8 })
+            v.push(if c { 120u8 } else { 170u8 })
+            v.push(if c { 60u8 } else { 210u8 })
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), n, n, false)?
+}
+
+priv fn b26_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(-3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+pub fn bench_v26(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let iw = 640u64
+    let ih = 440u64
+    let ow = 1280u64
+    let oh = 880u64
+    let tex = b26_tex(ctx)?
+    let quad = b26_quad(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let color = ctx.target_opts(TargetOpts { w: iw, h: ih, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
+    let motion = ctx.target_opts(TargetOpts { w: iw, h: ih, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false })?
+    let gb = ctx.target_opts(TargetOpts { w: iw, h: ih, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: true })?
+    let dst = ctx.metalfx_target(ow, oh, .Srgba8)?
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 0.95, 0.9]
+    o.ambient = [0.15, 0.15, 0.18]
+    o.roughness = 0.4
+    o.specular = 0.5
+    let aspect = iw.to_f32() / ih.to_f32()
+    let vp = cam.view_projection(aspect)
+    ctx.set_velocity(velocity_uniform_floats(vp, 0.0, 0.0, 0.0, 0.0, 1.0 / iw.to_f32(), 1.0 / ih.to_f32(), true).view_of(), true)?
+    motion.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    motion.draw_mesh(quad, cam, o)?
+    motion.end_frame()?
+    ctx.set_velocity(velocity_uniform_floats(vp, 0.0, 0.0, 0.0, 0.0, 1.0 / iw.to_f32(), 1.0 / ih.to_f32(), true).view_of(), false)?
+    color.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+    color.draw_mesh(quad, cam, o)?
+    color.end_frame()?
+    gb.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    gb.draw_mesh(quad, cam, o)?
+    gb.end_frame()?
+    let d = DenoisedOpts.default()
+    d.world_to_view = cam.view()
+    d.view_to_clip = cam.projection(aspect)
+    let first = process_metalfx_temporal_denoised(ctx, color, color, motion, gb, gb, dst, d)?
+    d.reset = false
+    let min_ms = 1.0e9
+    let i = 0u64
+    while i < B26_FRAMES {
+        let ms = process_metalfx_temporal_denoised(ctx, color, color, motion, gb, gb, dst, d)?
+        if ms < min_ms { min_ms = ms }
+        i += 1u64
+    }
+    let ok = first >= 0.0 && min_ms > 0.0 && min_ms < 1.0e8
+    b26_out("v026 mfx_denoised in=${iw}x${ih} out=${ow}x${oh} frames=${B26_FRAMES} first_gpu_ms=${first} min_gpu_ms=${min_ms} gate_ok=${ok}\n")
+    dst.release()?
+    gb.release()?
+    motion.release()?
+    color.release()?
+    quad.release(ctx)?
+    tex.release(ctx)?
+    ok
+}

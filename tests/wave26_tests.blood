@@ -1,0 +1,279 @@
+/// Wave 15 batch 3 — v0.26.0: MetalFX TemporalDenoised wrapper over the
+/// G-buffer-lite (A5).
+///
+/// - pure: DenoisedOpts defaults/validation, support + scale-range probes.
+/// - 16-frame deterministic sequence (jitter + velocity + depth + G-buffer from
+///   a simple lit textured quad) repeatable byte-identical across runs and
+///   non-black; typed errors for formats/sizes/targets/opts.
+namespace gpu3d
+
+priv fn w26_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w26_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w26_fnv(img: png.Image) -> u64 {
+    std.hash.fnv1a(img.rgba)
+}
+
+priv fn w26_quad(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w26_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 32u64
+    let v = Vec.with_capacity<u8>(n * n * 4u64)
+    let y = 0u64
+    while y < n {
+        let x = 0u64
+        while x < n {
+            let checker = (((x / 8u64) + (y / 8u64)) % 2u64) == 0u64
+            v.push(if checker { 220u8 } else { 60u8 })
+            v.push(if checker { 120u8 } else { 170u8 })
+            v.push(if checker { 60u8 } else { 210u8 })
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), n, n, false)?
+}
+
+priv fn w26_frame(
+    ctx: GpuContext,
+    color: RenderTarget,
+    motion: RenderTarget,
+    gb: RenderTarget,
+    dst: RenderTarget,
+    mesh: Mesh,
+    tex: Texture,
+    cam: Camera,
+    jx: f32,
+    jy: f32,
+    reset: bool,
+    fi: u64,
+) -> f64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let w = color.w
+    let h = color.h
+    let aspect = w.to_f32() / h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 0.95, 0.9]
+    o.ambient = [0.15, 0.15, 0.18]
+    o.roughness = 0.4
+    o.specular = 0.5
+    // motion frame (velocity attachment on)
+    ctx.set_jitter(jx, jy)?
+    let vel = velocity_uniform_floats(vp, 0.0, 0.0, jx, jy, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+    ctx.set_velocity(vel.view_of(), true)?
+    motion.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    motion.draw_mesh(mesh, cam, o)?
+    motion.end_frame()?
+    ctx.set_velocity(vel.view_of(), false)?
+    // colour + G-buffer frames
+    color.begin_frame([0.02, 0.03, 0.05, 1.0], 1.0)?
+    color.draw_mesh(mesh, cam, o)?
+    color.end_frame()?
+    gb.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    gb.draw_mesh(mesh, cam, o)?
+    gb.end_frame()?
+    let opts = DenoisedOpts.default()
+    opts.reset = reset
+    opts.jitter_x = jx
+    opts.jitter_y = jy
+    opts.world_to_view = cam.view()
+    opts.view_to_clip = cam.projection(aspect)
+    process_metalfx_temporal_denoised(ctx, color, color, motion, gb, gb, dst, opts)?
+}
+
+priv fn w26_seq(ctx: GpuContext) -> (f64, u64, u64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let w = 80u64
+    let h = 56u64
+    let color = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
+    let motion = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false })?
+    let gb = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: true })?
+    let dst = ctx.metalfx_target(w * 2u64, h * 2u64, .Srgba8)?
+    let mesh = w26_quad(ctx, 2.0)?
+    let tex = w26_tex(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let jxs: [f32; 4] = [-0.25, 0.25, 0.25, -0.25]
+    let jys: [f32; 4] = [-0.25, -0.25, 0.25, 0.25]
+    let total = 0.0
+    let frame = 0u64
+    while frame < 16u64 {
+        let p = frame % 4u64
+        let ms = w26_frame(ctx, color, motion, gb, dst, mesh, tex, cam, jxs[p], jys[p], frame == 0u64, frame)?
+        total += ms
+        frame += 1u64
+    }
+    let img = dst.readback_rgba8()?
+    let fnv = w26_fnv(img)
+    let c = w26_px(img, w, h)
+    let sum = c[0].to_u64() + c[1].to_u64() + c[2].to_u64()
+    tex.release(ctx)?
+    mesh.release(ctx)?
+    dst.release()?
+    gb.release()?
+    motion.release()?
+    color.release()?
+    (total, fnv, sum)
+}
+
+test "wave15 v026 metalfx denoised pure: opts defaults/validation, support and scale probes" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let d = DenoisedOpts.default()
+        assert !d.reset && d.jitter_x == 0.0 && d.jitter_y == 0.0
+        assert d.motion_scale_x == 0.0 && d.motion_scale_y == 0.0
+        assert d.pre_exposure == 1.0 && !d.depth_reversed && !d.reactive_mask
+        assert d.strength == 1.0 && d.content_w == 0u64 && d.content_h == 0u64
+        assert denoised_opts_valid(d)
+        let bad = DenoisedOpts.default()
+        bad.strength = 1.5
+        assert !denoised_opts_valid(bad)
+        let bad2 = DenoisedOpts.default()
+        bad2.pre_exposure = 0.0
+        assert !denoised_opts_valid(bad2)
+        let bad3 = DenoisedOpts.default()
+        bad3.jitter_x = 0.0 / 0.0
+        assert !denoised_opts_valid(bad3)
+        let ctx = GpuContext.new()?
+        assert metalfx_denoised_supported(ctx)
+        let r = metalfx_denoised_scale_range(ctx)
+        assert r.0 >= 0.99 && r.0 <= 1.01
+        assert r.1 >= 2.99
+        ctx.drop()
+    }
+}
+
+test "wave15 v026 metalfx denoised: 16-frame jitter+velocity+depth+G-buffer sequence repeatable and non-black" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let (ms1, fnv1, sum1) = w26_seq(ctx)?
+        assert ms1 >= 0.0
+        assert sum1 > 30u64
+        let (ms2, fnv2, sum2) = w26_seq(ctx)?
+        assert sum2 == sum1
+        assert fnv1 == fnv2
+        assert ms2 >= 0.0
+        w26_out("w26 denoised 16f ms_total=${ms1} fnv=${fnv1} centre_sum=${sum1}\n")
+        // typed errors: missing G-buffer target, non-fx dst, format mismatch, bad scale
+        let w = 80u64
+        let h = 56u64
+        let color = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
+        let motion = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false })?
+        let gb = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: true })?
+        let plain = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
+        let dst = ctx.metalfx_target(w * 2u64, h * 2u64, .Srgba8)?
+        // Give every input target a completed frame so format/target checks
+        // (not missing-frame) are the ones under test.
+        let mesh = w26_quad(ctx, 2.0)?
+        let tex = w26_tex(ctx)?
+        let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+        let mo = MeshOpts.default()
+        mo.albedo = .Some(tex)
+        mo.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        color.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        color.draw_mesh(mesh, cam, mo)?
+        color.end_frame()?
+        motion.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        motion.draw_mesh(mesh, cam, mo)?
+        motion.end_frame()?
+        gb.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        gb.draw_mesh(mesh, cam, mo)?
+        gb.end_frame()?
+        let e1 = try {
+            let _ = process_metalfx_temporal_denoised(ctx, color, color, motion, plain, plain, dst, DenoisedOpts.default())?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } | GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e1 == 1u64
+        let e2 = try {
+            let _ = process_metalfx_temporal_denoised(ctx, color, color, motion, gb, gb, plain, DenoisedOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } | GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e2 == 1u64
+        let e3 = try {
+            let _ = process_metalfx_temporal_denoised(ctx, color, color, color, gb, gb, dst, DenoisedOpts.default())?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } | GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e3 == 1u64
+        let big = ctx.metalfx_target(w * 4u64, h * 4u64, .Srgba8)?
+        let e4 = try {
+            let _ = process_metalfx_temporal_denoised(ctx, color, color, motion, gb, gb, big, DenoisedOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } | GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e4 == 1u64
+        // open frame on an input target -> FrameState
+        color.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let e5 = try {
+            let _ = process_metalfx_temporal_denoised(ctx, color, color, motion, gb, gb, dst, DenoisedOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } | GpuError.UnsupportedFormat { .. } | GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        color.end_frame()?
+        assert e5 == 1u64
+        tex.release(ctx)?
+        mesh.release(ctx)?
+        big.release()?
+        plain.release()?
+        dst.release()?
+        gb.release()?
+        motion.release()?
+        color.release()?
+        ctx.drop()
+    }
+}

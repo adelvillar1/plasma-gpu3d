@@ -73,6 +73,10 @@ pub extern service GpuMetal {
     fn gpu3d_mfx_temporal_scale_range(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_mfx_temporal_scale_range"
     fn gpu3d_mfx_spatial_run(ctx: u64, src: u64, dst: u64, params: [f32], mut out: [f32]) -> i64 = "gpu3d_mfx_spatial_run"
     fn gpu3d_mfx_temporal_run(ctx: u64, color: u64, motion: u64, dst: u64, params: [f32], mut out: [f32]) -> i64 = "gpu3d_mfx_temporal_run"
+    // v0.26.0: MetalFX TemporalDenoised scaler over the G-buffer-lite.
+    fn gpu3d_mfx_denoised_supported(ctx: u64) -> i64 = "gpu3d_mfx_denoised_supported"
+    fn gpu3d_mfx_denoised_scale_range(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_mfx_denoised_scale_range"
+    fn gpu3d_mfx_denoised_run(ctx: u64, color: u64, depth: u64, motion: u64, gb: u64, spec: u64, dst: u64, params: [f32], mut out: [f32]) -> i64 = "gpu3d_mfx_denoised_run"
     // v0.22.0: tier-2 argument-buffer bindless table, MTLTextureViewPool, 512² RT slices.
     fn gpu3d_ctx_bindless_capacity(ctx: u64) -> i64 = "gpu3d_ctx_bindless_capacity"
     fn gpu3d_ctx_bindless_init(ctx: u64, capacity: u64) -> i64 = "gpu3d_ctx_bindless_init"

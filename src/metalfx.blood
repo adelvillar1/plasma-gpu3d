@@ -225,3 +225,191 @@ pub fn process_metalfx_temporal(
     }
     out[0].to_f64()
 }
+
+// --- v0.26.0: MetalFX TemporalDenoised wrapper over the G-buffer-lite ------
+
+/// Options for `process_metalfx_temporal_denoised` (v0.26.0).
+///
+/// `reset = true` on the first frame / after a cut; jitter is the sub-pixel
+/// projection jitter applied to `color` in input pixels; motion scale `0`
+/// selects the automatic `(-input_w, -input_h)` conversion from gpu3d
+/// `(cur - prev)` UV velocity to MetalFX previous-minus-current pixels.
+/// `reactive_mask = true` enables the scaler's reactive-mask input (no mask
+/// texture is bound yet — stored/validated only, KI-96). `strength` is the
+/// requested denoise strength in `[0, 1]` (validated; no denoise-strength mask
+/// texture is bound in v0.26.0, KI-96). `world_to_view`/`view_to_clip` feed
+/// the scaler's matrices (identity defaults).
+@derive(Copy)
+pub struct DenoisedOpts {
+    /// Discard history (first frame / hard cut).
+    pub reset: bool
+    /// Sub-pixel jitter X in input pixels (match the colour render).
+    pub jitter_x: f32
+    /// Sub-pixel jitter Y in input pixels.
+    pub jitter_y: f32
+    /// Motion vector X scale in px per unit (`0` = auto `-input_w`).
+    pub motion_scale_x: f32
+    /// Motion vector Y scale (`0` = auto `-input_h`).
+    pub motion_scale_y: f32
+    /// Pre-exposure multiplier (`> 0`, default 1.0).
+    pub pre_exposure: f32
+    /// Depth is reversed (`true` = 1 near); gpu3d depth is standard → `false`.
+    pub depth_reversed: bool
+    /// Enable the reactive-mask scaler path (validated/stored only for now).
+    pub reactive_mask: bool
+    /// Denoise strength in `[0, 1]` (validated; mask texture not bound yet).
+    pub strength: f32
+    /// Input content width (`0` = full `color.w`).
+    pub content_w: u64
+    /// Input content height (`0` = full `color.h`).
+    pub content_h: u64
+    /// World-to-view matrix passed to the scaler.
+    pub world_to_view: geom.Mat4
+    /// View-to-clip matrix passed to the scaler.
+    pub view_to_clip: geom.Mat4
+}
+
+/// Default denoised options: no reset, zero jitter, automatic motion scale,
+/// pre-exposure 1.0, standard depth, reactive mask off, strength 1.0, full
+/// content, identity matrices.
+pub fn DenoisedOpts.default() -> DenoisedOpts {
+    DenoisedOpts {
+        reset: false,
+        jitter_x: 0.0,
+        jitter_y: 0.0,
+        motion_scale_x: 0.0,
+        motion_scale_y: 0.0,
+        pre_exposure: 1.0,
+        depth_reversed: false,
+        reactive_mask: false,
+        strength: 1.0,
+        content_w: 0u64,
+        content_h: 0u64,
+        world_to_view: geom.Mat4.identity(),
+        view_to_clip: geom.Mat4.identity(),
+    }
+}
+
+/// True when `opts` has valid denoised settings (v0.26.0): finite jitter /
+/// motion scale, `pre_exposure > 0`, `strength` in `[0, 1]`, finite matrices.
+pub fn denoised_opts_valid(opts: DenoisedOpts) -> bool {
+    let ok = opts.jitter_x - opts.jitter_x == 0.0 && opts.jitter_y - opts.jitter_y == 0.0
+    let ok = ok && opts.motion_scale_x - opts.motion_scale_x == 0.0
+    let ok = ok && opts.motion_scale_y - opts.motion_scale_y == 0.0
+    let ok = ok && opts.pre_exposure > 0.0 && opts.pre_exposure < 1.0e9
+    let ok = ok && opts.strength >= 0.0 && opts.strength <= 1.0
+    if !ok {
+        return false
+    }
+    for i in 0..16u64 {
+        let a = opts.world_to_view.m[i]
+        let b = opts.view_to_clip.m[i]
+        if a - a != 0.0 || b - b != 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the device supports `MTLFXTemporalDenoisedScaler` (probed on this
+/// M4 / macOS 27.2.1: YES).
+pub fn metalfx_denoised_supported(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_mfx_denoised_supported(ctx.handle) != 0i64
+}
+
+/// `(min_scale, max_scale)` for the denoised scaler on this device (1.0 / 3.0).
+pub fn metalfx_denoised_scale_range(ctx: GpuContext) -> (f32, f32) needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(2u64)
+    out.push(1.0)
+    out.push(3.0)
+    let rc = GpuMetal.gpu3d_mfx_denoised_scale_range(ctx.handle, mut out)
+    if rc != 1i64 {
+        return (1.0, 3.0)
+    }
+    (out[0], out[1])
+}
+
+/// Denoises + temporally upscales `color` into `dst` with MetalFX
+/// TemporalDenoised (v0.26.0).
+///
+/// Inputs: `color` (1× `Rgba16f`), `depth` (a target with readable depth, may
+/// be `color` itself), `motion` (1× target with `TargetOpts.velocity = true`),
+/// `gbuffer` (a target created with `TargetOpts.gbuffer = true`, same size as
+/// `color`; supplies diffuse albedo, specular albedo, normal and roughness
+/// attachments), `spec_hit_distance` (`gbuffer` itself to use its ray-aux
+/// attachment, or another `Rgba16f` target whose colour texture is the
+/// specular-hit-distance input), `dst` (a `metalfx_target` `Rgba16f`/`Srgba8`
+/// at 1.0–3.0× proportional scale). Returns GPU ms. The scaler object is cached
+/// per context configuration. Fails `.BadInput` for size/format mismatches,
+/// non-fx `dst`, scale outside the device range, non-proportional output,
+/// content outside input, open frames or invalid `DenoisedOpts`;
+/// `.UnsupportedFormat` when the device lacks the scaler or a required G-buffer
+/// / depth / velocity attachment; `.Pipeline`/`.Shader` when the MetalFX
+/// scaler cannot be created.
+pub fn process_metalfx_temporal_denoised(
+    ctx: GpuContext,
+    color: RenderTarget,
+    depth: RenderTarget,
+    motion: RenderTarget,
+    gbuffer: RenderTarget,
+    spec_hit_distance: RenderTarget,
+    dst: RenderTarget,
+    opts: DenoisedOpts,
+) -> f64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !(color.format is .Rgba16f) {
+        fail .UnsupportedFormat
+    }
+    if !gbuffer.gbuffer && gbuffer.id != spec_hit_distance.id {
+        // gbuffer must carry the G-buffer attachments
+        fail .UnsupportedFormat
+    }
+    if !gbuffer.gbuffer {
+        fail .UnsupportedFormat
+    }
+    if !motion.velocity {
+        fail .UnsupportedFormat
+    }
+    if !depth.depth_readable {
+        fail .UnsupportedFormat
+    }
+    if color.w != depth.w || color.h != depth.h || color.w != motion.w || color.h != motion.h || color.w != gbuffer.w || color.h != gbuffer.h || color.w != spec_hit_distance.w || color.h != spec_hit_distance.h {
+        fail .BadInput
+    }
+    if !denoised_opts_valid(opts) {
+        fail .BadInput
+    }
+    let params = Vec.with_capacity<f32>(42u64)
+    params.push(if opts.reset { 1.0 } else { 0.0 })
+    params.push(opts.jitter_x)
+    params.push(opts.jitter_y)
+    params.push(opts.motion_scale_x)
+    params.push(opts.motion_scale_y)
+    params.push(opts.pre_exposure)
+    params.push(if opts.depth_reversed { 1.0 } else { 0.0 })
+    params.push(if opts.reactive_mask { 1.0 } else { 0.0 })
+    params.push(opts.content_w.to_f32())
+    params.push(opts.content_h.to_f32())
+    for i in 0..16u64 {
+        params.push(opts.world_to_view.m[i])
+    }
+    for i in 0..16u64 {
+        params.push(opts.view_to_clip.m[i])
+    }
+    let out = Vec.with_capacity<f32>(1u64)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_mfx_denoised_run(
+        ctx.handle,
+        color.id,
+        depth.id,
+        motion.id,
+        gbuffer.id,
+        spec_hit_distance.id,
+        dst.id,
+        params.view_of(),
+        mut out,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out[0].to_f64()
+}

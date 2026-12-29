@@ -5911,6 +5911,166 @@ int64_t gpu3d_mfx_temporal_run(uint64_t ch, uint64_t color_tid, uint64_t motion_
     return G3D_E_FORMAT;
 }
 
+// --- v0.26.0: MetalFX TemporalDenoised wrapper over the G-buffer-lite ------
+
+int64_t gpu3d_mfx_denoised_supported(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 26.0, *)) {
+        return [MTLFXTemporalDenoisedScalerDescriptor supportsDevice:c->device] ? 1 : 0;
+    }
+    return 0;
+}
+
+int64_t gpu3d_mfx_denoised_scale_range(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 2u) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        out[0] = [MTLFXTemporalDenoisedScalerDescriptor supportedInputContentMinScaleForDevice:c->device];
+        out[1] = [MTLFXTemporalDenoisedScalerDescriptor supportedInputContentMaxScaleForDevice:c->device];
+        return G3D_OK;
+    }
+    out[0] = 1.0f;
+    out[1] = 3.0f;
+    return G3D_OK;
+}
+
+// TemporalDenoised scaler: color (Rgba16f 1x) + depth target (readable) +
+// motion (velocity target) + gbuffer target (5 RGBA16F attachments) +
+// spec_hit_distance target (gbuffer's ray attachment, or its own Rgba16f
+// colour) -> dst (MetalFX output target). params (42 floats): [0] reset,
+// [1] jx, [2] jy, [3] motion_scale_x (0 = auto -w), [4] motion_scale_y
+// (0 = auto -h), [5] pre_exposure, [6] depth_reversed, [7] reactive_mask,
+// [8] content_w, [9] content_h, [10..26] world_to_view, [26..42] view_to_clip.
+// `out[0] = GPU ms`.
+int64_t gpu3d_mfx_denoised_run(uint64_t ch, uint64_t color_tid, uint64_t depth_tid,
+                               uint64_t motion_tid, uint64_t gb_tid, uint64_t spec_tid,
+                               uint64_t dst_tid, const float *params, size_t param_n,
+                               float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 1u || !params || param_n < 42u) return G3D_E_INPUT;
+    for (size_t i = 0; i < 42u; i++) {
+        if (!isfinite(params[i])) return G3D_E_INPUT;
+    }
+    uint64_t reset = params[0] > 0.5f ? 1u : 0u;
+    float jx = params[1];
+    float jy = params[2];
+    float mvx = params[3];
+    float mvy = params[4];
+    float pre_exposure = params[5];
+    uint64_t depth_reversed = params[6] > 0.5f ? 1u : 0u;
+    uint64_t reactive = params[7] > 0.5f ? 1u : 0u;
+    uint64_t cw = params[8] > 0.0f ? (uint64_t)(params[8] + 0.5f) : 0u;
+    uint64_t ch_ = params[9] > 0.0f ? (uint64_t)(params[9] + 0.5f) : 0u;
+    if (!(pre_exposure > 0.0f)) return G3D_E_INPUT;
+    id co = g3d_obj_get(c, color_tid);
+    id do_ = g3d_obj_get(c, depth_tid);
+    id mo = g3d_obj_get(c, motion_tid);
+    id go = g3d_obj_get(c, gb_tid);
+    id so = g3d_obj_get(c, spec_tid);
+    id oo = g3d_obj_get(c, dst_tid);
+    if (![co isKindOfClass:[G3DTargetObj class]] || ![do_ isKindOfClass:[G3DTargetObj class]] ||
+        ![mo isKindOfClass:[G3DTargetObj class]] || ![go isKindOfClass:[G3DTargetObj class]] ||
+        ![so isKindOfClass:[G3DTargetObj class]] || ![oo isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *color = (G3DTargetObj *)co;
+    G3DTargetObj *depth = (G3DTargetObj *)do_;
+    G3DTargetObj *motion = (G3DTargetObj *)mo;
+    G3DTargetObj *gb = (G3DTargetObj *)go;
+    G3DTargetObj *spec = (G3DTargetObj *)so;
+    G3DTargetObj *dst = (G3DTargetObj *)oo;
+    if (color->open || depth->open || motion->open || gb->open || spec->open || dst->open) return G3D_E_FRAME;
+    if (!color->has_frame || !motion->has_frame || !gb->has_frame) return G3D_E_FRAME;
+    if (color->samples != 1u || motion->samples != 1u || dst->samples != 1u) return G3D_E_INPUT;
+    if (color->fmt_kind != 1u) return G3D_E_FORMAT;
+    if (!gb->has_gbuffer || !gb->gb_normal || !gb->gb_rough || !gb->gb_diffuse || !gb->gb_specular || !gb->gb_ray) return G3D_E_FORMAT;
+    if (!motion->has_velocity || !motion->velocity) return G3D_E_FORMAT;
+    if (!depth->depth_readable) return G3D_E_FORMAT;
+    id<MTLTexture> depth_tex = (depth->samples > 1u) ? depth->depth_res : depth->depth;
+    if (!depth_tex) return G3D_E_FORMAT;
+    id<MTLTexture> spec_tex = spec->has_gbuffer ? spec->gb_ray : spec->tex;
+    if (!spec_tex) return G3D_E_FORMAT;
+    if (motion->w != color->w || motion->h != color->h) return G3D_E_INPUT;
+    if (gb->w != color->w || gb->h != color->h) return G3D_E_INPUT;
+    if (spec->w != color->w || spec->h != color->h) return G3D_E_INPUT;
+    if (depth->w != color->w || depth->h != color->h) return G3D_E_INPUT;
+    if (dst->fmt_kind > 1u) return G3D_E_INPUT;
+    if (!dst->fx_output) return G3D_E_INPUT;
+    NSUInteger icw = cw > 0 ? (NSUInteger)cw : (NSUInteger)color->w;
+    NSUInteger ich = ch_ > 0 ? (NSUInteger)ch_ : (NSUInteger)color->h;
+    if (icw == 0 || ich == 0 || icw > color->w || ich > color->h) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        if (!color->tex || !dst->tex) return G3D_E_ALLOC;
+        double min_s = 1.0, max_s = 3.0;
+        min_s = (double)[MTLFXTemporalDenoisedScalerDescriptor supportedInputContentMinScaleForDevice:c->device];
+        max_s = (double)[MTLFXTemporalDenoisedScalerDescriptor supportedInputContentMaxScaleForDevice:c->device];
+        if (!g3d_scale_ok(color->w, color->h, dst->w, dst->h, min_s, max_s)) return G3D_E_INPUT;
+        NSString *key = [NSString stringWithFormat:@"dp:%u:%u:%u:%u:%u:%u:%u",
+                         dst->fmt_kind, color->w, color->h, dst->w, dst->h, (unsigned)reactive, 1u];
+        id<MTLFXTemporalDenoisedScaler> ds = nil;
+        @synchronized(c) { ds = (id<MTLFXTemporalDenoisedScaler>)c->mfx_scalers[key]; }
+        if (!ds) {
+            MTLFXTemporalDenoisedScalerDescriptor *dd = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
+            dd.colorTextureFormat = MTLPixelFormatRGBA16Float;
+            dd.depthTextureFormat = MTLPixelFormatDepth32Float;
+            dd.motionTextureFormat = MTLPixelFormatRG16Float;
+            dd.diffuseAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+            dd.specularAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+            dd.normalTextureFormat = MTLPixelFormatRGBA16Float;
+            dd.roughnessTextureFormat = MTLPixelFormatRGBA16Float;
+            dd.specularHitDistanceTextureFormat = MTLPixelFormatRGBA16Float;
+            dd.outputTextureFormat = dst->tex.pixelFormat;
+            dd.inputWidth = color->w;
+            dd.inputHeight = color->h;
+            dd.outputWidth = dst->w;
+            dd.outputHeight = dst->h;
+            dd.autoExposureEnabled = NO;
+            dd.reactiveMaskTextureEnabled = reactive != 0u ? YES : NO;
+            dd.reactiveMaskTextureFormat = MTLPixelFormatRGBA16Float;
+            dd.specularHitDistanceTextureEnabled = YES;
+            dd.denoiseStrengthMaskTextureEnabled = NO;
+            dd.transparencyOverlayTextureEnabled = NO;
+            dd.requiresSynchronousInitialization = YES;
+            ds = [dd newTemporalDenoisedScalerWithDevice:c->device];
+            if (!ds) return G3D_E_FORMAT;
+            @synchronized(c) { c->mfx_scalers[key] = ds; }
+        }
+        ds.colorTexture = color->tex;
+        ds.depthTexture = depth_tex;
+        ds.motionTexture = motion->velocity;
+        ds.diffuseAlbedoTexture = gb->gb_diffuse;
+        ds.specularAlbedoTexture = gb->gb_specular;
+        ds.normalTexture = gb->gb_normal;
+        ds.roughnessTexture = gb->gb_rough;
+        ds.specularHitDistanceTexture = spec_tex;
+        ds.outputTexture = dst->tex;
+        ds.motionVectorScaleX = mvx != 0.0f ? mvx : -(float)color->w;
+        ds.motionVectorScaleY = mvy != 0.0f ? mvy : -(float)color->h;
+        ds.jitterOffsetX = jx;
+        ds.jitterOffsetY = jy;
+        ds.preExposure = pre_exposure;
+        ds.depthReversed = depth_reversed != 0u ? YES : NO;
+        ds.shouldResetHistory = reset != 0u ? YES : NO;
+        simd_float4x4 w2v;
+        simd_float4x4 v2c;
+        memcpy(&w2v, params + 10, 16u * sizeof(float));
+        memcpy(&v2c, params + 26, 16u * sizeof(float));
+        ds.worldToViewMatrix = w2v;
+        ds.viewToClipMatrix = v2c;
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
+        if (!cb) return G3D_E_GPU;
+        [ds encodeToCommandBuffer:cb];
+        double ms = 0.0;
+        int64_t fin = g3d_cb_finish(c, cb, "MetalFX temporal denoised", &ms);
+        if (fin < 0) return fin;
+        dst->has_frame = YES;
+        out[0] = (float)ms;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
 // --- v0.22.0: tier-2 argument-buffer bindless texture/sampler table -------------------------
 
 static id<MTLSamplerState> g3d_bl_sampler(G3DContextObj *c, uint32_t kind) {
