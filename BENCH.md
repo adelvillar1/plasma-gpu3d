@@ -1061,3 +1061,17 @@ v024 vrs screen=1280x880 physical=994x696 overdraw=16 full_gpu_ms=0.511999940499
 
 - Rate map `[0.5, 1.0, 0.5]` on both axes over 1280×880 (centre full rate, periphery half rate) → physical **994×696**; 16 overdraw draws of a full-screen textured quad through `g3d_mesh_fs`: full-rate GPU **0.512 ms** vs VRS **0.327 ms** (**1.57×**). The win is fewer fragment invocations in the half-rate periphery — a fragment-bound frame is what VRS targets (without overdraw the frame is ~0.03 ms and ratio noise).
 - Correctness is not claimed by this bench: `tests/wave24_tests.blood` shows gradient parity (max 1 DN, mean 0.09 DN at mapped screen coordinates) and byte-identical detach. Same-run `v023` line (load 3.1): `classic_ms=0.371 meshsh_ms=20.496 rt256 0.265→0.304 rt512 0.270→0.313`.
+
+## v0.28.0 — MTL4 command path vs classic CustomShader (loaded, annotated)
+
+Host: Apple M4, `blood test . --release -k "release bench" --show-output`, **host load average 2.65 2.92 2.99** (shared machine; 640×480 fullscreen gradient, 24 timed iterations after 1 warm-up each; wall ms per iteration for encode and commit phases, GPU ms min-of-24):
+
+```text
+v028 mtl4_vs_classic size=640x480 iters=24 queue_create_ms=0.781625 shader_compile_ms=87.502958 classic_encode_ms=0.009014041666666667 classic_end_ms=0.2530658333333333 classic_gpu_min_ms=0.017000013031065464 mtl4_encode_ms=0.011383708333333334 mtl4_commit_ms=0.27149825 mtl4_gpu_min_ms=0.029999995604157448 mtl4_pass_min_ms=0.012583333067595959 mtl4_heap_avg_ms=0.02886284717048208 ts_hz=24000000.0
+```
+
+- **Queue creation:** 0.78 ms once per queue for `MTL4CommandQueue` + allocator + `MTL4Compiler` + gradient MSL 4.0 library + default `Srgba8` PSO + argument table + 4-view `MTLTextureViewPool` + sampler/white texture + 17-entry timestamp `MTL4CounterHeap`. `shader_compile_ms` is the *classic* `CustomShader` reference compile: 0.15 ms in one run and 87.5 ms in this run (system shader-cache cold/warm variance) — not a comparable metric.
+- **Encode (CPU, wall):** classic `begin_frame` + `draw_custom_fullscreen` 0.0090 ms vs MTL4 `begin` + `render_gradient` + `end` 0.0114 ms — no CPU encode win claimed at this size; the value of the MTL4 path is argument tables, residency and commit feedback, not encode throughput.
+- **Commit + wait (wall):** classic `end_frame` 0.253 ms vs MTL4 commit with feedback handler 0.271 ms (one semaphore round-trip). **GPU ms (min):** classic 0.017 ms, MTL4 feedback 0.030 ms, counter-heap pass span 0.0126 ms (boundary sampling at relaxed granularity; the heap span is smaller than the feedback window, which includes launch overhead).
+- **Timings cross-check** (`tests/wave28_tests.blood`): one command buffer with two 640×480 render passes — feedback 0.49 ms, heap span 0.48 ms, pass spans 0.19 + 0.29 ms (= heap span); 5 repeats all non-zero and sum ≤ total each time; 16-pass cap commit 1.39 ms; 64×48 single pass 0.32 / 0.31 ms; timestamp frequency 24 MHz.
+- Correctness: the MTL4 gradient is byte-identical to the classic `CustomShader` (maxdiff 0, ndiff 0 over 64×48, `Rgba16f` target non-zero). Limits: KI-99.

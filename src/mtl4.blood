@@ -1,0 +1,485 @@
+/// Wave 15 batch 4 A8 (v0.28.0): Metal 4 command path, residency sets, MTL4 timings and the
+/// CAMetalDisplayLink pacing wrapper. Every path is opt-in; classic rendering paths are untouched.
+///
+/// - **MTL4 command path**: `GpuContext.mtl4_queue()` creates one `Mtl4Queue` (own
+///   `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4Compiler`, `MTL4ArgumentTable`,
+///   `MTLTextureViewPool` (4 views) and a timestamp `MTL4CounterHeap`). `Mtl4Queue.begin()`
+///   returns a recording `Mtl4Cmd` (`MTL4CommandBuffer` begun with the allocator);
+///   `Mtl4Cmd.render_gradient(rt, tex, u, clear)` encodes one MTL4 render pass
+///   (`MTL4RenderPassDescriptor` + `MTL4RenderCommandEncoder`) drawing the deterministic
+///   gradient scene defined by `mtl4_gradient_msl()` into the target's colour texture. That MSL
+///   source is also what a classic `CustomShader` compiles, so the classic `CustomShader` frame is
+///   the byte-identity reference for the MTL4 path (the v0.28.0 test compares them).
+///   `Mtl4Cmd.end()` ends the command buffer; `Mtl4Queue.commit(q, cmd)` commits through
+///   `MTL4CommitOptions` with a feedback handler and waits.
+/// - **Argument table wiring**: buffer 0 is the 16-float uniform block uploaded to a persistent
+///   shared `MTLBuffer` (CPU memcpy, no blit) and bound with `setAddress`; texture 0 is a
+///   `MTLResourceID` obtained from the queue's `MTLTextureViewPool` (`setTextureView:atIndex:`,
+///   the same view-pool mechanism v0.22 exposed, here on a queue-owned pool so the context
+///   `view_pool` stays app-owned); sampler 0 is the queue's linear-clamp sampler bound by
+///   `gpuResourceID`.
+/// - **Residency sets**: `GpuContext.residency_set(capacity)` wraps `MTLResidencySet`
+///   (`add_texture`/`add_target`/`add_buffer`, `commit`, `attach_cmd` = `useResidencySet:`,
+///   `attach_queue`/`detach_queue` = `addResidencySet:`/`removeResidencySet:`, `info`,
+///   `end_residency` = `endResidency`, `release`).
+/// - **MTL4 timings**: `Mtl4Queue.commit` returns `Mtl4Commit { gpu_ms, heap_ms, pass_ms, passes }`:
+///   `gpu_ms` is `(GPUEndTime - GPUStartTime) * 1000` from `MTL4CommitFeedback` (feedback
+///   handler), `heap_ms` is the first-to-last timestamp span of the `MTL4CounterHeap` scaled by
+///   `MTL4Device.queryTimestampFrequency` (24 MHz on this M4), and `pass_ms[i]` is the per-pass
+///   span between consecutive boundary marks (one mark at command-buffer begin and one after each
+///   render/compute pass; up to `MTL4_MAX_PASSES` passes per command buffer). Timestamps use
+///   `writeTimestampIntoHeap:atIndex:` (relaxed boundary sampling); the heap resolves on the CPU
+///   after the commit wait.
+/// - **Pacing**: `GpuContext.display_link(w, h, min_fps, max_fps, preferred_fps)` wraps
+///   `CAMetalDisplayLink` over a headless `CAMetalLayer` (`device`, `BGRA8Unorm`,
+///   `maximumDrawableCount = 3`, `displaySyncEnabled = true`, paused and never added to a run
+///   loop) so apps can inspect/configure the preferred frame-rate range; `info`, `set_paused`,
+///   `set_rate`, `release`.
+///
+/// None of these are consumed by the classic draw paths; the existing `PassTimings`/`RenderTarget.gpu_ms_last`
+/// values are unchanged.
+namespace gpu3d
+
+/// Maximum passes (render or compute encoders) per `Mtl4Cmd` (one timestamp mark each + start).
+pub const MTL4_MAX_PASSES: u64 = 16
+/// Number of floats in the MTL4 gradient scene uniform block (`float4 U[4]`).
+pub const MTL4_GRADIENT_UNIFORMS: u64 = 16
+
+/// The MSL source of the deterministic MTL4 gradient scene (v0.28.0).
+///
+/// `vertex_main` writes a fullscreen triangle with a `uv` varying; `fragment_main` computes
+/// `mix(U[0].rgb, U[1].rgb, uv.x) * mix(0.5, 1.0, uv.y) + U[2].rgb + tex.sample(s, uv).rgb * U[3].x`
+/// and returns alpha 1. It has the `CustomShader` entry-point shape (`vertex_main` /
+/// `fragment_main`, `constant float4 *U [[buffer(0)]]`, `texture2d<float> [[texture(0)]]`,
+/// `sampler [[sampler(0)]]`), so compiling it as a classic `CustomShader` gives the reference
+/// frame that `Mtl4Cmd.render_gradient` must match. The C side holds the identical string
+/// (`kG3DMtl4GradMsl` in `src/gpu3d_metal.m`) for the MTL4 compiler.
+pub fn mtl4_gradient_msl() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\nstruct G3DM4VOut { float4 pos [[position]]; float2 uv; };\nvertex G3DM4VOut vertex_main(uint vid [[vertex_id]]) {\n  float2 p = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? 3.0 : -1.0);\n  G3DM4VOut o; o.pos = float4(p, 0.0, 1.0); o.uv = p * 0.5 + 0.5; return o;\n}\nfragment float4 fragment_main(G3DM4VOut in [[stage_in]], constant float4 *U [[buffer(0)]],\n                              texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {\n  float3 base = mix(U[0].rgb, U[1].rgb, in.uv.x);\n  float3 g = base * mix(0.5, 1.0, in.uv.y) + U[2].rgb;\n  float3 t = tex.sample(s, in.uv).rgb * U[3].x;\n  return float4(g + t, 1.0);\n}\n"
+}
+
+/// Snapshot of an `Mtl4Queue` (v0.28.0).
+@derive(Copy, Eq, Show)
+pub struct Mtl4Info {
+    /// True when the queue exists (Metal 4 device).
+    pub supported: bool
+    /// `MTL4ArgumentTable` max buffer bind count (31).
+    pub max_buffer_binds: u64
+    /// `MTL4ArgumentTable` max texture bind count (128).
+    pub max_texture_binds: u64
+    /// `MTL4ArgumentTable` max sampler bind count (16).
+    pub max_sampler_binds: u64
+    /// GPU timestamp frequency in ticks per second (`device.queryTimestampFrequency`; 24,000,000 on M4).
+    pub timestamp_hz: f64
+    /// Timestamp counter-heap capacity (marks) = `MTL4_MAX_PASSES + 1`.
+    pub heap_capacity: u64
+}
+
+/// An MTL4 command queue with its allocator, compiler, argument table, view pool and timestamp
+/// heap (v0.28.0). Create with `GpuContext.mtl4_queue()`, release with `Mtl4Queue.release`.
+/// One queue is meant for one thread at a time (commit is synchronous, like the classic path).
+@derive(Copy)
+pub struct Mtl4Queue {
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// A recording or committed MTL4 command buffer (v0.28.0). Committed handles are kept alive until
+/// `Mtl4Cmd.release`; the owning queue must outlive the command (the bridge retains it).
+@derive(Copy)
+pub struct Mtl4Cmd {
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// Result of `Mtl4Queue.commit` (v0.28.0).
+pub struct Mtl4Commit {
+    /// Command-buffer GPU time from `MTL4CommitFeedback` (`GPUEndTime - GPUStartTime`, ms).
+    pub gpu_ms: f64
+    /// Counter-heap span from the start mark to the last pass mark (ms, 24 MHz ticks scaled).
+    pub heap_ms: f64
+    /// Number of passes (render or compute encoders) recorded in the command buffer.
+    pub passes: u64
+    /// Per-pass GPU spans in ms (length == passes): mark `i` → mark `i+1`.
+    pub pass_ms: Vec<f64>
+}
+
+/// True when the device supports the Metal 4 API family (`MTLGPUFamilyMetal4`, macOS 26+).
+pub fn GpuContext.mtl4_supported(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_mtl4_available(ctx.handle) == 1i64
+}
+
+/// Creates an `Mtl4Queue` (v0.28.0). Fails `.UnsupportedFormat` on a non-Metal-4 device,
+/// `.Shader`/`.Pipeline` when the built-in MTL4 gradient library/pipeline fails to compile,
+/// `.GpuFailure` on queue creation failure.
+pub fn GpuContext.mtl4_queue(ctx: GpuContext) -> Mtl4Queue needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_mtl4_queue_new(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Mtl4Queue { ctx: ctx, id: rc.to_u64() }
+}
+
+/// Static info for the queue (argument-table limits, timestamp frequency, heap capacity).
+pub fn Mtl4Queue.info(q: Mtl4Queue) -> Mtl4Info needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(5u64)
+    for _ in 0..5u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_mtl4_info(q.ctx.handle, q.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Mtl4Info {
+        supported: out[0] > 0.5,
+        max_buffer_binds: out[1].to_u64(),
+        max_texture_binds: out[2].to_u64(),
+        max_sampler_binds: out[3].to_u64(),
+        timestamp_hz: GpuMetal.gpu3d_mtl4_ts_freq(q.ctx.handle, q.id),
+        heap_capacity: out[4].to_u64(),
+    }
+}
+
+/// Begins a new MTL4 command buffer (`beginCommandBufferWithAllocator`, start timestamp mark).
+/// Fails `.FrameState` inside an open classic `FrameBatch`.
+pub fn Mtl4Queue.begin(q: Mtl4Queue) -> Mtl4Cmd needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_mtl4_begin(q.ctx.handle, q.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Mtl4Cmd { ctx: q.ctx, id: rc.to_u64() }
+}
+
+/// Encodes the deterministic MTL4 gradient scene into `rt`'s colour texture as one MTL4 render
+/// pass (v0.28.0): fullscreen triangle drawn with the queue's compiled pipeline, argument table
+/// bindings `setAddress(uniform buffer)` / `setTexture(view-pool resource id)` /
+/// `setSamplerState(sampler gpuResourceID)`. `u` is the 16-float `float4 U[4]` block; `clear` is
+/// the attachment clear colour (loadAction = Clear). `tex = Some(t)` samples a texture at `uv`
+/// weighted by `u[12]`; `None` binds a 1×1 white texture. The render targets only plain
+/// single-sample targets (`.UnsupportedFormat` for 4× MSAA / depth-only / G-buffer targets;
+/// `.FrameState` while the target's classic frame is open). Adds one pass mark to the command's
+/// timings. After `Mtl4Queue.commit` the target reports `has_frame` and `gpu_ms_last` = the
+/// commit's feedback ms.
+pub fn Mtl4Cmd.render_gradient(
+    cmd: Mtl4Cmd,
+    rt: RenderTarget,
+    tex: Option<Texture>,
+    u: [f32; 16],
+    clear: [f32; 4],
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let tid: u64 = match tex {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let rc = GpuMetal.gpu3d_mtl4_render_gradient(cmd.ctx.handle, cmd.id, rt.id, tid, u, clear)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Ends the command buffer recording (`endCommandBuffer`). Fails `.FrameState` if not recording.
+pub fn Mtl4Cmd.end(cmd: Mtl4Cmd) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_mtl4_end(cmd.ctx.handle, cmd.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Commits the ended command buffer through `MTL4CommitOptions` with a feedback handler and
+/// blocks until the GPU reports completion (5 s timeout). Returns `Mtl4Commit` with the feedback
+/// GPU ms, the counter-heap span and the per-pass heap spans. Fails `.FrameState` when the
+/// command buffer is still recording or was already committed, `.GpuFailure` when the commit
+/// reports an error or times out.
+pub fn Mtl4Queue.commit(q: Mtl4Queue, cmd: Mtl4Cmd) -> Mtl4Commit needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 3u64 + MTL4_MAX_PASSES
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_mtl4_commit(q.ctx.handle, q.id, cmd.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    let passes = out[2].to_u64()
+    let pass_ms = Vec.with_capacity<f64>(passes)
+    let i = 0u64
+    while i < passes && i < MTL4_MAX_PASSES {
+        pass_ms.push(out[3u64 + i].to_f64())
+        i += 1u64
+    }
+    Mtl4Commit {
+        gpu_ms: out[0].to_f64(),
+        heap_ms: out[1].to_f64(),
+        passes: passes,
+        pass_ms: pass_ms,
+    }
+}
+
+/// Frees a committed (or ended) command handle (`.FrameState` while still recording).
+pub fn Mtl4Cmd.release(cmd: Mtl4Cmd) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_mtl4_cmd_free(cmd.ctx.handle, cmd.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Releases the MTL4 queue and its library/pipeline/heap objects.
+pub fn Mtl4Queue.release(q: Mtl4Queue) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_mtl4_queue_free(q.ctx.handle, q.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+// --- residency sets --------------------------------------------------------------------------
+
+/// Snapshot of a `ResidencySet` (v0.28.0).
+@derive(Copy, Eq, Show)
+pub struct ResidencyInfo {
+    /// Number of allocations added to the set (`MTLResidencySet.allocationCount`).
+    pub count: u64
+    /// `MTLResidencySet.allocatedSize` in bytes (reported verbatim; device-defined).
+    pub allocated_bytes: u64
+    /// True after `ResidencySet.commit`.
+    pub committed: bool
+    /// True after `ResidencySet.end_residency`.
+    pub ended: bool
+}
+
+/// An `MTLResidencySet` wrapper (v0.28.0): declares the set of GPU allocations that must stay
+/// resident, commits it, and attaches it to an `Mtl4Cmd` (`useResidencySet`) or the `Mtl4Queue`
+/// (`addResidencySet`). Release with `ResidencySet.release`.
+@derive(Copy)
+pub struct ResidencySet {
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// Creates a residency set with initial capacity `capacity` (1–256). Fails `.BadInput` out of
+/// range, `.UnsupportedFormat` on a non-Metal-4 device.
+pub fn GpuContext.residency_set(ctx: GpuContext, capacity: u64) -> ResidencySet needs { gpu3d.GpuMetal } fails { GpuError } {
+    if capacity == 0u64 || capacity > 256u64 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_rs_new(ctx.handle, capacity)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    ResidencySet { ctx: ctx, id: rc.to_u64() }
+}
+
+/// Adds a texture allocation (`MTLTexture`) to the set. Marks the set uncommitted until
+/// `commit` is called again.
+pub fn ResidencySet.add_texture(rs: ResidencySet, tex: Texture) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_add_texture(rs.ctx.handle, rs.id, tex.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Adds a render target's colour texture allocation to the set.
+pub fn ResidencySet.add_target(rs: ResidencySet, rt: RenderTarget) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_add_target(rs.ctx.handle, rs.id, rt.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Adds a shared buffer allocation (`MTLBuffer` from `ctx.buf_new_shared`) to the set.
+pub fn ResidencySet.add_buffer(rs: ResidencySet, buf: SharedBuffer) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_add_buffer(rs.ctx.handle, rs.id, buf.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Commits the residency set (`MTLResidencySet commit`).
+pub fn ResidencySet.commit(rs: ResidencySet) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_commit(rs.ctx.handle, rs.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Attaches the committed set to a recording `Mtl4Cmd` (`useResidencySet:`). Fails `.FrameState`
+/// when the command is not recording or the set has uncommitted additions.
+pub fn ResidencySet.attach_cmd(rs: ResidencySet, cmd: Mtl4Cmd) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_attach_cmd(rs.ctx.handle, rs.id, cmd.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Attaches the committed set to the queue (`addResidencySet:`). Fails `.FrameState` when the set
+/// is uncommitted or has uncommitted additions.
+pub fn ResidencySet.attach_queue(rs: ResidencySet, q: Mtl4Queue) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_attach_queue(rs.ctx.handle, rs.id, q.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Detaches the set from the queue (`removeResidencySet:`).
+pub fn ResidencySet.detach_queue(rs: ResidencySet, q: Mtl4Queue) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_detach_queue(rs.ctx.handle, rs.id, q.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Allocation count / size / committed and ended flags.
+pub fn ResidencySet.info(rs: ResidencySet) -> ResidencyInfo needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(4u64)
+    for _ in 0..4u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_rs_info(rs.ctx.handle, rs.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    ResidencyInfo {
+        count: out[0].to_u64(),
+        allocated_bytes: out[1].to_u64(),
+        committed: out[2] > 0.5,
+        ended: out[3] > 0.5,
+    }
+}
+
+/// Ends residency for the set (`endResidency`).
+pub fn ResidencySet.end_residency(rs: ResidencySet) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_end_residency(rs.ctx.handle, rs.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Releases the residency set handle.
+pub fn ResidencySet.release(rs: ResidencySet) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rs_free(rs.ctx.handle, rs.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+// --- CAMetalDisplayLink pacing wrapper -------------------------------------------------------
+
+/// Snapshot of a `DisplayLink` (v0.28.0, headless layer — see README §M4 notes).
+@derive(Copy, Eq, Show)
+pub struct DisplayLinkInfo {
+    /// True while the display link is paused (always paused on the headless wrapper).
+    pub paused: bool
+    /// Preferred frame-rate range minimum (fps).
+    pub min_fps: f32
+    /// Preferred frame-rate range maximum (fps).
+    pub max_fps: f32
+    /// Preferred frame rate (fps).
+    pub preferred_fps: f32
+    /// `CAMetalLayer.maximumDrawableCount` (3).
+    pub max_drawable_count: u64
+    /// `CAMetalLayer.displaySyncEnabled` (true).
+    pub display_sync: bool
+    /// `CAMetalDisplayLink.preferredFrameLatency`.
+    pub preferred_frame_latency: f32
+    /// Layer drawable width in pixels.
+    pub width: u64
+    /// Layer drawable height in pixels.
+    pub height: u64
+}
+
+/// A `CAMetalDisplayLink` pacing wrapper over a headless `CAMetalLayer` (v0.28.0). The link is
+/// created paused and is never added to a run loop: this wrapper exists to configure/inspect the
+/// preferred frame-rate range, drawable count and display sync of the app's pacing policy (the
+/// window and its presented drawables stay owned by pkg/ui / the app). Release with `release`.
+@derive(Copy)
+pub struct DisplayLink {
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// Creates a headless `CAMetalLayer` (BGRA8Unorm, `maximumDrawableCount = 3`,
+/// `displaySyncEnabled = true`, `drawableSize = w × h`) and a paused `CAMetalDisplayLink` with
+/// `preferredFrameRateRange = (min_fps, max_fps, preferred_fps)`. Fails `.BadInput` for zero
+/// size / non-positive or inconsistent rates (need `min <= preferred <= max`),
+/// `.UnsupportedFormat` before macOS 14.
+pub fn GpuContext.display_link(
+    ctx: GpuContext,
+    w: u64,
+    h: u64,
+    min_fps: f32,
+    max_fps: f32,
+    preferred_fps: f32,
+) -> DisplayLink needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 || w > MAX_TARGET_DIM || h > MAX_TARGET_DIM {
+        fail .BadInput
+    }
+    if !(min_fps > 0.0f32) || !(max_fps > 0.0f32) || !(preferred_fps > 0.0f32) {
+        fail .BadInput
+    }
+    if min_fps > max_fps || preferred_fps < min_fps || preferred_fps > max_fps {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_display_link_new(ctx.handle, w, h, min_fps, max_fps, preferred_fps)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    DisplayLink { ctx: ctx, id: rc.to_u64() }
+}
+
+/// Pacing info of the display link and its headless layer.
+pub fn DisplayLink.info(dl: DisplayLink) -> DisplayLinkInfo needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(9u64)
+    for _ in 0..9u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_display_link_info(dl.ctx.handle, dl.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    DisplayLinkInfo {
+        paused: out[0] > 0.5,
+        min_fps: out[1],
+        max_fps: out[2],
+        preferred_fps: out[3],
+        max_drawable_count: out[4].to_u64(),
+        display_sync: out[5] > 0.5,
+        preferred_frame_latency: out[6],
+        width: out[7].to_u64(),
+        height: out[8].to_u64(),
+    }
+}
+
+/// Sets `CAMetalDisplayLink.paused`.
+pub fn DisplayLink.set_paused(dl: DisplayLink, paused: bool) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let p: u64 = if paused { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_display_link_pause(dl.ctx.handle, dl.id, p)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Updates `preferredFrameRateRange` (validated like `GpuContext.display_link`).
+pub fn DisplayLink.set_rate(
+    dl: DisplayLink,
+    min_fps: f32,
+    max_fps: f32,
+    preferred_fps: f32,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !(min_fps > 0.0f32) || !(max_fps > 0.0f32) || !(preferred_fps > 0.0f32) {
+        fail .BadInput
+    }
+    if min_fps > max_fps || preferred_fps < min_fps || preferred_fps > max_fps {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_display_link_set_rate(dl.ctx.handle, dl.id, min_fps, max_fps, preferred_fps)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Invalidates the display link and releases the wrapper.
+pub fn DisplayLink.release(dl: DisplayLink) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_display_link_free(dl.ctx.handle, dl.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

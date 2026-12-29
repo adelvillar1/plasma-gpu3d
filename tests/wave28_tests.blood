@@ -1,0 +1,431 @@
+/// Wave 15 batch 4 A8 (v0.28.0): Metal 4 command path tests — MTL4 render encoder gradient
+/// compared against the classic CustomShader path, MTL4 commit-feedback + counter-heap timings,
+/// residency sets, CAMetalDisplayLink pacing wrapper.
+namespace gpu3d
+
+priv fn w28_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w28_u() -> [f32; 16] {
+    [0.2, 0.1, 0.6, 0.0, 0.9, 0.4, 0.1, 1.0, 0.05, 0.02, 0.04, 0.0, 0.5, 0.0, 0.0, 0.0]
+}
+
+// 2x2 sRGB texture: red/blue checker, like the byte-identity probe.
+priv fn w28_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(16u64)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    v.push(255u8)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    ctx.texture(v.view_of(), 2u64, 2u64, true)?
+}
+
+test "wave28 mtl4 gradient matches the classic CustomShader path, timings non-zero, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        assert ctx.mtl4_supported()
+        let q = ctx.mtl4_queue()?
+        let qi = q.info()?
+        assert qi.supported
+        assert qi.max_buffer_binds == 31u64 && qi.max_sampler_binds == 16u64
+        assert qi.heap_capacity == MTL4_MAX_PASSES + 1u64
+        assert qi.timestamp_hz > 0.0
+        let tex = w28_tex(ctx)?
+        let u = w28_u()
+        // classic reference: CustomShader compiled from the same MSL source string.
+        let rtc = ctx.target(64u64, 48u64)?
+        let sh = ctx.custom_shader(mtl4_gradient_msl(), 16u64)?
+        sh.set_texture(ctx, 0u64, .Some(tex), .Clamp)?
+        rtc.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rtc.draw_custom_fullscreen(sh, u)?
+        rtc.end_frame()?
+        let imgc = rtc.readback_rgba8()?
+        // MTL4 path.
+        let rtm = ctx.target(64u64, 48u64)?
+        let cmd = q.begin()?
+        cmd.render_gradient(rtm, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+        cmd.end()?
+        let c = q.commit(cmd)?
+        assert c.passes == 1u64
+        assert c.gpu_ms > 0.0
+        assert c.heap_ms > 0.0
+        assert c.pass_ms.len() == 1u64
+        assert c.pass_ms[0] > 0.0
+        assert rtm.gpu_ms_last() > 0.0
+        let imgm = rtm.readback_rgba8()?
+        assert imgm.rgba.len() == 64u64 * 48u64 * 4u64
+        let maxd = 0u64
+        let ndiff = 0u64
+        for i in 0..imgc.rgba.len() {
+            let a = imgc.rgba[i].to_u64()
+            let b = imgm.rgba[i].to_u64()
+            let d: u64 = if a > b { a - b } else { b - a }
+            if d > maxd {
+                maxd = d
+            }
+            if d > 0u64 {
+                ndiff += 1u64
+            }
+        }
+        assert maxd <= 1u64
+        // centre pixel sanity (not black; red/blue mix not degenerate)
+        let ctr = (24u64 * 64u64 + 32u64) * 4u64
+        assert imgm.rgba[ctr].to_u64() > 100u64
+        assert imgm.rgba[ctr + 2u64].to_u64() > 100u64
+        // typed errors on a second command
+        let cmd2 = q.begin()?
+        let rt4 = ctx.target_opts(TargetOpts { w: 32u64, h: 32u64, format: .Rgba16f, samples: 4u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let e_msaa = try {
+            cmd2.render_gradient(rt4, .None, u, [0.0, 0.0, 0.0, 1.0])?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_msaa == 1u64
+        let e_commit_rec = try {
+            let _ = q.commit(cmd2)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_commit_rec == 1u64
+        cmd2.end()?
+        let e_end2 = try {
+            cmd2.end()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_end2 == 1u64
+        let c2 = q.commit(cmd2)?
+        assert c2.passes == 0u64 && c2.pass_ms.len() == 0u64
+        let e_commit2 = try {
+            let _ = q.commit(cmd2)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_commit2 == 1u64
+        // open classic frame on the target -> FrameState
+        rtc.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let cmd3 = q.begin()?
+        let e_open = try {
+            cmd3.render_gradient(rtc, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_open == 1u64
+        rtc.end_frame()?
+        // release while recording -> FrameState
+        let e_rel_rec = try {
+            cmd3.release()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_rel_rec == 1u64
+        cmd3.end()?
+        let c3 = q.commit(cmd3)?
+        assert c3.passes == 0u64
+        cmd.release()?
+        let e_rel2 = try {
+            cmd.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_rel2 == 1u64
+        cmd2.release()?
+        cmd3.release()?
+        w28_out("w28 mtl4_gradient maxdiff=${maxd} ndiff=${ndiff} gpu_ms=${c.gpu_ms} heap_ms=${c.heap_ms} pass_ms=${c.pass_ms[0]} ts_hz=${qi.timestamp_hz} ctr=${imgm.rgba[ctr]},${imgm.rgba[ctr + 1u64]},${imgm.rgba[ctr + 2u64]}\n")
+        sh.release(ctx)?
+        tex.release(ctx)?
+        rtc.release()?
+        rtm.release()?
+        rt4.release()?
+        q.release()?
+        ctx.drop()
+    }
+}
+
+test "wave28 mtl4 timings: two passes per commit, per-pass spans sum to <= total, repeatable, pass cap" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let q = ctx.mtl4_queue()?
+        let tex = w28_tex(ctx)?
+        let u = w28_u()
+        let rt1 = ctx.target(640u64, 480u64)?
+        let rt2 = ctx.target(640u64, 480u64)?
+        // one command buffer, two render passes.
+        let cmd = q.begin()?
+        cmd.render_gradient(rt1, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+        cmd.render_gradient(rt2, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+        cmd.end()?
+        let c = q.commit(cmd)?
+        assert c.passes == 2u64
+        assert c.pass_ms.len() == 2u64
+        assert c.gpu_ms > 0.0 && c.heap_ms > 0.0
+        assert c.pass_ms[0] > 0.0 && c.pass_ms[1] > 0.0
+        let sum = c.pass_ms[0] + c.pass_ms[1]
+        // heap_ms is by definition mark0..markN == the sum of consecutive spans.
+        assert (sum - c.heap_ms) <= 0.0001 && (c.heap_ms - sum) <= 0.0001
+        // two nested passes' summed span must not exceed the commit's total GPU time (+ slack).
+        assert sum <= c.gpu_ms * 1.25 + 0.02
+        cmd.release()?
+        // repeat 5 times: non-zero, per-pass non-zero, folded sum <= total each run.
+        let runs = 5u64
+        let min_gpu = 1.0e9
+        let max_gpu = 0.0
+        let all_pos = 1u64
+        let all_bound = 1u64
+        for _ in 0..runs {
+            let cm = q.begin()?
+            cm.render_gradient(rt1, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+            cm.render_gradient(rt2, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+            cm.end()?
+            let r = q.commit(cm)?
+            if r.gpu_ms <= 0.0 || r.pass_ms.len() != 2u64 || r.pass_ms[0] <= 0.0 || r.pass_ms[1] <= 0.0 {
+                all_pos = 0u64
+            }
+            let s = r.pass_ms[0] + r.pass_ms[1]
+            if s > r.gpu_ms * 1.25 + 0.02 {
+                all_bound = 0u64
+            }
+            if r.gpu_ms < min_gpu {
+                min_gpu = r.gpu_ms
+            }
+            if r.gpu_ms > max_gpu {
+                max_gpu = r.gpu_ms
+            }
+            cm.release()?
+        }
+        assert all_pos == 1u64
+        assert all_bound == 1u64
+        assert min_gpu > 0.0 && max_gpu > 0.0
+        // pass cap: 16 allowed, 17th fails BadInput
+        let capcmd = q.begin()?
+        for _ in 0..MTL4_MAX_PASSES {
+            capcmd.render_gradient(rt1, .None, u, [0.0, 0.0, 0.0, 1.0])?
+        }
+        let e_cap = try {
+            capcmd.render_gradient(rt1, .None, u, [0.0, 0.0, 0.0, 1.0])?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_cap == 1u64
+        capcmd.end()?
+        let cc = q.commit(capcmd)?
+        assert cc.passes == MTL4_MAX_PASSES
+        assert cc.pass_ms.len() == MTL4_MAX_PASSES
+        capcmd.release()?
+        // Rgba16f target format also renders through the MTL4 pipeline.
+        let rtf = ctx.target_with_format(32u64, 32u64, .Rgba16f)?
+        let cf = q.begin()?
+        cf.render_gradient(rtf, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+        cf.end()?
+        let rf = q.commit(cf)?
+        assert rf.gpu_ms > 0.0
+        let vals = rtf.readback_rgba16f()?
+        assert vals.len() == 32u64 * 32u64 * 4u64
+        let ctr = (16u64 * 32u64 + 16u64) * 4u64
+        assert vals[ctr] > 0.05 && vals[ctr + 2u64] > 0.05
+        cf.release()?
+        rtf.release()?
+        w28_out("w28 mtl4_timings passes=2 gpu_ms=${c.gpu_ms} heap_ms=${c.heap_ms} pass0=${c.pass_ms[0]} pass1=${c.pass_ms[1]} sum=${sum} min5=${min_gpu} max5=${max_gpu} cap16_gpu=${cc.gpu_ms} f16_centre=${vals[ctr]},${vals[ctr + 2u64]}\n")
+        tex.release(ctx)?
+        rt1.release()?
+        rt2.release()?
+        q.release()?
+        ctx.drop()
+    }
+}
+
+test "wave28 residency set: add texture/target/buffer, commit, attach cmd+queue, render, end_residency, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let q = ctx.mtl4_queue()?
+        let tex = w28_tex(ctx)?
+        let buf = ctx.buf_new_shared(64u64)?
+        let rt = ctx.target(64u64, 48u64)?
+        let u = w28_u()
+        let rs = ctx.residency_set(8u64)?
+        let i0 = rs.info()?
+        assert i0.count == 0u64 && !i0.committed && !i0.ended
+        rs.add_texture(tex)?
+        rs.add_target(rt)?
+        rs.add_buffer(buf)?
+        let i1 = rs.info()?
+        assert i1.count == 3u64
+        assert !i1.committed
+        // attach before commit -> FrameState
+        let cmd0 = q.begin()?
+        let e_pre = try {
+            rs.attach_cmd(cmd0)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_pre == 1u64
+        cmd0.end()?
+        let _ = q.commit(cmd0)?
+        cmd0.release()?
+        rs.commit()?
+        let i2 = rs.info()?
+        assert i2.committed && i2.count == 3u64
+        rs.attach_queue(q)?
+        let cmd = q.begin()?
+        rs.attach_cmd(cmd)?
+        cmd.render_gradient(rt, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+        cmd.end()?
+        let c = q.commit(cmd)?
+        assert c.gpu_ms > 0.0
+        let img = rt.readback_rgba8()?
+        let ctr = (24u64 * 64u64 + 32u64) * 4u64
+        assert img.rgba[ctr].to_u64() > 100u64
+        cmd.release()?
+        rs.detach_queue(q)?
+        rs.end_residency()?
+        let i3 = rs.info()?
+        assert i3.ended && i3.committed
+        rs.release()?
+        let e_rel2 = try {
+            rs.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_rel2 == 1u64
+        // typed errors: capacity bounds, stale handle, uncommitted queue attach
+        let e_cap0 = try {
+            let _ = ctx.residency_set(0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_cap0 == 1u64
+        let e_cap1 = try {
+            let _ = ctx.residency_set(257u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_cap1 == 1u64
+        let rs2 = ctx.residency_set(4u64)?
+        let e_aq = try {
+            rs2.attach_queue(q)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_aq == 1u64
+        let e_stale = try {
+            rs2.add_texture(tex)?
+            rs2.commit()?
+            rs2.release()?
+            rs2.add_texture(tex)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_stale == 1u64
+        w28_out("w28 residency count=${i1.count} committed=${i2.committed} gpu_ms=${c.gpu_ms} ended=${i3.ended} centre_r=${img.rgba[ctr]}\n")
+        tex.release(ctx)?
+        buf.release()?
+        rt.release()?
+        q.release()?
+        ctx.drop()
+    }
+}
+
+test "wave28 display link: headless CAMetalDisplayLink paused, rate range, 3 drawables, display sync, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let dl = ctx.display_link(640u64, 480u64, 30.0f32, 120.0f32, 60.0f32)?
+        let di = dl.info()?
+        assert di.paused
+        assert di.min_fps == 30.0f32 && di.max_fps == 120.0f32 && di.preferred_fps == 60.0f32
+        assert di.max_drawable_count == 3u64
+        assert di.display_sync
+        assert di.width == 640u64 && di.height == 480u64
+        assert di.preferred_frame_latency >= 0.0f32
+        dl.set_paused(false)?
+        assert !dl.info()?.paused
+        dl.set_paused(true)?
+        assert dl.info()?.paused
+        dl.set_rate(30.0f32, 120.0f32, 90.0f32)?
+        assert dl.info()?.preferred_fps == 90.0f32
+        // typed errors
+        let e_w = try {
+            let _ = ctx.display_link(0u64, 480u64, 30.0f32, 120.0f32, 60.0f32)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_w == 1u64
+        let e_rng = try {
+            let _ = ctx.display_link(640u64, 480u64, 90.0f32, 60.0f32, 60.0f32)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_rng == 1u64
+        let e_pref = try {
+            let _ = ctx.display_link(640u64, 480u64, 30.0f32, 120.0f32, 10.0f32)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_pref == 1u64
+        let e_rate = try {
+            dl.set_rate(60.0f32, 30.0f32, 45.0f32)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_rate == 1u64
+        dl.release()?
+        let e_rel = try {
+            dl.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_rel == 1u64
+        w28_out("w28 display_link paused=${di.paused} range=${di.min_fps}-${di.max_fps} pref=${di.preferred_fps} drawables=${di.max_drawable_count} sync=${di.display_sync} size=${di.width}x${di.height}\n")
+        ctx.drop()
+    }
+}

@@ -1,0 +1,116 @@
+/// v0.28.0 feature bench (Wave 15 batch 4 A8): MTL4 render path vs the classic CustomShader
+/// path — queue creation cost (MTL4 compiler + library + PSO), CPU encode wall ms (classic
+/// `begin_frame` + `draw_custom_fullscreen` vs MTL4 `begin` + `render_gradient` + `end`),
+/// commit+wait wall ms, and GPU ms (min-of-5) at 640x480. Annotated host load in BENCH.md.
+/// Called from `bench_run` (src/bench.blood).
+namespace gpu3d
+
+const B28_ITERS: u64 = 24
+const B28_W: u64 = 640
+const B28_H: u64 = 480
+
+priv fn b28_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b28_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(16u64)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    v.push(255u8)
+    v.push(255u8)
+    v.push(0u8)
+    v.push(0u8)
+    v.push(255u8)
+    ctx.texture(v.view_of(), 2u64, 2u64, true)?
+}
+
+pub fn bench_v28(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let u: [f32; 16] = [0.2, 0.1, 0.6, 0.0, 0.9, 0.4, 0.1, 1.0, 0.05, 0.02, 0.04, 0.0, 0.5, 0.0, 0.0, 0.0]
+    let tex = b28_tex(ctx)?
+    // queue creation (MTL4 compiler + gradient library + default PSO).
+    let tq0 = std.perf.now_ns()
+    let q = ctx.mtl4_queue()?
+    let queue_ms = (std.perf.now_ns() - tq0).to_f64() / 1000000.0
+    let qi = q.info()?
+    // classic reference: CustomShader compiled from the same MSL source.
+    let rtc = ctx.target(B28_W, B28_H)?
+    let tcs0 = std.perf.now_ns()
+    let sh = ctx.custom_shader(mtl4_gradient_msl(), 16u64)?
+    let shader_ms = (std.perf.now_ns() - tcs0).to_f64() / 1000000.0
+    sh.set_texture(ctx, 0u64, .Some(tex), .Clamp)?
+    let rtm = ctx.target(B28_W, B28_H)?
+    // warm-ups
+    rtc.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rtc.draw_custom_fullscreen(sh, u)?
+    rtc.end_frame()?
+    let wcmd = q.begin()?
+    wcmd.render_gradient(rtm, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+    wcmd.end()?
+    let wc = q.commit(wcmd)?
+    wcmd.release()?
+    // classic: time encode (begin+draw) and end_frame separately.
+    let c_enc_ns = 0u64
+    let c_end_ns = 0u64
+    let c_gpu_min = 1.0e9
+    for _ in 0..B28_ITERS {
+        let t0 = std.perf.now_ns()
+        rtc.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rtc.draw_custom_fullscreen(sh, u)?
+        let t1 = std.perf.now_ns()
+        rtc.end_frame()?
+        let t2 = std.perf.now_ns()
+        c_enc_ns += t1 - t0
+        c_end_ns += t2 - t1
+        let g = rtc.gpu_ms_last()
+        if g > 0.0 && g < c_gpu_min {
+            c_gpu_min = g
+        }
+    }
+    // MTL4: time encode (begin+render+end) and commit separately.
+    let m_enc_ns = 0u64
+    let m_com_ns = 0u64
+    let m_gpu_min = 1.0e9
+    let m_pass_min = 1.0e9
+    let m_heap_sum = 0.0
+    for _ in 0..B28_ITERS {
+        let t0 = std.perf.now_ns()
+        let cmd = q.begin()?
+        cmd.render_gradient(rtm, .Some(tex), u, [0.0, 0.0, 0.0, 1.0])?
+        cmd.end()?
+        let t1 = std.perf.now_ns()
+        let c = q.commit(cmd)?
+        let t2 = std.perf.now_ns()
+        m_enc_ns += t1 - t0
+        m_com_ns += t2 - t1
+        if c.gpu_ms > 0.0 && c.gpu_ms < m_gpu_min {
+            m_gpu_min = c.gpu_ms
+        }
+        if c.pass_ms.len() == 1u64 && c.pass_ms[0] > 0.0 && c.pass_ms[0] < m_pass_min {
+            m_pass_min = c.pass_ms[0]
+        }
+        m_heap_sum += c.heap_ms
+        cmd.release()?
+    }
+    let c_enc = c_enc_ns.to_f64() / B28_ITERS.to_f64() / 1000000.0
+    let c_end = c_end_ns.to_f64() / B28_ITERS.to_f64() / 1000000.0
+    let m_enc = m_enc_ns.to_f64() / B28_ITERS.to_f64() / 1000000.0
+    let m_com = m_com_ns.to_f64() / B28_ITERS.to_f64() / 1000000.0
+    let ok = qi.supported && c_gpu_min < 1.0e8 && m_gpu_min < 1.0e8 && c_enc > 0.0 && m_enc > 0.0 && wc.passes == 1u64
+    b28_out("v028 mtl4_vs_classic size=${B28_W}x${B28_H} iters=${B28_ITERS} queue_create_ms=${queue_ms} shader_compile_ms=${shader_ms} classic_encode_ms=${c_enc} classic_end_ms=${c_end} classic_gpu_min_ms=${c_gpu_min} mtl4_encode_ms=${m_enc} mtl4_commit_ms=${m_com} mtl4_gpu_min_ms=${m_gpu_min} mtl4_pass_min_ms=${m_pass_min} mtl4_heap_avg_ms=${m_heap_sum / B28_ITERS.to_f64()} ts_hz=${qi.timestamp_hz}\n")
+    sh.release(ctx)?
+    tex.release(ctx)?
+    rtc.release()?
+    rtm.release()?
+    q.release()?
+    ok
+}

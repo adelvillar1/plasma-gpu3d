@@ -23,6 +23,21 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
+// v0.28.0 A8: Metal 4 command path, residency sets, counters, display-link pacing.
+#import <Metal/MTL4ArgumentTable.h>
+#import <Metal/MTL4CommandAllocator.h>
+#import <Metal/MTL4CommandBuffer.h>
+#import <Metal/MTL4CommandQueue.h>
+#import <Metal/MTL4CommitFeedback.h>
+#import <Metal/MTL4Compiler.h>
+#import <Metal/MTL4Counters.h>
+#import <Metal/MTL4LibraryDescriptor.h>
+#import <Metal/MTL4LibraryFunctionDescriptor.h>
+#import <Metal/MTL4RenderCommandEncoder.h>
+#import <Metal/MTL4RenderPass.h>
+#import <Metal/MTL4RenderPipeline.h>
+#import <Metal/MTLResidencySet.h>
+#import <Metal/MTLTextureViewPool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -9471,5 +9486,709 @@ int64_t gpu3d_buf_free(uint64_t ch, uint64_t bid) {
     id o = g3d_obj_get(c, bid);
     if (![o isKindOfClass:[G3DBufObj class]]) return G3D_E_HANDLE;
     [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:bid]];
+    return G3D_OK;
+}
+
+// =================================================================================================
+// v0.28.0 A8 — Metal 4 command path (MTL4CommandQueue / Allocator / CommandBuffer), MTL4 render
+// encoder, argument tables, residency sets, commit-feedback + counter-heap timings, display-link
+// pacing wrapper. Every path here is opt-in; no classic path reads any of this state.
+// =================================================================================================
+
+#define G3D_MTL4_MAX_PASSES 16u
+
+// The deterministic gradient scene compiled for the MTL4 path. It is the SAME source that
+// `gpu3d.mtl4_gradient_msl()` (src/mtl4.blood) returns to callers, so a classic CustomShader
+// compiled from that string is the byte-identity reference for this MTL4 pipeline.
+static NSString *const kG3DMtl4GradMsl =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct G3DM4VOut { float4 pos [[position]]; float2 uv; };\n"
+    "vertex G3DM4VOut vertex_main(uint vid [[vertex_id]]) {\n"
+    "  float2 p = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? 3.0 : -1.0);\n"
+    "  G3DM4VOut o; o.pos = float4(p, 0.0, 1.0); o.uv = p * 0.5 + 0.5; return o;\n"
+    "}\n"
+    "fragment float4 fragment_main(G3DM4VOut in [[stage_in]], constant float4 *U [[buffer(0)]],\n"
+    "                              texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+    "  float3 base = mix(U[0].rgb, U[1].rgb, in.uv.x);\n"
+    "  float3 g = base * mix(0.5, 1.0, in.uv.y) + U[2].rgb;\n"
+    "  float3 t = tex.sample(s, in.uv).rgb * U[3].x;\n"
+    "  return float4(g + t, 1.0);\n"
+    "}\n";
+
+@interface G3DMtl4Obj : NSObject {
+@public
+    id<MTL4CommandQueue> queue;
+    id<MTL4CommandAllocator> alloc;
+    id<MTL4Compiler> compiler;
+    id<MTLLibrary> grad_lib;
+    id<MTL4ArgumentTable> grad_at;
+    id<MTLTextureViewPool> view_pool;
+    id<MTLSamplerState> sampler;
+    id<MTLTexture> white;
+    id<MTLBuffer> uniform;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *grad_psos;
+    id<MTL4CounterHeap> heap;
+    uint64_t ts_freq;
+    uint32_t outstanding;
+}
+@end
+
+@implementation G3DMtl4Obj
+@end
+
+@interface G3DMtl4CmdObj : NSObject {
+@public
+    id<MTL4CommandBuffer> cb;
+    G3DMtl4Obj *owner;
+    uint32_t state;     // 0 recording, 1 ended, 2 committed
+    uint32_t marks;     // timestamps written (start mark = 1)
+    uint32_t passes;    // encoders recorded
+    uint64_t target_id; // last target rendered into (marked has_frame after commit)
+}
+@end
+
+@implementation G3DMtl4CmdObj
+@end
+
+@interface G3DResidencyObj : NSObject {
+@public
+    id<MTLResidencySet> rs;
+    uint32_t committed;
+    uint32_t ended;
+    uint32_t dirty;
+}
+@end
+
+@implementation G3DResidencyObj
+@end
+
+@interface G3DDisplayLinkObj : NSObject {
+@public
+    CAMetalLayer *layer;
+    CAMetalDisplayLink *link;
+    uint32_t w;
+    uint32_t h;
+}
+@end
+
+@implementation G3DDisplayLinkObj
+@end
+
+static G3DMtl4Obj *g3d_mtl4_q(G3DContextObj *c, uint64_t qid) {
+    id o = g3d_obj_get(c, qid);
+    if (![o isKindOfClass:[G3DMtl4Obj class]]) return nil;
+    return (G3DMtl4Obj *)o;
+}
+
+// Builds (and caches) the MTL4 gradient pipeline for a target format kind (0 Srgba8, 1 Rgba16f).
+static id<MTLRenderPipelineState> g3d_mtl4_grad_pso(G3DMtl4Obj *q, uint32_t fmt_kind, NSError **err_out) {
+    if (@available(macOS 26.0, *)) {
+        NSNumber *key = [NSNumber numberWithUnsignedInt:fmt_kind];
+        id<MTLRenderPipelineState> pso = q->grad_psos[key];
+        if (pso) return pso;
+        MTL4LibraryFunctionDescriptor *vfd = [MTL4LibraryFunctionDescriptor new];
+        vfd.name = @"vertex_main";
+        vfd.library = q->grad_lib;
+        MTL4LibraryFunctionDescriptor *ffd = [MTL4LibraryFunctionDescriptor new];
+        ffd.name = @"fragment_main";
+        ffd.library = q->grad_lib;
+        MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+        rpd.vertexFunctionDescriptor = vfd;
+        rpd.fragmentFunctionDescriptor = ffd;
+        rpd.colorAttachments[0].pixelFormat = (fmt_kind == 1u) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm_sRGB;
+        rpd.rasterSampleCount = 1;
+        NSError *err = nil;
+        pso = [q->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
+        if (!pso) {
+            fprintf(stderr, "gpu3d: MTL4 gradient pipeline failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown error");
+            if (err_out) *err_out = err;
+            return nil;
+        }
+        q->grad_psos[key] = pso;
+        return pso;
+    }
+    return nil;
+}
+
+int64_t gpu3d_mtl4_available(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 26.0, *)) {
+        return [c->device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
+    }
+    return 0;
+}
+
+int64_t gpu3d_mtl4_queue_new(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        if (![c->device supportsFamily:MTLGPUFamilyMetal4]) return G3D_E_FORMAT;
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTL4Compiler> comp = [c->device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+            if (!comp) {
+                fprintf(stderr, "gpu3d: MTL4 compiler create failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return G3D_E_PIPELINE;
+            }
+            MTLCompileOptions *opt = [[MTLCompileOptions alloc] init];
+            opt.languageVersion = MTLLanguageVersion4_0;
+            if (@available(macOS 15.0, *)) { opt.mathMode = MTLMathModeSafe; }
+            MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+            ld.source = kG3DMtl4GradMsl;
+            ld.options = opt;
+            id<MTLLibrary> lib = [comp newLibraryWithDescriptor:ld error:&err];
+            if (!lib) {
+                fprintf(stderr, "gpu3d: MTL4 gradient library compile failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return G3D_E_SHADER;
+            }
+            id<MTL4CommandQueue> q = [c->device newMTL4CommandQueue];
+            id<MTL4CommandAllocator> alloc = [c->device newCommandAllocator];
+            if (!q || !alloc) return G3D_E_GPU;
+            MTL4CounterHeapDescriptor *chd = [MTL4CounterHeapDescriptor new];
+            chd.type = MTL4CounterHeapTypeTimestamp;
+            chd.count = G3D_MTL4_MAX_PASSES + 1u;
+            id<MTL4CounterHeap> heap = [c->device newCounterHeapWithDescriptor:chd error:&err];
+            if (!heap) {
+                fprintf(stderr, "gpu3d: MTL4 counter heap create failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return G3D_E_FORMAT;
+            }
+            MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+            atd.maxBufferBindCount = 4;
+            atd.maxTextureBindCount = 2;
+            atd.maxSamplerStateBindCount = 2;
+            atd.initializeBindings = YES;
+            id<MTL4ArgumentTable> at = [c->device newArgumentTableWithDescriptor:atd error:&err];
+            if (!at) return G3D_E_PIPELINE;
+            MTLResourceViewPoolDescriptor *vpd = [MTLResourceViewPoolDescriptor new];
+            vpd.resourceViewCount = 4;
+            id<MTLTextureViewPool> vp = [c->device newTextureViewPoolWithDescriptor:vpd error:&err];
+            if (!vp) return G3D_E_FORMAT;
+            MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+            sd.minFilter = MTLSamplerMinMagFilterLinear;
+            sd.magFilter = MTLSamplerMinMagFilterLinear;
+            sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            id<MTLSamplerState> samp = [c->device newSamplerStateWithDescriptor:sd];
+            MTLTextureDescriptor *wtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:1 height:1 mipmapped:NO];
+            wtd.usage = MTLTextureUsageShaderRead;
+            wtd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> white = [c->device newTextureWithDescriptor:wtd];
+            if (white) {
+                uint8_t px[4] = {255, 255, 255, 255};
+                [white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:px bytesPerRow:4];
+            }
+            id<MTLBuffer> ub = [c->device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            if (!samp || !white || !ub) return G3D_E_ALLOC;
+            G3DMtl4Obj *o = [[G3DMtl4Obj alloc] init];
+            o->queue = q;
+            o->alloc = alloc;
+            o->compiler = comp;
+            o->grad_lib = lib;
+            o->grad_at = at;
+            o->view_pool = vp;
+            o->sampler = samp;
+            o->white = white;
+            o->uniform = ub;
+            o->grad_psos = [NSMutableDictionary dictionary];
+            o->heap = heap;
+            o->ts_freq = (uint64_t)[c->device queryTimestampFrequency];
+            o->outstanding = 0u;
+            // Build the default-format pipeline eagerly so creation reports compile errors.
+            if (!g3d_mtl4_grad_pso(o, 0u, &err)) return G3D_E_PIPELINE;
+            return (int64_t)g3d_obj_put(c, o);
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_mtl4_queue_free(uint64_t ch, uint64_t qid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!g3d_mtl4_q(c, qid)) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:qid]];
+    return G3D_OK;
+}
+
+int64_t gpu3d_mtl4_info(uint64_t ch, uint64_t qid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DMtl4Obj *q = g3d_mtl4_q(c, qid);
+    if (!q) return G3D_E_HANDLE;
+    if (!out || out_n < 5u) return G3D_E_INPUT;
+    out[0] = 1.0f;
+    out[1] = 31.0f;
+    out[2] = 128.0f;
+    out[3] = 16.0f;
+    out[4] = (float)(G3D_MTL4_MAX_PASSES + 1u);
+    return G3D_OK;
+}
+
+double gpu3d_mtl4_ts_freq(uint64_t ch, uint64_t qid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0.0;
+    G3DMtl4Obj *q = g3d_mtl4_q(c, qid);
+    if (!q) return 0.0;
+    return (double)q->ts_freq;
+}
+
+int64_t gpu3d_mtl4_begin(uint64_t ch, uint64_t qid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
+    G3DMtl4Obj *q = g3d_mtl4_q(c, qid);
+    if (!q) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            if (q->outstanding == 0u) [q->alloc reset];
+            id<MTL4CommandBuffer> cb = [c->device newCommandBuffer];
+            if (!cb) return G3D_E_GPU;
+            [cb beginCommandBufferWithAllocator:q->alloc];
+            [cb writeTimestampIntoHeap:q->heap atIndex:0];
+            G3DMtl4CmdObj *cmd = [[G3DMtl4CmdObj alloc] init];
+            cmd->cb = cb;
+            cmd->owner = q;
+            cmd->state = 0u;
+            cmd->marks = 1u;
+            cmd->passes = 0u;
+            cmd->target_id = 0u;
+            q->outstanding += 1u;
+            return (int64_t)g3d_obj_put(c, cmd);
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_mtl4_cmd_free(uint64_t ch, uint64_t cid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, cid);
+    if (![o isKindOfClass:[G3DMtl4CmdObj class]]) return G3D_E_HANDLE;
+    G3DMtl4CmdObj *cmd = (G3DMtl4CmdObj *)o;
+    if (cmd->state == 0u) return G3D_E_FRAME; // still recording
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:cid]];
+    return G3D_OK;
+}
+
+int64_t gpu3d_mtl4_render_gradient(uint64_t ch, uint64_t cid, uint64_t tid, uint64_t tex_id,
+                                   const float *u, size_t u_n, const float *clear, size_t clear_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
+    if (ch == 0u || cid == 0u) return G3D_E_INPUT;
+    id co = g3d_obj_get(c, cid);
+    if (![co isKindOfClass:[G3DMtl4CmdObj class]]) return G3D_E_HANDLE;
+    G3DMtl4CmdObj *cmd = (G3DMtl4CmdObj *)co;
+    G3DMtl4Obj *q = cmd->owner;
+    if (!q) return G3D_E_HANDLE;
+    if (cmd->state != 0u) return G3D_E_FRAME;
+    if (cmd->passes >= G3D_MTL4_MAX_PASSES) return G3D_E_INPUT;
+    if (!u || u_n < 16u || !clear || clear_n < 4u) return G3D_E_INPUT;
+    id to = g3d_obj_get(c, tid);
+    if (![to isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)to;
+    if (t->open) return G3D_E_FRAME;
+    if (t->samples != 1u || t->fmt_kind > 1u) return G3D_E_FORMAT;
+    id<MTLTexture> tex = nil;
+    if (tex_id != 0u) {
+        id xo = g3d_obj_get(c, tex_id);
+        if (![xo isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+        G3DTextureObj *xt = (G3DTextureObj *)xo;
+        if (!xt->tex) return G3D_E_HANDLE;
+        tex = xt->tex;
+    }
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            if (!g3d_mtl4_grad_pso(q, t->fmt_kind, NULL)) return G3D_E_PIPELINE;
+            memcpy(q->uniform.contents, u, 16u * sizeof(float));
+            MTLResourceID trid = tex ? [q->view_pool setTextureView:tex atIndex:0]
+                                     : [q->view_pool setTextureView:q->white atIndex:0];
+            [q->grad_at setAddress:q->uniform.gpuAddress atIndex:0];
+            [q->grad_at setTexture:trid atIndex:0];
+            [q->grad_at setSamplerState:q->sampler.gpuResourceID atIndex:0];
+            MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+            rp.colorAttachments[0].texture = t->tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(clear[0], clear[1], clear[2], clear[3]);
+            rp.renderTargetWidth = t->w;
+            rp.renderTargetHeight = t->h;
+            rp.defaultRasterSampleCount = 1;
+            id<MTL4RenderCommandEncoder> enc = [cmd->cb renderCommandEncoderWithDescriptor:rp];
+            if (!enc) return G3D_E_GPU;
+            [enc setRenderPipelineState:g3d_mtl4_grad_pso(q, t->fmt_kind, NULL)];
+            [enc setViewport:(MTLViewport){0.0, 0.0, (double)t->w, (double)t->h, 0.0, 1.0}];
+            [enc setCullMode:MTLCullModeNone];
+            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+            [enc setArgumentTable:q->grad_at atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            [cmd->cb writeTimestampIntoHeap:q->heap atIndex:cmd->marks];
+            cmd->marks += 1u;
+            cmd->passes += 1u;
+            cmd->target_id = tid;
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_mtl4_end(uint64_t ch, uint64_t cid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, cid);
+    if (![o isKindOfClass:[G3DMtl4CmdObj class]]) return G3D_E_HANDLE;
+    G3DMtl4CmdObj *cmd = (G3DMtl4CmdObj *)o;
+    if (cmd->state != 0u) return G3D_E_FRAME;
+    @autoreleasepool {
+        [cmd->cb endCommandBuffer];
+    }
+    cmd->state = 1u;
+    return G3D_OK;
+}
+
+// Commits the recorded command buffer through MTL4CommitOptions with a feedback handler
+// (GPUStartTime/GPUEndTime) and resolves the timestamp counter heap for per-pass spans.
+// out[0] = feedback GPU ms, out[1] = heap span ms (mark0..markN), out[2] = pass count,
+// out[3 + i] = pass i heap ms (all f32; 3 + G3D_MTL4_MAX_PASSES slots required).
+int64_t gpu3d_mtl4_commit(uint64_t ch, uint64_t qid, uint64_t cid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DMtl4Obj *q = g3d_mtl4_q(c, qid);
+    if (!q) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, cid);
+    if (![o isKindOfClass:[G3DMtl4CmdObj class]]) return G3D_E_HANDLE;
+    G3DMtl4CmdObj *cmd = (G3DMtl4CmdObj *)o;
+    if (cmd->owner != q) return G3D_E_HANDLE;
+    if (cmd->state != 1u) return G3D_E_FRAME;
+    if (!out || out_n < 3u + (size_t)G3D_MTL4_MAX_PASSES) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            __block double fb_ms = -1.0;
+            __block int fb_err = 0;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            MTL4CommitOptions *co = [MTL4CommitOptions new];
+            [co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                if (fb.error) fb_err = 1;
+                else fb_ms = (fb.GPUEndTime - fb.GPUStartTime) * 1000.0;
+                dispatch_semaphore_signal(sem);
+            }];
+            id<MTL4CommandBuffer> cb = cmd->cb;
+            [q->queue commit:&cb count:1 options:co];
+            long wr = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5000000000LL));
+            cmd->state = 2u;
+            if (q->outstanding > 0u) q->outstanding -= 1u;
+            if (wr != 0 || fb_err) {
+                fprintf(stderr, "gpu3d: MTL4 commit failed (%s)\n",
+                        wr != 0 ? "feedback timeout" : "command buffer error");
+                return G3D_E_GPU;
+            }
+            double heap_ms = 0.0;
+            double pass_ms[G3D_MTL4_MAX_PASSES];
+            for (uint32_t i = 0; i < G3D_MTL4_MAX_PASSES; i++) pass_ms[i] = 0.0;
+            uint32_t passes = cmd->passes;
+            NSData *hd = [q->heap resolveCounterRange:NSMakeRange(0, cmd->marks)];
+            if (hd && hd.length >= (NSUInteger)(cmd->marks * sizeof(uint64_t)) && q->ts_freq > 0u) {
+                const uint64_t *ts = (const uint64_t *)hd.bytes;
+                heap_ms = (double)(ts[cmd->marks - 1u] - ts[0]) * 1000.0 / (double)q->ts_freq;
+                for (uint32_t i = 0; i < passes && i + 1u < cmd->marks; i++) {
+                    pass_ms[i] = (double)(ts[i + 1u] - ts[i]) * 1000.0 / (double)q->ts_freq;
+                }
+            }
+            out[0] = (float)fb_ms;
+            out[1] = (float)heap_ms;
+            out[2] = (float)passes;
+            for (uint32_t i = 0; i < passes && i < G3D_MTL4_MAX_PASSES; i++) out[3u + i] = (float)pass_ms[i];
+            if (cmd->target_id != 0u) {
+                id to = g3d_obj_get(c, cmd->target_id);
+                if ([to isKindOfClass:[G3DTargetObj class]]) {
+                    G3DTargetObj *t = (G3DTargetObj *)to;
+                    t->has_frame = YES;
+                    t->gpu_ms = fb_ms;
+                }
+            }
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+// ---- residency sets -------------------------------------------------------------------------
+
+int64_t gpu3d_rs_new(uint64_t ch, uint64_t capacity) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (capacity == 0u || capacity > 256u) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+            d.initialCapacity = (NSUInteger)capacity;
+            NSError *err = nil;
+            id<MTLResidencySet> rs = [c->device newResidencySetWithDescriptor:d error:&err];
+            if (!rs) {
+                fprintf(stderr, "gpu3d: residency set create failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return G3D_E_FORMAT;
+            }
+            G3DResidencyObj *o = [[G3DResidencyObj alloc] init];
+            o->rs = rs;
+            o->committed = 0u;
+            o->ended = 0u;
+            o->dirty = 0u;
+            return (int64_t)g3d_obj_put(c, o);
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+static G3DResidencyObj *g3d_rs_get(G3DContextObj *c, uint64_t rid) {
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DResidencyObj class]]) return nil;
+    return (G3DResidencyObj *)o;
+}
+
+int64_t gpu3d_rs_add_texture(uint64_t ch, uint64_t rid, uint64_t tex_id) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    id to = g3d_obj_get(c, tex_id);
+    if (![to isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+    G3DTextureObj *t = (G3DTextureObj *)to;
+    if (!t->tex) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        [r->rs addAllocation:t->tex];
+        r->dirty = 1u;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_add_target(uint64_t ch, uint64_t rid, uint64_t tid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    id to = g3d_obj_get(c, tid);
+    if (![to isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)to;
+    if (!t->tex) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        [r->rs addAllocation:t->tex];
+        r->dirty = 1u;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_add_buffer(uint64_t ch, uint64_t rid, uint64_t bid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    id bo = g3d_obj_get(c, bid);
+    if (![bo isKindOfClass:[G3DBufObj class]]) return G3D_E_HANDLE;
+    G3DBufObj *b = (G3DBufObj *)bo;
+    if (!b->buf) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        [r->rs addAllocation:b->buf];
+        r->dirty = 1u;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_commit(uint64_t ch, uint64_t rid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        [r->rs commit];
+        r->committed = 1u;
+        r->dirty = 0u;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_attach_cmd(uint64_t ch, uint64_t rid, uint64_t cid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, cid);
+    if (![o isKindOfClass:[G3DMtl4CmdObj class]]) return G3D_E_HANDLE;
+    G3DMtl4CmdObj *cmd = (G3DMtl4CmdObj *)o;
+    if (cmd->state != 0u) return G3D_E_FRAME;
+    if (r->dirty != 0u) return G3D_E_FRAME; // commit the set before attaching
+    if (@available(macOS 26.0, *)) {
+        [cmd->cb useResidencySet:r->rs];
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_attach_queue(uint64_t ch, uint64_t rid, uint64_t qid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    G3DMtl4Obj *q = g3d_mtl4_q(c, qid);
+    if (!q) return G3D_E_HANDLE;
+    if (r->dirty != 0u || r->committed == 0u) return G3D_E_FRAME;
+    if (@available(macOS 26.0, *)) {
+        [q->queue addResidencySet:r->rs];
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_detach_queue(uint64_t ch, uint64_t rid, uint64_t qid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    G3DMtl4Obj *q = g3d_mtl4_q(c, qid);
+    if (!q) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        [q->queue removeResidencySet:r->rs];
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_info(uint64_t ch, uint64_t rid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    if (!out || out_n < 4u) return G3D_E_INPUT;
+    out[0] = (float)r->rs.allocationCount;
+    out[1] = (float)r->rs.allocatedSize;
+    out[2] = (float)r->committed;
+    out[3] = (float)r->ended;
+    return G3D_OK;
+}
+
+int64_t gpu3d_rs_end_residency(uint64_t ch, uint64_t rid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DResidencyObj *r = g3d_rs_get(c, rid);
+    if (!r) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        [r->rs endResidency];
+        r->ended = 1u;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rs_free(uint64_t ch, uint64_t rid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!g3d_rs_get(c, rid)) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:rid]];
+    return G3D_OK;
+}
+
+// ---- CAMetalDisplayLink pacing wrapper (headless: never added to a run loop) ----------------
+
+int64_t gpu3d_display_link_new(uint64_t ch, uint64_t w, uint64_t h, float min_fps, float max_fps, float pref_fps) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (w == 0u || h == 0u || w > G3D_MAX_DIM || h > G3D_MAX_DIM) return G3D_E_INPUT;
+    if (!(min_fps > 0.0f) || !(max_fps > 0.0f) || !(pref_fps > 0.0f)) return G3D_E_INPUT;
+    if (min_fps > max_fps || pref_fps < min_fps || pref_fps > max_fps) return G3D_E_INPUT;
+    if (@available(macOS 14.0, *)) {
+        @autoreleasepool {
+            CAMetalLayer *layer = [CAMetalLayer layer];
+            layer.device = c->device;
+            layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            layer.framebufferOnly = YES;
+            layer.drawableSize = CGSizeMake((CGFloat)w, (CGFloat)h);
+            layer.maximumDrawableCount = 3;
+            layer.displaySyncEnabled = YES;
+            CAMetalDisplayLink *link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
+            if (!link) return G3D_E_FORMAT;
+            link.preferredFrameRateRange = CAFrameRateRangeMake(min_fps, max_fps, pref_fps);
+            link.paused = YES;
+            G3DDisplayLinkObj *o = [[G3DDisplayLinkObj alloc] init];
+            o->layer = layer;
+            o->link = link;
+            o->w = (uint32_t)w;
+            o->h = (uint32_t)h;
+            return (int64_t)g3d_obj_put(c, o);
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_display_link_info(uint64_t ch, uint64_t did, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, did);
+    if (![o isKindOfClass:[G3DDisplayLinkObj class]]) return G3D_E_HANDLE;
+    G3DDisplayLinkObj *d = (G3DDisplayLinkObj *)o;
+    if (!out || out_n < 9u) return G3D_E_INPUT;
+    if (@available(macOS 14.0, *)) {
+        out[0] = d->link.paused ? 1.0f : 0.0f;
+        out[1] = d->link.preferredFrameRateRange.minimum;
+        out[2] = d->link.preferredFrameRateRange.maximum;
+        out[3] = d->link.preferredFrameRateRange.preferred;
+        out[4] = (float)d->layer.maximumDrawableCount;
+        out[5] = d->layer.displaySyncEnabled ? 1.0f : 0.0f;
+        out[6] = d->link.preferredFrameLatency;
+        out[7] = (float)d->w;
+        out[8] = (float)d->h;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_display_link_pause(uint64_t ch, uint64_t did, uint64_t paused) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, did);
+    if (![o isKindOfClass:[G3DDisplayLinkObj class]]) return G3D_E_HANDLE;
+    G3DDisplayLinkObj *d = (G3DDisplayLinkObj *)o;
+    if (@available(macOS 14.0, *)) {
+        d->link.paused = paused != 0u;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_display_link_set_rate(uint64_t ch, uint64_t did, float min_fps, float max_fps, float pref_fps) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, did);
+    if (![o isKindOfClass:[G3DDisplayLinkObj class]]) return G3D_E_HANDLE;
+    if (!(min_fps > 0.0f) || !(max_fps > 0.0f) || !(pref_fps > 0.0f)) return G3D_E_INPUT;
+    if (min_fps > max_fps || pref_fps < min_fps || pref_fps > max_fps) return G3D_E_INPUT;
+    G3DDisplayLinkObj *d = (G3DDisplayLinkObj *)o;
+    if (@available(macOS 14.0, *)) {
+        d->link.preferredFrameRateRange = CAFrameRateRangeMake(min_fps, max_fps, pref_fps);
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_display_link_free(uint64_t ch, uint64_t did) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, did);
+    if (![o isKindOfClass:[G3DDisplayLinkObj class]]) return G3D_E_HANDLE;
+    G3DDisplayLinkObj *d = (G3DDisplayLinkObj *)o;
+    if (@available(macOS 14.0, *)) {
+        [d->link invalidate];
+    }
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:did]];
     return G3D_OK;
 }

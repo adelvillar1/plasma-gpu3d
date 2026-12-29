@@ -54,10 +54,17 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.27.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.28.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.28.0 adds the **Wave 15 batch 4 A8 Metal 4 command path** (`src/mtl4.blood`) (opt-in; no classic path is touched → byte-identical to v0.27.0, all 188 prior tests and pinned hashes unchanged; 192 tests):
+- **MTL4 command path** (`Mtl4Queue` / `Mtl4Cmd`): `ctx.mtl4_supported()` (Metal 4 family; true on this M4), `ctx.mtl4_queue()` wraps `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4Compiler`, its own `MTL4ArgumentTable` (4 buffer / 2 texture / 2 sampler binds), a 4-view `MTLTextureViewPool`, a linear-clamp sampler + 1×1 white texture and a 17-mark timestamp `MTL4CounterHeap`; `q.info()` → `Mtl4Info { supported, max_buffer_binds 31, max_texture_binds 128, max_sampler_binds 16, timestamp_hz, heap_capacity 17 }`. `q.begin()` → `Mtl4Cmd` (`beginCommandBufferWithAllocator` + start mark); `cmd.render_gradient(rt, tex, u, clear)` encodes the deterministic gradient scene as one MTL4 render pass (`MTL4RenderPassDescriptor` + `MTL4RenderCommandEncoder`: fullscreen triangle, 16-float `float4 U[4]` block in a persistent shared `MTLBuffer` bound with `setAddress` — no blit — texture 0 via the view pool `MTLResourceID` (`setTexture:atIndex:`), sampler 0 via `sampler.gpuResourceID` (`setSamplerState:atIndex:`), `setArgumentTable:atStages:`); `cmd.end()`; `q.commit(cmd)` commits through `MTL4CommitOptions` with a feedback handler and waits, marking the target `has_frame` (`gpu_ms_last` = feedback ms). **Byte-identity proof**: the MSL source is exported as `mtl4_gradient_msl()`; a classic `CustomShader` compiled from that exact string is the reference — the MTL4 render matches it **byte-identically (maxdiff 0, ndiff 0 over 64×48)**; `Rgba16f` targets render too and read back non-zero.
+- **MTL4 timings** (`Mtl4Commit { gpu_ms, heap_ms, passes, pass_ms }`): `gpu_ms` = `MTL4CommitFeedback` `GPUEndTime − GPUStartTime`; `heap_ms` = first→last `MTL4CounterHeap` timestamp span and `pass_ms[i]` per-pass boundary spans (one mark at begin + one after each encoder via `writeTimestampIntoHeap:`, scaled by `device.queryTimestampFrequency` = **24,000,000 Hz** on M4). Up to `MTL4_MAX_PASSES` = 16 passes per command buffer. Measured (640×480 fullscreen): feedback 0.32 ms, heap 0.31 ms, pass 0.31 ms; a two-pass commit 0.49 ms with pass spans 0.19 + 0.29 = 0.48 ms ≤ feedback; 5 repeats all non-zero; 16-pass cap commit 1.39 ms. Classic `PassTimings` unchanged.
+- **Residency sets** (`ResidencySet`): `ctx.residency_set(capacity 1..256)` → `add_texture` / `add_target` / `add_buffer(SharedBuffer)`, `commit`, `attach_cmd` (`useResidencySet:`), `attach_queue` / `detach_queue` (`addResidencySet:` / `removeResidencySet:`), `info` → `ResidencyInfo { count, allocated_bytes, committed, ended }`, `end_residency`, `release`. Test: texture + target + shared buffer (count 3), commit, attach to cmd and queue, render through the set, detach + end.
+- **Pacing wrapper** (`DisplayLink`): `ctx.display_link(w, h, min_fps, max_fps, preferred_fps)` builds a headless `CAMetalLayer` (BGRA8Unorm, `maximumDrawableCount = 3`, `displaySyncEnabled = true`) + paused `CAMetalDisplayLink` with `preferredFrameRateRange`; `info` → `DisplayLinkInfo`, `set_paused`, `set_rate`, `release`. Headless creation verified (never added to a run loop; no drawable presentation — API/config only). **Threading & pacing audit** in README §M4 notes.
+- Bench (load 2.65): MTL4 vs classic CustomShader at 640×480 — classic encode 0.009 ms + end 0.253 ms (GPU 0.017 ms min) vs MTL4 encode 0.011 ms + commit 0.271 ms (GPU 0.030 ms min; heap pass 0.013 ms); queue creation 0.78 ms (compiler + gradient library + PSO). Limits/KIs: KI-99.
 
 v0.27.0 adds the **Wave 15 A7 memory toolbox** (`src/memory.blood`) (opt-in; existing paths untouched → byte-identical to v0.26.0, all 184 prior tests and pinned hashes unchanged):
 - **Placement-heap aliasing** (`HeapAlias`): `ctx.heap_alias(w, h, format, count)` creates `count` transient textures at offset 0 of one `MTLHeapTypePlacement` heap (`RenderTarget` views via `use(index)` with an active-use guard, `end_use`, `info` → `HeapAliasInfo`, `release`). 4 × 256×256 `Rgba16f` aliases: 540,672-byte heap vs 2,097,152 unaliased (saves 1,556,480 B). 64×48 `Srgba8` ×3 test: heap 32768 B vs 36864 B unaliased; red/green alias draws verified; `use` while active → `.FrameState`, bad index → `.BadInput`, stale handle → `.BadHandle`.
@@ -1631,6 +1638,19 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.28.0: Metal 4 command path, residency sets, MTL4 timings, display-link pacing (`src/mtl4.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v28.blood`, `tests/wave28_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `GpuContext.mtl4_supported() -> bool` | `MTLGPUFamilyMetal4` + macOS 26 check (true on this M4). |
+| `GpuContext.mtl4_queue() -> Mtl4Queue`, `Mtl4Info { supported, max_buffer_binds, max_texture_binds, max_sampler_binds, timestamp_hz, heap_capacity }` | Creates the MTL4 queue + allocator + compiler + argument table (4/2/2 bind slots) + 4-view `MTLTextureViewPool` + linear-clamp sampler + 1×1 white texture + 17-mark timestamp `MTL4CounterHeap`; `info()`; `q.begin() -> Mtl4Cmd`; `q.commit(cmd) -> Mtl4Commit`; `q.release()`. |
+| `Mtl4Cmd.render_gradient(rt, tex: Option<Texture>, u: [f32; 16], clear: [f32; 4])`, `Mtl4Cmd.end()`, `Mtl4Cmd.release()`, `mtl4_gradient_msl() -> str` | One MTL4 render pass (`MTL4RenderPassDescriptor` + `MTL4RenderCommandEncoder`) of the deterministic gradient scene into `rt`'s colour texture; `mtl4_gradient_msl()` is the identical MSL source a classic `CustomShader` compiles as the byte-identity reference. `MTL4_GRADIENT_UNIFORMS = 16`, `MTL4_MAX_PASSES = 16`. |
+| `Mtl4Commit { gpu_ms, heap_ms, passes, pass_ms }` | `gpu_ms` from `MTL4CommitFeedback`; `heap_ms` counter-heap span; `pass_ms[i]` per-pass boundary spans (length == `passes`). |
+| `GpuContext.residency_set(capacity) -> ResidencySet`, `ResidencyInfo { count, allocated_bytes, committed, ended }` | `add_texture(tex)`, `add_target(rt)`, `add_buffer(SharedBuffer)`, `commit()`, `attach_cmd(Mtl4Cmd)` (`useResidencySet:`), `attach_queue(q)` / `detach_queue(q)`, `info()`, `end_residency()`, `release()`. |
+| `GpuContext.display_link(w, h, min_fps, max_fps, preferred_fps) -> DisplayLink`, `DisplayLinkInfo { paused, min_fps, max_fps, preferred_fps, max_drawable_count, display_sync, preferred_frame_latency, width, height }` | Headless `CAMetalLayer` (BGRA8Unorm, 3 drawables, display sync on) + paused `CAMetalDisplayLink`; `info()`, `set_paused(bool)`, `set_rate(min, max, pref)`, `release()`. |
+
+FFI: `gpu3d_mtl4_available/queue_new/queue_free/info/ts_freq/begin/cmd_free/render_gradient/end/commit`, `gpu3d_rs_new/add_texture/add_target/add_buffer/commit/attach_cmd/attach_queue/detach_queue/info/end_residency/free`, `gpu3d_display_link_new/info/pause/set_rate/free`.
+
 ### v0.27.0: memory toolbox — heap aliasing, sparse textures, MTLIO uploads, shared buffers (`src/memory.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v27.blood`, `tests/wave27_tests.blood`)
 
 | Signature | Meaning |
@@ -1662,6 +1682,8 @@ FFI: `gpu3d_heap_alias_new/info/use/end/free`, `gpu3d_sparse_supported/new/info/
 | Bindless argument buffers (`ctx.bindless_init`) | **Shared** | CPU encodes `MTLArgumentEncoder` output once, GPU reads; **no blit** |
 | Target readback staging (`rbuf`) | **Shared** | blit Private→Shared, or CPU memcpy for `readback_rt_*` |
 | `buf_new_shared` (v0.27.0) | **Shared** | CPU memcpy write → GPU fragment buffer read; **no blit** |
+| MTL4 gradient uniform block (`Mtl4Queue`, v0.28.0) | **Shared** (persistent 64-byte `MTLBuffer`) | CPU memcpy per draw → `MTL4ArgumentTable setAddress` (buffer 0); **no blit** |
+| MTL4 view-pool texture binding (v0.28.0) | texture's own storage (`Shared`/`Private`) | bound by `MTLResourceID` from a 4-view `MTLTextureViewPool` (`setTexture:atIndex:`) — no `useResource` call |
 
 **Blit round-trips called out:** (1) `RenderTarget.readback_rgba8` on a **single-sample Shared colour target** still runs a texture→buffer blit into a Shared staging buffer even though the colour texture is itself Shared and CPU-visible — a direct `getBytes` copy could avoid the blit (left unchanged in v0.27.0 to keep every existing readback byte-identical; candidate for a later opt-in `readback_shared_direct`). (2) MSAA resolve, depth/velocity/G-buffer/fx readbacks and RGBA16F texture uploads require blits because those resources are Private (necessary). (3) Mesh/point/instance/texture uploads and bindless argument buffers are Shared one-way (no CPU readback blit). (4) Uniform blocks are passed inline via `setVertexBytes`/`setFragmentBytes` (no buffer object, no blit). (5) `readback_rt_hits`/`rt_stats` read Shared buffers directly by memcpy. Limits/KI: KI-97, KI-98.
 
@@ -2418,6 +2440,7 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **Metal 4 command path (v0.28.0):** opt-in; no classic path is touched (defaults byte-identical to v0.27.0). `Mtl4Queue` supports one render scene only — the fixed gradient fullscreen triangle (`mtl4_gradient_msl()`): no meshes/points/quads/custom MSL through MTL4, no depth attachment, no blending, single-sample plain targets only (4× MSAA / depth-only / G-buffer / velocity targets → `.UnsupportedFormat`; an open classic frame or open `FrameBatch` → `.FrameState`). One queue is single-threaded and synchronous (commit waits; 5 s feedback timeout → `.GpuFailure`), one command buffer per commit (no `commit:count:N`), at most `MTL4_MAX_PASSES` = 16 passes per command buffer; `render_gradient` reuses the queue's single 16-float shared uniform buffer and view-pool slot 0, and the queue owns its own view pool (the context `view_pool` stays app-owned). Each pass clears its whole target (`loadAction` Clear only) and stores; no suspending/resuming pass split (`MTL4RenderEncoderOptionSuspending/Resuming` not wired), no render-pipeline archive for MTL4 PSOs. After an MTL4 commit the target reports `has_frame` and `gpu_ms_last` = feedback ms; the classic `PassTimings` are unaffected. Timings: `gpu_ms` from commit feedback, `heap_ms`/`pass_ms` from `writeTimestampIntoHeap:` boundary marks (relaxed granularity) resolved on the CPU after the wait at `queryTimestampFrequency` (24 MHz on this M4) — boundary spans are approximate (single-pass 640×480 commits read 0.013–0.03 ms), a 0-pass command may report 0 ms, and no per-encoder `afterStage:` sampling is used. Residency sets: allocations are textures (via `add_texture`/`add_target`) or `SharedBuffer`s (`add_buffer`) only; `attach_cmd`/`attach_queue` require `commit` first (`.FrameState`) and any later `add_*` re-marks the set uncommitted; `allocated_bytes` is `MTLResidencySet.allocatedSize` reported verbatim; `end_residency` only sets the `ended` flag. `DisplayLink`: headless `CAMetalLayer` only — paused, never added to a run loop, no delegate/`update` callbacks, no drawable acquisition and no `presentedTime`/`targetTimestamp`; `set_paused(false)` toggles the flag only; `maximumDrawableCount` 3, `displaySyncEnabled` true, `framebufferOnly` true. Limits/KI: KI-99.
 - **Memory toolbox (v0.27.0):** every sub-feature opt-in, existing paths untouched. `HeapAlias`: placement heap textures share offset 0; only one heap texture may be in use at a time (guard `.FrameState`), the heap itself rounds 12,288 B textures to 32,768 B, `use` returns targets with a non-readable depth texture owned by the alias object and `end_use` only clears the guard (rendering after `end_use` or into two aliases concurrently is not prevented at the Metal level), views released with `RenderTarget.release` do not free heap textures. `SparseTexture`: RGBA8Unorm only, mip 0, 64×64 page assumption (16 KiB / 4 B = 4096 px), heap capped at 8 pages, no heap growth/reuse after `unmap`; **mapping is not visible**: mapped pages read back zero on this M4 / macOS 27.2.1 (legacy `MTLResourceStateCommandEncoder` debug-asserts "Placement sparse textures are not supported", `MTL4CommandQueue updateTextureMappings` completes without error but tiles stay empty) — creation/tier/page accounting/readback plumbing only (KI-97). `IoQueue`: file uploads only (`loadBuffer` into Shared `MTLBuffer`); no texture upload path, no `loadTexture`/compressed-file support, `poll` is a synchronous status query (callers spin), `bytes` requires Complete, max queue depth 64, each upload held in the queue dictionary until `release_upload`/`release`. `SharedBuffer`: Shared storage only, f32 GPU probe limited to the first four floats, no Private/shared switching. Storage audit: single-sample Shared colour readback still blits (unchanged for byte identity) (KI-98).
 - **MetalFX TemporalDenoised (v0.26.0):** opt-in, no existing path changes. Requires a `TargetOpts.gbuffer` target (`color`, `motion`, `gbuffer` must be separate targets — `gbuffer` and `velocity` cannot share one target), a readable-depth `color`/`depth` target, and a `metalfx_target` output at 1.0–3.0× proportional scale; all inputs 1× single-sample. Denoiser texture formats are fixed to our G-buffer: colour/diffuse/specular/normal/roughness/specularHitDistance `RGBA16Float`, depth `Depth32Float`, motion `RG16Float`; `spec_hit_distance` uses the G-buffer's zero `gb_ray` attachment unless another `Rgba16f` target is passed, so the hit-distance term is constant 0 today. `reactive_mask` and `strength` are validated but no reactive-mask or denoise-strength-mask texture is bound; auto exposure and transparency overlay are off; `worldToViewMatrix`/`viewToClipMatrix` come from `DenoisedOpts` (identity if the caller leaves defaults). One scaler is cached per context configuration and never evicted; `requiresSynchronousInitialization = YES` makes the first call pay the denoiser compile (bench first 8.01 ms vs 2.86 ms steady). The scaler runs on its own command buffer outside a `FrameBatch` (0 ms inside a batch). Limits/KI: KI-96.
 - **G-buffer-lite MRT (v0.25.0):** opt-in, off by default (`TargetOpts.gbuffer` false allocates no attachments and keeps every prior render byte-identical). Five `RGBA16F` attachments at full resolution (no half-res `gb_scale`; 5 × `w*h*8` bytes = 45 MB at 1280×880), single-sample only, incompatible with `depth_only`, `velocity` and 4× MSAA (`.BadInput`). Written only by the fixed lit mesh/instanced fragment variant (`g3d_mesh_gb_fs`); bindless requests fall back to the fixed albedo path, meshlet pipelines are rejected, and points/quads/custom/unknown draws leave the attachments cleared to 0. Normal is world-space (back faces negated for `double_sided`), roughness is the material scalar after ORM G (taps can be cached only for the roughness channel: the standalone roughness attachment mirrors `orm.g`), diffuse is `albedo*tint*(1-metallic)` with no ambient occlusion/transmission, specular is the F0 `mix(0.04*spec, albedo, metallic)`, and ray aux is all-zero (no RT pass writes specular hit distance yet; the G-buffer is a `MetalFX` input and RT-future hook, not a deferred lighting path). The `gb_rough` attachment's RGB is unused outside R. No PNG/float dump shortcut beyond the f32 readbacks. Limits/KI: KI-95.
@@ -2487,7 +2510,55 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   fetch. Depth-resolve probe returned 1.0 where 0.875 was expected (also with
   private depth — unresolved, not used); threadgroup memory writes beyond the
   reported `maxThreadgroupMemoryLength` (32 KB) completed `status=4` without
-  validation (not relied on).
+  validation (not relied on). **v0.28.0 A8 — Metal 4 render path, timings, threading &
+  pacing audit (executed on M4, macOS 27.2.1):** *MTL4 render encoding works*: a
+  library compiled with the MTL4 compiler (`MTLLanguageVersion4_0`, `MTLMathModeSafe`)
+  builds a `MTL4RenderPipelineDescriptor` PSO; `MTL4RenderPassDescriptor` (colour
+  attachment, clear/store, `renderTargetWidth/Height`, `defaultRasterSampleCount` 1)
+  drives an `MTL4RenderCommandEncoder` (`setRenderPipelineState`,
+  `setViewport`, `setCullMode`, `setFrontFacingWinding`, `setArgumentTable:atStages:`
+  — note the render encoder takes a `MTLRenderStages` mask, unlike the compute
+  encoder's `setArgumentTable:` — `drawPrimitives:MTLPrimitiveTypeTriangle`). Argument
+  table bindings verified: buffer 0 `setAddress` (shared uniform `MTLBuffer`, CPU
+  memcpy, no blit), texture 0 `setTexture:atIndex:` with the `MTLResourceID` returned
+  by `MTLTextureViewPool setTextureView:atIndex:` (the v0.22 view-pool mechanism),
+  sampler 0 `setSamplerState:atIndex:` with `MTLSamplerState.gpuResourceID`. The MTL4
+  gradient render matched a classic `CustomShader` compiled from the same MSL string
+  **byte-identically** (64×48, maxdiff 0). *Timings*: `MTL4CommitOptions
+  addFeedbackHandler:` delivers `GPUEndTime − GPUStartTime` (sync with a semaphore);
+  `MTL4CounterHeap` of type timestamp (entry 8 B, 17 entries) written with
+  `MTL4CommandBuffer writeTimestampIntoHeap:atIndex:` at command-buffer boundaries
+  (start + after each encoder), resolved with `resolveCounterRange:` after the wait;
+  timestamp frequency `device.queryTimestampFrequency` = 24,000,000 Hz. Measured:
+  heap span == sum of consecutive pass spans (0.48 vs 0.48 ms), feedback total ≥ sum
+  (0.49 vs 0.48; 0.32 vs 0.31), 5 repeats non-zero, 16-pass cap commit 1.39 ms.
+  *Threading & parallel-encode opportunities (not wired; single-threaded per context
+  stays the contract):* (i) record each pass in its own `MTL4CommandBuffer` with its
+  own `MTL4CommandAllocator` on separate threads, then `commit:count:N options:` in
+  order (ordering is meaningful; an `MTL4RenderPassDescriptor` + `MTL4RenderCommandEncoder`
+  pair can suspend/resume across command buffers via
+  `MTL4RenderEncoderOptionSuspending/Resuming`, which pairs with MetalFX); (ii) the
+  `MTL4Compiler` async task API (`newLibraryWithDescriptor:completionHandler:` /
+  `MTL4CompilerTask` for libraries, compute/render PSOs and ML pipeline states) to
+  move cold compiles off the frame (`rt_warm_begin` still uses the classic completion
+  handler); (iii) `MTL4PipelineDataSetSerializer` / MTL4 binary function linking and
+  archives to cut launch stalls (classic `MTLBinaryArchive` archive holds render PSOs
+  only; the MTL4 compiler does not consume it yet); (iv) `MTL4CommandBufferOptions.logState`
+  (`makeLogState`) for shader logging. Measured CPU cost at 640×480 (load 2.65):
+  classic `begin_frame`+`draw_custom_fullscreen` 0.009 ms vs MTL4 `begin`+`render_gradient`+`end`
+  0.011 ms; commit+wait 0.253 vs 0.271 ms — no CPU win claimed; the MTL4 path is the
+  substrate for argument tables, residency and feedback timings. *Pacing*: the panel
+  is 60 Hz (30/33 ms gates unchanged); `CAMetalDisplayLink` creates on a headless
+  `CAMetalLayer` (paused, `preferredFrameRateRange` 30–120/60, `maximumDrawableCount`
+  3, `displaySyncEnabled` true, `framebufferOnly` true, `preferredFrameLatency`
+  readable). `presentedTime`/`targetTimestamp` exist only on a live
+  `CAMetalDisplayLinkUpdate` driven by a run loop + delegate, so they are API-only
+  here (pkg/ui owns the presented drawable). *Shared vs private policy*: the MTL4
+  uniform block is a persistent Shared buffer (`setAddress`, no blit) and the tensor
+  wrapper uses MTLTensor Shared storage — consistent with the v0.27 storage audit;
+  no MTL4 private buffers or heap-backed MTL4 resources are created yet. DisplayLink
+  test status: creation/info/pause/rate/typed errors covered headless; no update
+  callbacks are delivered (never scheduled). Details/KI: KI-99.
 
 - **Bindless (v0.22.0):** argument-buffer/table path is **albedo only** (the
   separate `g3d_mesh_bindless_fs` module still takes the fixed texture/sampler
@@ -2948,13 +3019,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 144 tests: 144 passed (dev)
+blood test .                                                # 192 tests: 192 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-144 tests, all headless (no window except the bridge tests' headless pkg/ui
+192 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -3311,8 +3382,27 @@ window):
   `MeshOpts.default()` plane 16×16 = `9517241556650670885`, lit textured 4×4
   `pattern4` = `12066949743100275125`, rich wrapped/tint/pre-light-fog/hemi/
   emissive-map 16×16 = `2795121053291852358`); `invalid alpha_cutoff fails
-  BadInput on mesh, shadow and depth draws` (NaN, −0.01, 1.01 rejected before
+  `BadInput` on mesh, shadow and depth draws` (NaN, −0.01, 1.01 rejected before
   GPU work on all three paths; cutoffs 0.0 and 1.0 accepted).
+- `tests/wave28_tests.blood` (4, v0.28.0, headless Metal): `wave28 mtl4 gradient
+  matches the classic CustomShader path, timings non-zero, typed errors` (MTL4
+  render pass vs classic `CustomShader` from `mtl4_gradient_msl()`: maxdiff 0 / ndiff
+  0; `Mtl4Commit` gpu/heap/pass ms non-zero; `.UnsupportedFormat` on a 4× MSAA target,
+  `.FrameState` for commit-while-recording, double end, double commit, open classic
+  frame and release-while-recording; `.BadHandle` double release), `wave28 mtl4
+  timings: two passes per commit, per-pass spans sum to <= total, repeatable, pass
+  cap` (passes 2, `heap_ms == pass_ms[0] + pass_ms[1]` ±1e-4, sum ≤ 1.25·gpu_ms + 0.02
+  ms over 5 repeats, 17th pass `.BadInput`, 16-pass cap commit, `Rgba16f` target
+  gradient readback non-zero), `wave28 residency set: add texture/target/buffer,
+  commit, attach cmd+queue, render, end_residency, typed errors` (count 3, attach
+  before commit `.FrameState`, render with the set, detach + end, capacity bounds,
+  stale handle) and `wave28 display link: headless CAMetalDisplayLink paused, rate
+  range, 3 drawables, display sync, typed errors` (paused true, 30–120/60,
+  `max_drawable_count` 3, `display_sync` true, 640×480, pause/rate setters, `.BadInput`
+  validation).
+- Recent wave suites: `tests/wave20_tests.blood` (4, archive + RT warm) …
+  `tests/wave27_tests.blood` (4, memory toolbox); `tests/wave28_tests.blood` (4, MTL4
+  path, residency, timings, display link). Each verified in a fresh workspace copy.
 
 Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 `tests/fixtures/NOTES.md`; `tests/out/` is written by the bridge test
@@ -3322,7 +3412,7 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.17.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.28.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -3360,6 +3450,9 @@ gpu3d/
     bench_v14.blood        v0.14.0 SSR 12/24/48-step, detail layer B + parallax 8/16, wind flutter bench scenes (called by bench())
     bench_v15.blood        v0.15.0 SSR bilateral full-res vs half-res upsample, CustomShader 0/1/2 texture-slot cost bench scenes (called by bench())
     bench_v16.blood        v0.16.0 FrameBatch one-command-buffer vs unbatched, probe atlas, sky-sampled aerial, ORM-alpha discard, RtScene BLAS build/refit bench scenes (called by bench())
+    mtl4.blood             v0.28.0 MTL4 command path: Mtl4Queue/Mtl4Cmd/Mtl4Commit, mtl4_gradient_msl, ResidencySet/ResidencyInfo, DisplayLink/DisplayLinkInfo (called by tests)
+    bench_v28.blood        v0.28.0 MTL4 vs classic CustomShader encode/commit/GPU cost bench scene (called by bench())
+    bench_v29.blood        v0.29.0 tensor<> 3x3 box blur 256x256 GPU ms + CPU-reference error bench scene (called by bench())
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
@@ -3377,6 +3470,7 @@ gpu3d/
     wave12_tests.blood     7 v0.15.0 tests (env capture/blur, SSR upsample/ReplaceEnv, Look, CustomShader textures, uniform layout)
     wave13_tests.blood     8 v0.16.0 tests (FrameBatch/PassTimings, probes, Aerial sky, alpha_from_orm, RtScene, batch refusals)
     wave14_tests.blood     4 v0.17.0 tests (depth_write, pane_sheen, point clamp/sanitise, shadow extent helpers)
+    wave28_tests.blood     4 v0.28.0 tests (MTL4 render vs classic byte identity, timings, residency set, display link)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md
