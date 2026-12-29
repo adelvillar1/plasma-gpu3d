@@ -123,6 +123,82 @@ pub fn Camera.view_projection(cam: Camera, aspect: f32) -> geom.Mat4 {
     geom.Mat4.mul(cam.projection(aspect), cam.view())
 }
 
+/// Perspective projection with a sub-pixel TAA jitter (v0.19.0): shifts the
+/// rasterised frame by `(jx, jy)` pixels (top-left origin, y down) of a `w` x
+/// `h` pixel viewport by adding `-2*jx/w` to the projection's x column
+/// (`proj.m[8]`) and `+2*jy/h` to its y column (`proj.m[9]`) — the clip.w
+/// divide (`w = -z`) turns the column offset into a constant NDC shift of
+/// `(+2*jx/w, -2*jy/h)`. `jx == 0 && jy == 0` returns exactly
+/// `Camera.projection(aspect)` (byte-identical default). Velocity shaders
+/// remove this shift from the current clip (`clip.x -= 2*jx/w*clip.w`,
+/// `clip.y += 2*jy/h*clip.w`).
+pub fn Camera.projection_jitter(cam: Camera, aspect: f32, w: f32, h: f32, jx: f32, jy: f32) -> geom.Mat4 {
+    let p = cam.projection(aspect)
+    if jx == 0.0 && jy == 0.0 {
+        return p
+    }
+    let iw = if w > 0.0 { 1.0 / w } else { 0.0 }
+    let ih = if h > 0.0 { 1.0 / h } else { 0.0 }
+    let mut_p = p
+    mut_p.m[8] = p.m[8] - 2.0 * jx * iw
+    mut_p.m[9] = p.m[9] + 2.0 * jy * ih
+    mut_p
+}
+
+/// `projection_jitter * view` — the jittered camera VP used for every draw in a
+/// TAA velocity frame (v0.19.0). With `jx == 0 && jy == 0` this is exactly
+/// `Camera.view_projection(aspect)`, so the default path is byte-identical.
+pub fn Camera.view_projection_jitter(cam: Camera, aspect: f32, w: f32, h: f32, jx: f32, jy: f32) -> geom.Mat4 {
+    if jx == 0.0 && jy == 0.0 {
+        return Camera.view_projection(cam, aspect)
+    }
+    geom.Mat4.mul(Camera.projection_jitter(cam, aspect, w, h, jx, jy), cam.view())
+}
+
+priv fn sign1(v: f32) -> f32 {
+    if v >= 0.0 { 1.0 } else { -1.0 }
+}
+
+/// Lengyel oblique near-plane clip matrix (v0.19.0): replaces the projection's
+/// third row so the near plane coincides with the world-space plane
+/// `plane = [a, b, c, d]` (`a*x + b*y + c*z + d = 0`). Used by the planar
+/// reflection hook: render the mirrored scene with
+/// `oblique_clip(mirror_proj, glass_plane)` so geometry behind the mirror plane
+/// is clipped away.
+///
+/// `q = inverse(proj) * (sign(a), sign(b), 1, 1)`,
+/// `c = plane * (2 / dot(plane, q))`, and the new third row is `c - row3`.
+/// Returns `proj` unchanged for a singular projection, a non-finite plane, or a
+/// vanishing `dot(plane, q)` (total, no trap). Column-major `geom.Mat4`: row 2
+/// lives at indices `m[2], m[6], m[10], m[14]`.
+pub fn oblique_clip(proj: geom.Mat4, plane: [f32; 4]) -> geom.Mat4 {
+    let fin = plane[0] - plane[0] == 0.0
+    let fin = fin && plane[1] - plane[1] == 0.0
+    let fin = fin && plane[2] - plane[2] == 0.0
+    let fin = fin && plane[3] - plane[3] == 0.0
+    if !fin {
+        return proj
+    }
+    let inv = match geom.Mat4.inverse(proj) {
+        .Some(m) => m
+        .None => return proj
+    }
+    let q = geom.Mat4.transform_homogeneous(inv, [sign1(plane[0]), sign1(plane[1]), 1.0, 1.0])
+    let dot = plane[0] * q[0] + plane[1] * q[1] + plane[2] * q[2] + plane[3] * q[3]
+    if !(dot > 1.0e-12) && !(dot < -1.0e-12) {
+        return proj
+    }
+    let s = 2.0 / dot
+    let out = proj
+    // Metal clip z is in [0, w] (near = 0), so the plane maps to clip z = 0 by
+    // setting row 2 to `c` (the GL variant subtracts row 3 to reach z = -w).
+    out.m[2] = plane[0] * s
+    out.m[6] = plane[1] * s
+    out.m[10] = plane[2] * s
+    out.m[14] = plane[3] * s
+    out
+}
+
 /// Projects a world point to viewport pixels `(x, y)` (top-left origin, y down):
 /// `x = (ndc.x * 0.5 + 0.5) * w`, `y = (0.5 - ndc.y * 0.5) * h`. Returns `.None`
 /// when the point is at or behind the eye (`clip.w <= 0`) or non-finite.

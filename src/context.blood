@@ -105,6 +105,15 @@ pub struct TargetOpts {
     /// Used for the 1x depth pre-pass that gates `MeshOpts.depth_func =
     /// .EqualNoWrite` and for RT/reflection front-most gating.
     pub depth_only: bool
+    /// MRT velocity attachment (v0.19.0; default `false`): allocate a
+    /// single-sample `RG16F` velocity texture as `colorAttachments[1]` (plus a
+    /// 4x MSAA `vel_msaa` resolved into it when `samples = 4`). Velocity
+    /// shaders write the per-vertex screen-space motion (`current minus
+    /// previous` reprojection in UV units) for mesh, instanced-mesh and point
+    /// draws while `GpuContext.set_velocity(..., on = true)` is active; the
+    /// default draw path binds one colour attachment exactly as v0.18.0.
+    /// Memory: `w * h * 4` bytes (`RenderTarget.velocity_bytes`).
+    pub velocity: bool
 }
 
 /// Default target options for `w` x `h`: `format = .Srgba8`, `samples = 1`,
@@ -117,6 +126,7 @@ pub fn TargetOpts.new(w: u64, h: u64) -> TargetOpts {
         samples: TARGET_SAMPLES_1X,
         depth_readable: false,
         depth_only: false,
+        velocity: false,
     }
 }
 
@@ -212,6 +222,9 @@ pub struct RenderTarget {
     /// texture exists, so `readback_rgba8` / `readback_png` / presentation fail
     /// `.UnsupportedFormat`; `readback_depth_f32` works.
     pub depth_only: bool
+    /// True when the target has the v0.19.0 MRT velocity attachment (`RG16F`
+    /// colour attachment 1). See `TargetOpts.velocity`.
+    pub velocity: bool
     priv ctx: GpuContext
     priv id: u64
 }
@@ -241,7 +254,7 @@ pub fn GpuContext.target_with_format(
         .Srgba8 => 0u64
         .Rgba16f => 1u64
     }
-    let rc = GpuMetal.gpu3d_target_new(ctx.handle, w, h, kind, TARGET_SAMPLES_1X, 0u64)
+    let rc = GpuMetal.gpu3d_target_new(ctx.handle, w, h, kind, TARGET_SAMPLES_1X, 0u64, 0u64)
     if rc < 0i64 {
         fail map_error(rc)
     }
@@ -252,6 +265,7 @@ pub fn GpuContext.target_with_format(
         samples: 1u64,
         depth_readable: false,
         depth_only: false,
+        velocity: false,
         ctx: ctx,
         id: rc.to_u64(),
     }
@@ -290,6 +304,9 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
     if opts.depth_only && opts.samples != TARGET_SAMPLES_1X {
         fail .BadInput
     }
+    if opts.depth_only && opts.velocity {
+        fail .BadInput
+    }
     let kind: u64 = 0u64
     if opts.depth_only {
         kind = 2u64
@@ -300,7 +317,8 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
         }
     }
     let dr: u64 = if opts.depth_readable || opts.depth_only { 1u64 } else { 0u64 }
-    let rc = GpuMetal.gpu3d_target_new(ctx.handle, opts.w, opts.h, kind, opts.samples, dr)
+    let vel: u64 = if opts.velocity { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_target_new(ctx.handle, opts.w, opts.h, kind, opts.samples, dr, vel)
     if rc < 0i64 {
         fail map_error(rc)
     }
@@ -311,6 +329,7 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
         samples: opts.samples,
         depth_readable: opts.depth_readable || opts.depth_only,
         depth_only: opts.depth_only,
+        velocity: opts.velocity,
         ctx: ctx,
         id: rc.to_u64(),
     }
@@ -625,5 +644,219 @@ pub fn GpuContext.retire_pending(ctx: GpuContext) -> u64 needs { gpu3d.GpuMetal 
 pub fn GpuContext.retire_drain(ctx: GpuContext) -> u64 needs { gpu3d.GpuMetal } {
     let n = GpuMetal.gpu3d_retire_drain(ctx.handle)
     if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+// --- v0.19.0: velocity MRT / TAA plumbing -------------------------------------
+
+/// Floats in the packed velocity uniform block (`velocity_uniform_floats`,
+/// v0.19.0): 16-float previous un-jittered VP + `wind_prev`, `wind_cur`, jitter
+/// x/y, inverse width/height, a reserved lane and an enabled lane.
+pub const VELOCITY_UNIFORM_FLOATS: u64 = 24
+
+/// Packs the velocity uniform block consumed by the velocity vertex shaders
+/// (v0.19.0). One float array — never a long scalar FFI list (0AA2 finding:
+/// array parameters followed by scalars mis-marshalled trailing arguments).
+///
+/// - floats `0..16`: `vp_prev` (column-major, **un-jittered** previous camera
+///   view-projection; the velocity shaders project the previous world position
+///   with it)
+/// - `16`: `wind_prev` (wind time used for the previous world position, s)
+/// - `17`: `wind_cur` (wind time of the current frame, s)
+/// - `18`, `19`: jitter `jx`, `jy` in pixels (the current VP is jittered by
+///   `Camera.projection_jitter`; the shader subtracts this shift so velocity is
+///   measured at pixel centres)
+/// - `20`, `21`: `1/w`, `1/h`
+/// - `22`: reserved 0
+/// - `23`: enabled 1.0 / 0.0
+pub fn velocity_uniform_floats(
+    vp_prev: geom.Mat4,
+    wind_prev: f32,
+    wind_cur: f32,
+    jx: f32,
+    jy: f32,
+    inv_w: f32,
+    inv_h: f32,
+    on: bool,
+) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(VELOCITY_UNIFORM_FLOATS)
+    for i in 0..16u64 {
+        out.push(vp_prev.m[i])
+    }
+    out.push(wind_prev)
+    out.push(wind_cur)
+    out.push(jx)
+    out.push(jy)
+    out.push(inv_w)
+    out.push(inv_h)
+    out.push(0.0)
+    out.push(if on { 1.0 } else { 0.0 })
+    out
+}
+
+/// Enables/disables the velocity path with a packed uniform block (v0.19.0).
+/// `params` must be `velocity_uniform_floats` (24 floats, all finite) and
+/// `on = true` turns velocity recording on for later draws into targets with
+/// `TargetOpts.velocity = true`. `on = false` takes the exact v0.18.0 draw path
+/// even on a velocity target (the attachment is bound but the plain pipelines
+/// write nothing to it).
+///
+/// Call this once per velocity frame before the draws. Every draw into a
+/// velocity target then uses the velocity PSO variants (mesh, instanced mesh,
+/// points) which write per-vertex screen-space motion to `colorAttachments[1]`.
+/// Skip it (or pass `on = false`) on env-face capture and QA capture frames so
+/// those frames stay byte-identical to v0.18.0.
+///
+/// Fails `.BadInput` for a wrong length or a non-finite entry, `.BadHandle` on
+/// a stale context.
+pub fn GpuContext.set_velocity(ctx: GpuContext, params: [f32], on: bool) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if params.len() != VELOCITY_UNIFORM_FLOATS {
+        fail .BadInput
+    }
+    for i in 0..params.len() {
+        let v = params[i]
+        if v - v != 0.0 {
+            fail .BadInput
+        }
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_velocity(ctx.handle, params, if on { 1u64 } else { 0u64 })
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// True when velocity recording is on (`set_velocity(..., on = true)`).
+pub fn GpuContext.velocity_on(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ctx_velocity_on(ctx.handle) == 1i64
+}
+
+/// Sets the camera sub-pixel jitter in pixels (v0.19.0; default `(0, 0)`), used
+/// by every main mesh/point draw to build its VP through
+/// `Camera.view_projection_jitter`. Jitter `(0, 0)` returns the exact
+/// un-jittered projection, so the default path is byte-identical. Fails
+/// `.BadInput` for NaN/inf.
+pub fn GpuContext.set_jitter(ctx: GpuContext, jx: f32, jy: f32) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if jx - jx != 0.0 || jy - jy != 0.0 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_jitter(ctx.handle, jx, jy)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Current camera jitter in pixels (v0.19.0; `(0, 0)` when unset).
+pub fn GpuContext.jitter(ctx: GpuContext) -> [f32; 2] needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(2u64)
+    out.push(0.0)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_ctx_jitter(ctx.handle, mut out)
+    if rc != 1i64 {
+        return [0.0, 0.0]
+    }
+    [out[0], out[1]]
+}
+
+/// Bytes of the target's velocity attachment (`w * h * 4`, `RG16F`), or 0 when
+/// the target was created without `TargetOpts.velocity`.
+pub fn RenderTarget.velocity_bytes(rt: RenderTarget) -> u64 {
+    if rt.velocity { rt.w * rt.h * 4u64 } else { 0u64 }
+}
+
+/// Reads the velocity attachment as `[u, v]` pairs in UV units (v0.19.0):
+/// `2 * w * h` floats, row-major, `(0, 0)` at the top-left. `u = current_uv.x -
+/// previous_uv.x`, `v = current_uv.y - previous_uv.y` (so
+/// `uv_prev = uv - (u, v)`). Values are the interpolated per-vertex velocity,
+/// decoded from the `RG16F` attachment. Fails `.BadInput` when the target has no
+/// velocity attachment or `out` is too small, `.FrameState` while the target's
+/// frame is open or before its first completed frame.
+pub fn RenderTarget.readback_velocity(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !rt.velocity {
+        fail .BadInput
+    }
+    let out = Vec.with_capacity<f32>(rt.w * rt.h * 2u64)
+    for _ in 0..(rt.w * rt.h * 2u64) {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_target_readback_velocity(rt.ctx.handle, rt.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out
+}
+
+// --- v0.19.0: planar reflection hook ------------------------------------------
+
+/// Planar reflection binding for `GpuContext.set_planar` (v0.19.0): a mirrored
+/// scene render (`tex`, typically a half-res `Rgba16f`/`Srgba8` target produced
+/// by rendering the scene with a mirrored camera and `oblique_clip`) sampled by
+/// screen UV in the lit/glass path with a Fresnel weight.
+///
+/// `vp_mirror` is the mirrored camera's view-projection (the caller renders the
+/// mirror pass with it; gpu3d stores it for inspection and does not re-render).
+/// `tex` must stay alive while bound. `strength` scales the Fresnel-weighted
+/// addition (`>= 0`, finite; recommended 0.5–1.0).
+@derive(Copy)
+pub struct PlanarRefl {
+    /// Mirrored camera view-projection (column-major).
+    pub vp_mirror: geom.Mat4
+    /// Mirrored-scene colour texture sampled by screen UV.
+    pub tex: Texture
+    /// Reflection strength multiplier (`>= 0`).
+    pub strength: f32
+}
+
+/// Binds a planar reflection texture (v0.19.0; default none). Meshes with
+/// `MeshOpts.planar_reflect = true` sample `tex` at the fragment's screen UV,
+/// add `tex.rgb * (0.04 + 0.96 * (1 - N·V)^5) * strength` to the shaded colour.
+/// No mirror pass is encoded by gpu3d: the caller renders the mirrored scene
+/// into `tex` (with `oblique_clip(proj, plane)` as the projection) and binds it
+/// here before the lit draws. Pass `.None` to clear.
+///
+/// Fails `.BadInput` for a non-finite matrix or a NaN/negative strength,
+/// `.BadHandle` for a stale texture/context.
+pub fn GpuContext.set_planar(ctx: GpuContext, planar: Option<PlanarRefl>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let tid = 0u64
+    let strength = 0.0
+    let vp = geom.Mat4.identity()
+    match planar {
+        .Some(p) => {
+            if p.strength - p.strength != 0.0 || p.strength < 0.0 {
+                fail .BadInput
+            }
+            for i in 0..16u64 {
+                let v = p.vp_mirror.m[i]
+                if v - v != 0.0 {
+                    fail .BadInput
+                }
+            }
+            tid = p.tex.id
+            strength = p.strength
+            vp = p.vp_mirror
+        }
+        .None => {}
+    }
+    let params = Vec.with_capacity<f32>(17u64)
+    params.push(strength)
+    for i in 0..16u64 {
+        params.push(vp.m[i])
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_planar(ctx.handle, tid, params)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Clears the planar reflection binding (`set_planar(.None)`).
+pub fn GpuContext.clear_planar(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } {
+    let params = Vec.with_capacity<f32>(17u64)
+    for _ in 0..17u64 {
+        params.push(0.0)
+    }
+    let _ = GpuMetal.gpu3d_ctx_set_planar(ctx.handle, 0u64, params)
+}
+
+/// True when a planar reflection texture is bound (`set_planar(.Some(..))`).
+pub fn GpuContext.planar_on(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ctx_planar_on(ctx.handle) == 1i64
 }
 

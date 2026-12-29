@@ -336,7 +336,7 @@ priv fn b3_wind(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal }
 
 /// Bench 3: half-res AO compute vs full-res contact AO compute at 1280x880.
 priv fn b3_ao(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let opts = TargetOpts { w: B3_W, h: B3_H, format: .Srgba8, samples: TARGET_SAMPLES_1X, depth_readable: true, depth_only: false }
+    let opts = TargetOpts { w: B3_W, h: B3_H, format: .Srgba8, samples: TARGET_SAMPLES_1X, depth_readable: true, depth_only: false, velocity: false }
     let rt = ctx.target_opts(opts)?
     let ground = b3_ground(ctx, 80.0)?
     let box = b3_box(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?

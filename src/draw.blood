@@ -520,6 +520,16 @@ pub struct MeshOpts {
     /// `true`; the lane is `0.0` when the feature is off. Validated finite in
     /// `mat_params_valid`.
     pub pane_sheen_power: f32
+    /// Marks this mesh as a planar-reflection receiver (v0.19.0; default
+    /// `false` = exact v0.18.0 arithmetic). Extra-flag bit **32768**. When
+    /// `true` and `GpuContext.set_planar` has bound a mirrored-scene texture,
+    /// the lit/glass path samples it by screen UV and adds
+    /// `tex.rgb * (0.04 + 0.96 * (1 - N·V)^5) * strength` after the pane-sheen
+    /// term; the strength rides the spare probe-tail lane (`probe_pad0.x`,
+    /// stamped by the bridge from the context — the 192-float uniform block and
+    /// the pure packer are unchanged). No mirror pass is encoded here: the
+    /// caller renders the mirrored scene with `oblique_clip` and binds it.
+    pub planar_reflect: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -639,6 +649,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         pane_sheen: false,
         pane_sheen_strength: 0.0,
         pane_sheen_power: 5.0,
+        planar_reflect: false,
     }
 }
 
@@ -792,7 +803,8 @@ pub fn RenderTarget.draw_points(
     opts: PointOpts,
 ) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
     let aspect = rt.w.to_f32() / rt.h.to_f32()
-    let vp = cam.view_projection(aspect)
+    let jit = rt.ctx.jitter()
+    let vp = cam.view_projection_jitter(aspect, rt.w.to_f32(), rt.h.to_f32(), jit[0], jit[1])
     for i in 0..16u64 {
         let v = opts.model.m[i]
         if v - v != 0.0 {
@@ -874,7 +886,8 @@ priv fn mesh_uniforms_for(
     instanced: bool,
 ) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
     let aspect = rt.w.to_f32() / rt.h.to_f32()
-    let vp = cam.view_projection(aspect)
+    let jit = rt.ctx.jitter()
+    let vp = cam.view_projection_jitter(aspect, rt.w.to_f32(), rt.h.to_f32(), jit[0], jit[1])
     let view = cam.view()
     let normal_mat = match geom.Mat4.normal_matrix(opts.model) {
         .Some(nm) => nm

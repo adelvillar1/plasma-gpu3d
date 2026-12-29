@@ -830,7 +830,7 @@ test "wave12 post look: None byte-identical, Look.wave12 grade differs, shoulder
         let ctx = GpuContext.new()?
         let w = 64u64
         let h = 64u64
-        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
         let out = ctx.target(w, h)?
         let chain = ctx.post_chain()?
         let sh = ctx.custom_shader(w12_msl_grad(), 4u64)?
@@ -896,7 +896,7 @@ test "wave12 SSR: full-res bilateral upsample on/off, ReplaceEnv replaces env re
         let ctx = GpuContext.new()?
         let w = 160u64
         let h = 120u64
-        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let out = ctx.target(w, h)?
         let chain = ctx.post_chain()?
         let sp = ctx.ssr_pass()?

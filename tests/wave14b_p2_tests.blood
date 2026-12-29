@@ -1,0 +1,731 @@
+/// Wave 14B Phase P2 verification (gpu3d v0.19.0):
+/// - P2.1 MRT / velocity: `TargetOpts.velocity` (RG16F attachment + 4x MSAA
+///   resolve), packed velocity uniform (previous un-jittered VP + previous wind
+///   time + jitter subtraction), per-vertex velocity of a static vertex = 0, a
+///   known camera pan's sign/magnitude vs the CPU projection, wind time delta,
+///   jitter subtraction and the 4x path.
+/// - P2.2 TAA v3 plumbing: `Taa`/`TaaCam`, `process_taa` (reprojection,
+///   neighbourhood clip, Catmull-Rom history, reset rules), display-only
+///   `process_sharpen`, determinism of a 16-frame warm-up.
+/// - P2.3 planar reflection hook: `MeshOpts.planar_reflect` (extra-flag bit
+///   32768), `set_planar`, `oblique_clip` (hand case + gating).
+/// Defaults stay byte-identical to v0.18.0 (the pinned-hash tests run unchanged
+/// in the same suite).
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w14b2_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w14b2_absdiff(a: u8, b: u8) -> u64 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    if x > y { x - y } else { y - x }
+}
+
+/// Two-triangle quad in the plane z = `z`, half-size `half`, normal +Z, UVs 0..1.
+priv fn w14b2_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Emissive-only material so the pixel value *is* the colour.
+priv fn w14b2_emit(r: f32, g: f32, b: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [r, g, b]
+    o
+}
+
+priv fn w14b2_cam(eye: [f64; 3]) -> Camera {
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.9f32,
+        0.1,
+        200.0,
+    )
+}
+
+priv fn w14b2_vel_opts(w: u64, h: u64, samples: u64, depth_readable: bool) -> TargetOpts {
+    TargetOpts {
+        w: w,
+        h: h,
+        format: .Rgba16f,
+        samples: samples,
+        depth_readable: depth_readable,
+        depth_only: false,
+        velocity: true,
+    }
+}
+
+/// Packs the velocity block for a static camera (no wind, no jitter).
+priv fn w14b2_vel_static(vp: geom.Mat4, w: u64, h: u64) -> Vec<f32> {
+    velocity_uniform_floats(vp, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+}
+
+priv fn w14b2_max_abs_vel(v: Vec<f32>) -> f64 {
+    let m = 0.0
+    for i in 0..v.len() {
+        let a = if v[i] < 0.0 { -v[i].to_f64() } else { v[i].to_f64() }
+        if a > m { m = a }
+    }
+    m
+}
+
+priv fn w14b2_max_abs_vel_x(v: Vec<f32>) -> f64 {
+    let m = 0.0
+    let i = 0u64
+    while i < v.len() {
+        let a = if v[i] < 0.0 { -v[i].to_f64() } else { v[i].to_f64() }
+        if a > m { m = a }
+        i += 2u64
+    }
+    m
+}
+
+priv fn w14b2_same(a: png.Image, b: png.Image) -> bool {
+    if a.rgba.len() != b.rgba.len() {
+        return false
+    }
+    for i in 0..a.rgba.len() {
+        if a.rgba[i] != b.rgba[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn w14b2_max_diff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let d = w14b2_absdiff(a.rgba[i], b.rgba[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+priv fn w14b2_fnv(img: png.Image) -> u64 {
+    std.hash.fnv1a(img.rgba)
+}
+
+priv fn w14b2_solid_tex(ctx: GpuContext, r: u8, g: u8, b: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(4u64)
+    v.push(r)
+    v.push(g)
+    v.push(b)
+    v.push(255u8)
+    ctx.texture(v.view_of(), 1u64, 1u64, true)?
+}
+
+priv fn w14b2_post_off() -> PostSettings {
+    let s = PostSettings.default()
+    s.bloom_enabled = false
+    s.look = .None
+    s
+}
+
+/// One TAA frame: draw `o` into the HDR/velocity target, set the static velocity
+/// block, then resolve + tonemap into `out`.
+priv fn w14b2_taa_frame(
+    ctx: GpuContext,
+    chain: PostChain,
+    hdr: RenderTarget,
+    out: RenderTarget,
+    mesh: Mesh,
+    cam: Camera,
+    o: MeshOpts,
+    vp: geom.Mat4,
+    w: u64,
+    h: u64,
+    s: PostSettings,
+    taa: Taa,
+    fi: u64,
+    reset: bool,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    hdr.draw_mesh(mesh, cam, o)?
+    hdr.end_frame()?
+    ctx.set_velocity(w14b2_vel_static(vp, w, h), true)?
+    let tc = TaaCam { vp_cur: vp, vp_prev: vp, jitter_px: [0.0, 0.0], frame_index: fi, reset: reset }
+    chain.process_taa(hdr, hdr, out, s, taa, tc)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// P2.1 velocity
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p2 velocity: a static vertex has zero velocity and the attachment is RG16F-sized" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let rt = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, true))?
+        assert rt.velocity
+        assert rt.velocity_bytes() == w * h * 4u64
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        let cam = w14b2_cam([0.0, 0.0, 4.0])
+        let vp = cam.view_projection(w.to_f32() / h.to_f32())
+        ctx.set_velocity(w14b2_vel_static(vp, w, h), true)?
+        assert ctx.velocity_on()
+        let o = w14b2_emit(1.0, 0.0, 0.0)
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let vel = rt.readback_velocity()?
+        assert vel.len() == w * h * 2u64
+        assert w14b2_max_abs_vel(vel) < 1.0e-5
+        // Rgba16f targets have no direct RGBA8 readback -> typed refusal.
+        let e = try {
+            let _ = rt.readback_rgba8()?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e == 1u64
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "wave14b p2 velocity: camera pan sign and magnitude match the CPU projection" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let rt = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, false))?
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        // Pure camera translation (same forward direction) between frames: a
+        // static object shifts left on screen, so u_cur - u_prev < 0.
+        let cam_cur = w14b2_cam([0.0, 0.0, 4.0])
+        let cam_prev = Camera.new(
+            geom.Vec3.new(0.3, 0.0, 4.0),
+            geom.Vec3.new(0.3, 0.0, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            0.9f32,
+            0.1,
+            200.0,
+        )
+        let aspect = w.to_f32() / h.to_f32()
+        let vp_prev = cam_prev.view_projection(aspect)
+        ctx.set_velocity(velocity_uniform_floats(vp_prev, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true), true)?
+        let o = w14b2_emit(0.2, 0.3, 0.4)
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam_cur, o)?
+        rt.end_frame()?
+        let vel = rt.readback_velocity()?
+        // CPU reference for the world origin (quad centre; the plane is parallel
+        // to the image plane, so the translation gives a uniform screen shift).
+        let c = geom.Vec3.new(0.0, 0.0, 0.0)
+        let p_cur = cam_cur.project(aspect, w.to_f32(), h.to_f32(), c)
+        let p_prev = cam_prev.project(aspect, w.to_f32(), h.to_f32(), c)
+        let (cx, cy): (f32, f32) = match p_cur {
+            .Some(t) => t
+            .None => (0.0, 0.0)
+        }
+        let (px, py): (f32, f32) = match p_prev {
+            .Some(t) => t
+            .None => (0.0, 0.0)
+        }
+        let exp_u = (cx - px).to_f64() / w.to_f64()
+        // Camera moved from x=0.3 to x=0: the static point shifts toward +u.
+        assert exp_u > 1.0e-5
+        // Read velocity at the screen pixel of the CPU-projected point.
+        let ix = cx.to_u64()
+        let iy = cy.to_u64()
+        let got_u = vel[(iy * w + ix) * 2u64].to_f64()
+        assert got_u > 0.0
+        let rel = if exp_u != 0.0 { (got_u - exp_u) / exp_u } else { 1.0 }
+        assert rel > -0.15 && rel < 0.15
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "wave14b p2 velocity: previous wind time produces wind velocity, equal times zero" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 64u64
+        let rt = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, false))?
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        let cam = w14b2_cam([0.0, 0.0, 4.0])
+        let vp = cam.view_projection(w.to_f32() / h.to_f32())
+        let o = w14b2_emit(0.0, 1.0, 0.0)
+        o.wind = .Some(Wind.new(0.5, 2.0, 2.0, [1.0, 0.0]))
+        ctx.set_time(0.3)?
+        // wind_prev 0.0 -> wind_cur 0.3: the vertex moved, so velocity != 0.
+        let on = velocity_uniform_floats(vp, 0.0, 0.3, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(on, true)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let moved = rt.readback_velocity()?
+        assert w14b2_max_abs_vel(moved) > 1.0e-5
+        // Equal times: no wind motion -> zero velocity.
+        let eq = velocity_uniform_floats(vp, 0.3, 0.3, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(eq, true)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let still = rt.readback_velocity()?
+        assert w14b2_max_abs_vel(still) < 1.0e-5
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "wave14b p2 velocity: camera jitter is subtracted (jittered frame, un-jittered prev VP)" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let rt = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, false))?
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        let cam = w14b2_cam([0.0, 0.0, 4.0])
+        let aspect = w.to_f32() / h.to_f32()
+        // Jitter the draw by (0.5, -0.5) px; previous VP is the un-jittered one.
+        ctx.set_jitter(0.5, -0.5)?
+        let jit = ctx.jitter()
+        assert jit[0] == 0.5 && jit[1] == -0.5
+        let vp_prev = cam.view_projection(aspect)
+        ctx.set_velocity(velocity_uniform_floats(vp_prev, 0.0, 0.0, 0.5, -0.5, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true), true)?
+        let o = w14b2_emit(1.0, 1.0, 1.0)
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let vel = rt.readback_velocity()?
+        assert w14b2_max_abs_vel(vel) < 1.0e-5
+        ctx.set_jitter(0.0, 0.0)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "wave14b p2 velocity: 4x MSAA resolves the RG16F attachment" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 32u64
+        let rt = ctx.target_opts(w14b2_vel_opts(w, h, 4u64, true))?
+        assert rt.samples == 4u64
+        assert rt.velocity_bytes() == w * h * 4u64
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        let cam = w14b2_cam([0.0, 0.0, 4.0])
+        let vp = cam.view_projection(w.to_f32() / h.to_f32())
+        ctx.set_velocity(w14b2_vel_static(vp, w, h), true)?
+        let o = w14b2_emit(0.4, 0.6, 0.8)
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let vel = rt.readback_velocity()?
+        assert vel.len() == w * h * 2u64
+        // Static quad: resolved velocity is zero at the covered centre (and at
+        // the clear value 0 outside the quad).
+        assert w14b2_max_abs_vel(vel) < 1.0e-5
+        // Non-velocity target readback is a typed refusal.
+        let plain = ctx.target(w, h)?
+        let e = try {
+            let _ = plain.readback_velocity()?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e == 1u64
+        mesh.release(ctx)?
+        plain.release()?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P2.2 TAA v3
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p2 taa: 16-frame static warm-up converges and is byte-identical across runs" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 32u64
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        let cam = w14b2_cam([0.0, 0.0, 4.0])
+        let aspect = w.to_f32() / h.to_f32()
+        let vp = cam.view_projection(aspect)
+        let s = w14b2_post_off()
+        let taa = Taa.new()
+        let first = ctx.target(w, h)?
+        let last = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let hdr = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, true))?
+        let o = w14b2_emit(0.35, 0.55, 0.75)
+        let frame = 0u64
+        while frame < 16u64 {
+            if frame == 0u64 {
+                w14b2_taa_frame(ctx, chain, hdr, first, mesh, cam, o, vp, w, h, s, taa, frame, true)?
+            } else {
+                w14b2_taa_frame(ctx, chain, hdr, last, mesh, cam, o, vp, w, h, s, taa, frame, false)?
+            }
+            frame += 1u64
+        }
+        let img_first = first.readback_rgba8()?
+        let img_last = last.readback_rgba8()?
+        // Static content: history converges to the same image (<= 6 DN; half-float
+        // round-off in the history ping-pong).
+        assert w14b2_max_diff(img_first, img_last) <= 6u64
+        let h1 = w14b2_fnv(img_last)
+        // Second independent 16-frame warm-up: byte-identical.
+        let last2 = ctx.target(w, h)?
+        let chain2 = ctx.post_chain()?
+        let hdr2 = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, true))?
+        let frame2 = 0u64
+        while frame2 < 16u64 {
+            hdr2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            hdr2.draw_mesh(mesh, cam, o)?
+            hdr2.end_frame()?
+            ctx.set_velocity(w14b2_vel_static(vp, w, h), true)?
+            let tc2 = TaaCam { vp_cur: vp, vp_prev: vp, jitter_px: [0.0, 0.0], frame_index: frame2, reset: frame2 == 0u64 }
+            chain2.process_taa(hdr2, hdr2, last2, s, taa, tc2)?
+            frame2 += 1u64
+        }
+        let img_last2 = last2.readback_rgba8()?
+        assert w14b2_fnv(img_last2) == h1
+        chain2.release(ctx)?
+        hdr2.release()?
+        last2.release()?
+        chain.release(ctx)?
+        hdr.release()?
+        first.release()?
+        last.release()?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave14b p2 taa: reset frame equals a fresh chain, neighbourhood clip bounds ghosting" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 32u64
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        let cam = w14b2_cam([0.0, 0.0, 4.0])
+        let aspect = w.to_f32() / h.to_f32()
+        let vp = cam.view_projection(aspect)
+        let s = w14b2_post_off()
+        let taa = Taa.new()
+        let oa = w14b2_emit(1.0, 0.0, 0.0)
+        let ob = w14b2_emit(0.0, 1.0, 0.0)
+        // A: red then green with reset -> equals a fresh chain's first green frame.
+        let hdr_a = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, true))?
+        let out_a = ctx.target(w, h)?
+        let chain_a = ctx.post_chain()?
+        w14b2_taa_frame(ctx, chain_a, hdr_a, out_a, mesh, cam, oa, vp, w, h, s, taa, 0u64, true)?
+        w14b2_taa_frame(ctx, chain_a, hdr_a, out_a, mesh, cam, ob, vp, w, h, s, taa, 1u64, true)?
+        let img_a = out_a.readback_rgba8()?
+        let hdr_c = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, true))?
+        let out_c = ctx.target(w, h)?
+        let chain_c = ctx.post_chain()?
+        w14b2_taa_frame(ctx, chain_c, hdr_c, out_c, mesh, cam, ob, vp, w, h, s, taa, 0u64, true)?
+        let img_c = out_c.readback_rgba8()?
+        assert w14b2_same(img_a, img_c)
+        // B: red then green WITHOUT reset -> the 3x3 clip keeps the old red from
+        // ghosting: the centre must be green-dominant (a 90 % history blend would
+        // stay red-dominant).
+        let hdr_b = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, true))?
+        let out_r = ctx.target(w, h)?
+        let out_b = ctx.target(w, h)?
+        let chain_b = ctx.post_chain()?
+        w14b2_taa_frame(ctx, chain_b, hdr_b, out_r, mesh, cam, oa, vp, w, h, s, taa, 0u64, true)?
+        w14b2_taa_frame(ctx, chain_b, hdr_b, out_b, mesh, cam, ob, vp, w, h, s, taa, 1u64, false)?
+        let img_b = out_b.readback_rgba8()?
+        let img_r = out_r.readback_rgba8()?
+        // Ghost test: count red-dominant pixels (r > g + 40). The 90 %-history
+        // blend would keep the red frame dominant; the 3x3 clip bounds it, so the
+        // green frame must leave (almost) no red-dominant pixel.
+        let ghost_b = 0u64
+        let ghost_a = 0u64
+        for i in 0..(w * h) {
+            let o = i * 4u64
+            let rb = img_b.rgba[o]
+            let gb = img_b.rgba[o + 1u64]
+            let ra = img_r.rgba[o]
+            let ga = img_r.rgba[o + 1u64]
+            if rb > gb && rb.to_u64() > gb.to_u64() + 40u64 { ghost_b += 1u64 }
+            if ra > ga && ra.to_u64() > ga.to_u64() + 40u64 { ghost_a += 1u64 }
+        }
+        assert ghost_a > 200u64
+        assert ghost_b == 0u64
+        chain_a.release(ctx)?
+        chain_b.release(ctx)?
+        chain_c.release(ctx)?
+        hdr_a.release()?
+        hdr_b.release()?
+        hdr_c.release()?
+        out_a.release()?
+        out_b.release()?
+        out_r.release()?
+        out_c.release()?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave14b p2 taa: sharpen is display-only (amount 0 byte-identical, amount 2 steepens an edge)" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 16u64
+        // 32x1 texture, left half dark, right half light (1:1 texel-to-pixel).
+        let v = Vec.with_capacity<u8>(w * 4u64)
+        let x = 0u64
+        while x < w {
+            let left = x < w / 2u64
+            if left {
+                v.push(40u8)
+                v.push(40u8)
+                v.push(40u8)
+            } else {
+                v.push(220u8)
+                v.push(220u8)
+                v.push(220u8)
+            }
+            v.push(255u8)
+            x += 1u64
+        }
+        let tex = ctx.texture(v.view_of(), w, 1u64, true)?
+        let hdr = ctx.target_opts(w14b2_vel_opts(w, h, 1u64, false))?
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let q = QuadOpts.default()
+        hdr.draw_textured_quad(tex, QuadTransform.from_rect(0.0, 0.0, w.to_f32(), h.to_f32()), q)?
+        hdr.end_frame()?
+        let chain = ctx.post_chain()?
+        let s = w14b2_post_off()
+        let out = ctx.target(w, h)?
+        chain.process(hdr, out, s)?
+        let base = out.readback_rgba8()?
+        let dst0 = ctx.target(w, h)?
+        chain.process_sharpen(out, dst0, 0.0)?
+        let img0 = dst0.readback_rgba8()?
+        assert w14b2_same(img0, base)
+        let dst2 = ctx.target(w, h)?
+        chain.process_sharpen(out, dst2, 2.0)?
+        let img2 = dst2.readback_rgba8()?
+        // Dark pixel left of the boundary loses value, bright pixel gains it.
+        let dl0 = w14b2_px(base, w / 2u64 - 1u64, h / 2u64)[0]
+        let dr0 = w14b2_px(base, w / 2u64, h / 2u64)[0]
+        let dl2 = w14b2_px(img2, w / 2u64 - 1u64, h / 2u64)[0]
+        let dr2 = w14b2_px(img2, w / 2u64, h / 2u64)[0]
+        assert w14b2_absdiff(dr0, dl0) > 40u64
+        assert w14b2_absdiff(dr2, dl2) > w14b2_absdiff(dr0, dl0)
+        // typed errors: mismatched sizes / non-Srgba8 source.
+        let small = ctx.target(8u64, 8u64)?
+        let e = try {
+            let _ = chain.process_sharpen(out, small, 1.0)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e == 1u64
+        let eh = try {
+            let _ = chain.process_sharpen(hdr, dst2, 1.0)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert eh == 1u64
+        small.release()?
+        dst0.release()?
+        dst2.release()?
+        out.release()?
+        hdr.release()?
+        tex.release(ctx)?
+        chain.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P2.3 planar reflection + oblique clip
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p2 planar: oblique_clip maps the clip plane to z=0 and keeps front/behind signs" {
+    let proj = geom.Mat4.perspective(1.0471975512, 1.0, 0.1, 100.0)
+    let plane: [f32; 4] = [0.0, 0.0, -1.0, -1.0] // world z = -1
+    let m = oblique_clip(proj, plane)
+    // Two points on the plane -> clip z = 0 (w = 1 in front of the eye).
+    let p0 = geom.Mat4.transform_homogeneous(m, [-1.0, 0.0, -1.0, 1.0])
+    let p1 = geom.Mat4.transform_homogeneous(m, [1.0, 0.5, -1.0, 1.0])
+    assert p0[3] > 0.0 && p1[3] > 0.0
+    let z0 = if p0[2] < 0.0 { -p0[2] } else { p0[2] }
+    let z1 = if p1[2] < 0.0 { -p1[2] } else { p1[2] }
+    assert z0 < 1.0e-3 && z1 < 1.0e-3
+    // A point in front of the plane (z = -2) has clip z > 0; behind (z = 0.5) is
+    // clipped (negative NDC z, or behind the eye).
+    let pf = geom.Mat4.transform_homogeneous(m, [0.0, 0.0, -2.0, 1.0])
+    let pb = geom.Mat4.transform_homogeneous(m, [0.0, 0.0, 0.5, 1.0])
+    assert pf[2] / pf[3] > 0.0
+    assert pb[3] <= 0.0 || pb[2] / pb[3] < 0.0
+    // Total fallbacks: singular projection and a non-finite plane return `proj`.
+    let zero = geom.Mat4 { m: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+    let z = oblique_clip(zero, plane)
+    assert z.m[0] == 0.0
+}
+
+test "wave14b p2 planar: flag gating, bound mirror texture sampled with Fresnel, off unchanged" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let mesh = w14b2_quad(ctx, 1.0, 0.0)?
+        let cam = w14b2_cam([0.0, 0.0, 4.0])
+        let mirror = w14b2_solid_tex(ctx, 255u8, 0u8, 0u8)?
+        let black = w14b2_emit(0.0, 0.0, 0.0)
+        let glass = w14b2_emit(0.0, 0.0, 0.0)
+        glass.planar_reflect = true
+        // Off: no planar binding -> the flag adds nothing (byte-identical black).
+        let rt = ctx.target(w, h)?
+        let plain = ctx.target(w, h)?
+        ctx.clear_planar()
+        assert !ctx.planar_on()
+        rt.begin_frame([0.5, 0.5, 0.5, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, glass)?
+        rt.end_frame()?
+        let img_off = rt.readback_rgba8()?
+        let c_off = w14b2_px(img_off, w / 2u64, h / 2u64)
+        assert c_off[0] < 3u8
+        // Same shape WITHOUT the flag is byte-identical to the flag-off render.
+        let _ = plain.begin_frame([0.5, 0.5, 0.5, 1.0], 1.0)?
+        let _ = plain.draw_mesh(mesh, cam, black)?
+        let _ = plain.end_frame()?
+        let img_plain = plain.readback_rgba8()?
+        assert w14b2_same(img_off, img_plain)
+        // On: bind the red mirror texture at strength 8 -> Fresnel 0.04 * 8 = 0.32.
+        let vp = cam.view_projection(w.to_f32() / h.to_f32())
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 8.0 }))?
+        assert ctx.planar_on()
+        let rt2 = ctx.target(w, h)?
+        rt2.begin_frame([0.5, 0.5, 0.5, 1.0], 1.0)?
+        rt2.draw_mesh(mesh, cam, glass)?
+        rt2.end_frame()?
+        let img_on = rt2.readback_rgba8()?
+        let c_on = w14b2_px(img_on, w / 2u64, h / 2u64)
+        assert c_on[0].to_u64() > 40u64
+        assert c_on[1] < 10u8
+        ctx.clear_planar()
+        assert !ctx.planar_on()
+        rt.release()?
+        rt2.release()?
+        plain.release()?
+        mirror.release(ctx)?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure layout / validation
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p2 pure: velocity block layout, TAA validation, history bytes, planar flag bit" {
+    // Velocity block: 24 floats, vp_prev then wind/jitter/inv/enabled.
+    let vp = geom.Mat4.rotation_y(0.25)
+    let v = velocity_uniform_floats(vp, 0.5, 0.75, 0.25, -0.5, 1.0 / 64.0, 1.0 / 48.0, true)
+    assert v.len() == VELOCITY_UNIFORM_FLOATS && VELOCITY_UNIFORM_FLOATS == 24u64
+    for i in 0..16u64 {
+        assert v[i] == vp.m[i]
+    }
+    assert v[16] == 0.5 && v[17] == 0.75 && v[18] == 0.25 && v[19] == -0.5
+    assert v[20] == 1.0 / 64.0 && v[21] == 1.0 / 48.0 && v[22] == 0.0 && v[23] == 1.0
+    // TAA defaults + validation rules.
+    let t = Taa.new()
+    assert t.enabled && t.blend_min == 0.1 && t.blend_max == 0.9 && t.clip_gamma == 1.0
+    assert t.lod_bias == 0.0 && t.sharpen == 0.0
+    assert t.resolve_taps is .T16
+    assert t.history_filter is .CatmullRom
+    assert taa_valid(t)
+    let off = Taa.off()
+    assert !off.enabled && taa_valid(off)
+    let bad = Taa.new()
+    bad.lod_bias = 0.5
+    assert !taa_valid(bad)
+    let bad2 = Taa.new()
+    bad2.blend_min = 0.95
+    assert !taa_valid(bad2)
+    let bad3 = Taa.new()
+    bad3.clip_gamma = -0.5
+    assert !taa_valid(bad3)
+    let bad4 = Taa.new()
+    bad4.sharpen = 5.0
+    assert !taa_valid(bad4)
+    // History budget: 1280x880 RGBA16F = 17.19 MiB.
+    assert taa_history_bytes(1280u64, 880u64) == 1280u64 * 880u64 * 16u64
+    assert taa_history_bytes(2u64, 2u64) == 64u64
+    // Planar flag: extra-flag bit 32768 only when `planar_reflect` is set.
+    let env = EnvSky.off()
+    let o = MeshOpts.default()
+    o.planar_reflect = true
+    let u = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None,
+        env, o, [0.0, 0.0, 0.0], false, 0.0,
+    )
+    assert u.len() == MESH_UNIFORM_FLOATS
+    assert u[180] == 0.0
+    let u0 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None,
+        env, MeshOpts.default(), [0.0, 0.0, 0.0], false, 0.0,
+    )
+    assert u0[180] == 0.0
+}

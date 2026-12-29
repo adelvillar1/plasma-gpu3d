@@ -330,7 +330,7 @@ test "wave11 SSR scene-post: quality vs env, steps 12/24/48 GPU ms, off byte-ide
         let ctx = GpuContext.new()?
         let w = 1280u64
         let h = 880u64
-        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 4u64, depth_readable: true, depth_only: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 4u64, depth_readable: true, depth_only: false, velocity: false })?
         let hdr = hdr
         let out = ctx.target(w, h)?
         let chain = ctx.post_chain()?
@@ -969,7 +969,7 @@ test "wave11 foliage transmission + wind flutter/normals: A/B ratio, determinism
         let shadow_follow_diff = w11_max_diff(sh_att, sh_det)
         rt.set_shadow(.None)?
         // AO depth pre-pass follows flutter
-        let rtd = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rtd = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let dopt = osway.clone()
         ctx.set_time(0.0)?
         rtd.begin_frame(clear, 1.0)?
@@ -1133,7 +1133,7 @@ test "wave11 shadow cutout LOD clamp: dapple variance under crowns with/without 
         let ctx = GpuContext.new()?
         let w = 1280u64
         let h = 880u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let clear: [f32; 4] = [0.05, 0.06, 0.08, 1.0]
         let ground = w11_ground(ctx, 200.0)?
         let crown = w11_crown(ctx, 90u64)?
@@ -1310,8 +1310,8 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
         let ctx = GpuContext.new()?
         let rt16 = ctx.target(16u64, 16u64)?
         let rt32 = ctx.target(32u64, 32u64)?
-        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false })?
-        let hdr_nd = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let hdr_nd = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
         let wall = w11_wall(ctx, 1.0, 1.0)?
         let cam = w11_cam([0.0, 0.5, 3.0], [0.0, 0.5, 0.0], 0.9)
         let b = instance_batch_new()
@@ -1490,7 +1490,7 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
         assert rfmt3 == 1u64
         chain.process_ssr(hdr, rt16, settings, sp)?
         // SSR pass of one size used on a different-size hdr -> BadInput
-        let hdr32 = ctx.target_opts(TargetOpts { w: 32u64, h: 32u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false })?
+        let hdr32 = ctx.target_opts(TargetOpts { w: 32u64, h: 32u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let rt32b = ctx.target(32u64, 32u64)?
         hdr32.begin_frame([0.03, 0.04, 0.06, 1.0], 1.0)?
         hdr32.draw_mesh(wall, cam, MeshOpts.default())?

@@ -293,7 +293,7 @@ test "flat open ground AO is ~1 on every pixel" {
         let ctx = GpuContext.new()?
         let w = 160u64
         let h = 120u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 100.0, 100.0, 100.0, 0.1, 0.1, 0.1)?
         // Looking straight down at flat ground (no occluders in view).
@@ -349,7 +349,7 @@ test "AO darkens the wall-ground crease at contact and returns to 1 beyond the r
         let ctx = GpuContext.new()?
         let w = 320u64
         let h = 240u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
         let cam = ao_crease_cam()
@@ -397,7 +397,7 @@ test "AO scales ambient and hemisphere only; sun and emissive are unchanged" {
         let ctx = GpuContext.new()?
         let w = 240u64
         let h = 180u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
         let cam = ao_crease_cam()
@@ -482,8 +482,8 @@ test "MeshOpts.ao false and AO-disabled targets are byte-identical to v0.7 outpu
         let ctx = GpuContext.new()?
         let w = 200u64
         let h = 150u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
-        let rt_plain = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let rt_plain = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
         let cam = ao_crease_cam()
@@ -552,8 +552,8 @@ test "depth pre-pass writes no colour and resolves occluders nearest-first" {
         let ctx = GpuContext.new()?
         let w = 200u64
         let h = 150u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
-        let rt_clear = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let rt_clear = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
         let cam = ao_crease_cam()
@@ -577,7 +577,7 @@ test "depth pre-pass writes no colour and resolves occluders nearest-first" {
         assert dmid > 0.0 && dmid < 0.999
         // Order independence: ground→box and box→ground give the same depth
         // (less_equal + write keeps the nearest occluder) and identical AO.
-        let rt_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt.draw_mesh_depth(ground, cam, mo)?
         rt.draw_mesh_depth(box, cam, mo)?
@@ -603,7 +603,7 @@ test "depth pre-pass writes no colour and resolves occluders nearest-first" {
         let img_b = rt_b.readback_rgba8()?
         assert ao_same(img_a, img_b)
         // depth_test = false writes no depth: AO sees background everywhere → AO 1.
-        let rt_c = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt_c = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let offo = MeshOpts.default()
         offo.depth_test = false
         rt_c.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
@@ -634,7 +634,7 @@ test "AO radius, samples, edge guard and strength parameters behave monotonicall
         let ctx = GpuContext.new()?
         let w = 200u64
         let h = 150u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
         let cam = ao_crease_cam()
@@ -728,7 +728,7 @@ test "AO stays finite across depth discontinuities and leaves background pixels 
         let ctx = GpuContext.new()?
         let w = 240u64
         let h = 180u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
         // Thin 10 cm pole (17-20 px wide at this distance) in front of the box.
@@ -802,8 +802,8 @@ test "AO is deterministic across recomputes and fresh passes" {
         let ctx = GpuContext.new()?
         let w = 200u64
         let h = 150u64
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
-        let rt2 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let rt2 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
         let cam = ao_crease_cam()
@@ -847,7 +847,7 @@ test "AO errors are typed: missing depth, no scene, invalid settings, stale hand
         let cam = ao_crease_cam()
         let ground = ao_ground_mesh(ctx)?
         let box = ao_box_mesh(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
-        let good = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let good = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let bad_depth = ctx.target(64u64, 64u64)?
         let pass = ctx.ao_pass()?
         let ao = Ao.new()
@@ -1035,7 +1035,7 @@ test "AO errors are typed: missing depth, no scene, invalid settings, stale hand
             _ => ?
         }
         assert stale_t == 1u64
-        let rt_ok = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt_ok = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         rt_ok.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt_ok.end_frame()?
         pass.release(ctx)?
@@ -1095,7 +1095,7 @@ test "AO works on a 4x MSAA Rgba16f HDR target through PostChain" {
         let ctx = GpuContext.new()?
         let w = 240u64
         let h = 180u64
-        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: false, velocity: false })?
         let out = ctx.target(w, h)?
         let out_plain = ctx.target(w, h)?
         let chain = ctx.post_chain()?

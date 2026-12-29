@@ -27,7 +27,15 @@ helpers 280 -> 560 m; v0.18.0: 1× depth-only target + working
 `DepthFunc.EqualNoWrite` front-most gate, ray-hit material sampling
 (`RtMaterial`/`UvMap`, material-array texels, `rt_scene_hits` + `rt_trace`,
 shadow/probe/roughness-cone shading), deferred release queue
-(`retire_*`), linear-HDR `process_downsample` Box2x2/Lanczos2 for SSAA), instanced
+(`retire_*`), linear-HDR `process_downsample` Box2x2/Lanczos2 for SSAA);
+v0.19.0: opt-in MRT **velocity** (`TargetOpts.velocity`, RG16F attachment,
+per-vertex previous-VP/previous-wind velocity, jitter subtraction, 4× MSAA
+resolve, packed uniform block), **TAA v3 plumbing** (`Taa`/`TaaCam`,
+`PostChain.process_taa` with velocity reprojection + depth sky fallback,
+neighbourhood clip, Catmull-Rom history, reset rules; display-only
+`process_sharpen`), and the **planar reflection hook**
+(`MeshOpts.planar_reflect` extra-flag bit 32768, `GpuContext.set_planar`,
+`oblique_clip` Lengyel near-plane), instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -37,10 +45,50 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.18.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.19.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.19.0 adds the **Wave 14B Phase P2 plumbing** (MRT velocity, TAA v3,
+planar-reflection hook); every default path is byte-identical to v0.18.0 (all
+150 prior tests unchanged and all pinned hashes pass):
+- **Velocity MRT (P2.1).** `TargetOpts.velocity: bool` allocates a
+  single-sample **`RG16F`** texture as `colorAttachments[1]` (+ a 4× MSAA
+  `vel_msaa` resolved into it when `samples = 4`; `velocity_bytes() == w*h*4`).
+  `ctx.set_velocity(params, on)` takes the **packed 24-float block**
+  (`velocity_uniform_floats`: previous **un-jittered** VP, previous/current wind
+  time, jitter px, `1/w`, `1/h`, enabled) — one float array, never a long scalar
+  FFI list (0AA2 finding 1). Mesh, instanced-mesh and point vertex shaders write
+  `[[color(1)]]` velocity in UV units: current clip is the jittered
+  `u.view_proj` with the jitter **subtracted** (`clip.x -= 2·jx/w·clip.w`,
+  `clip.y += 2·jy/h·clip.w`), previous clip projects the previous world position
+  (wind evaluated at `wind_prev`) with the un-jittered previous VP. The off path
+  binds one colour attachment exactly as v0.18.0.
+- **TAA v3 (P2.2).** `Taa { blend_min, blend_max, clip_gamma, history_filter,
+  lod_bias, resolve_taps, sharpen, enabled }`, `TaaCam { vp_cur, vp_prev,
+  jitter_px, frame_index, reset }`, `PostChain.process_taa(hdr, vel, out,
+  settings, taa, cam)`: velocity reprojection (`uv_prev = uv - velocity`), depth
+  fallback for sky through `inverse(vp_cur)` when the target is
+  `depth_readable`, 3×3 min/max + `mean ± γ·σ` neighbourhood clip, Catmull-Rom
+  (16-tap) or nearest history reconstruction (5-tap cross for `T5`), `cur_w =
+  clamp(1 - blend_max, blend_min, 1)`, reset on `reset` / `frame_index == 0` /
+  no valid history, then the normal ACES chain from the resolved history.
+  `PostChain.process_sharpen(src, dst, amount)` is a **display-only** 5-tap
+  unsharp (never fed back into history — 0AA2 finding 3); `amount = 0` is
+  byte-identical.
+- **Planar reflection hook (P2.3).** `MeshOpts.planar_reflect` (**extra-flag bit
+  32768**) + `GpuContext.set_planar(.Some(PlanarRefl { vp_mirror, tex,
+  strength }))`: the lit/glass path samples the bound mirrored-scene texture at
+  the fragment's screen UV and adds `tex.rgb * (0.04 + 0.96·(1 - N·V)^5) *
+  strength` (strength stamped into the spare `probe_pad0.x` lane). `oblique_clip(proj, plane)`
+  builds the Lengyel oblique near-plane matrix for the mirror pass (Metal clip
+  z in `[0, w]`: row 2 = `c`). Default off is byte-identical.
+- `Camera.projection_jitter` / `view_projection_jitter` apply the sub-pixel TAA
+  jitter to every main mesh/point draw (jitter `(0, 0)` returns the exact
+  un-jittered projection).
+- 11 new tests in `tests/wave14b_p2_tests.blood` (161 total), `bench_v18`
+  scenes `--aa off|taa|ssaa --rt off --planar off`; KI-83..86.
 
 v0.18.0 adds the **Wave 14B Phase P1 engine plumbing**; every default path is
 byte-identical to v0.17.0 (all 144 prior tests unchanged and all pinned hashes
@@ -837,7 +885,7 @@ objects.
 | `GpuContext.drop(mut ctx: GpuContext)` | Release the context and all objects still in it. |
 | `GpuContext.target(ctx, w: u64, h: u64) -> RenderTarget fails { GpuError }` | `RGBA8Unorm_sRGB` colour target + `Depth32Float` depth. `.BadInput` for zero size, `.TooLarge { w, h }` past limits. |
 | `GpuContext.target_with_format(ctx, w, h, format: TargetFormat) -> RenderTarget fails { GpuError }` | Same with `TargetFormat.Srgba8` or `TargetFormat.Rgba16f` (linear half-float HDR scene target for `PostChain`). |
-| `TargetOpts { w, h, format, samples, depth_readable, depth_only }` (`@derive(Copy)`), `TargetOpts.new(w, h)` (v0.7.0; `depth_only` v0.18.0) | Target creation options: `TargetOpts.new(w, h)` = `Srgba8`, `samples` 1 (`TARGET_SAMPLES_1X`), `depth_readable` false, `depth_only` false. `depth_only = true` allocates a 1× `Depth32Float` with **no colour texture** (see `GpuContext.depth_target`). `samples` accepts `1` or `4` (`TARGET_SAMPLES_4X`); `depth_readable` enables depth sampling/readback. |
+| `TargetOpts { w, h, format, samples, depth_readable, depth_only, velocity }` (`@derive(Copy)`), `TargetOpts.new(w, h)` (v0.7.0; `depth_only` v0.18.0; `velocity` v0.19.0) | Target creation options: `TargetOpts.new(w, h)` = `Srgba8`, `samples` 1 (`TARGET_SAMPLES_1X`), `depth_readable` false, `depth_only` false, `velocity` false. `depth_only = true` allocates a 1× `Depth32Float` with **no colour texture** (see `GpuContext.depth_target`). `velocity = true` adds the `RG16F` MRT attachment (`RenderTarget.velocity_bytes() == w*h*4`; `depth_only` + `velocity` is `.BadInput`). `samples` accepts `1` or `4` (`TARGET_SAMPLES_4X`); `depth_readable` enables depth sampling/readback. |
 | `GpuContext.target_opts(ctx, opts: TargetOpts) -> RenderTarget fails { GpuError }` (v0.7.0) | Creates a target from `TargetOpts`: 4× MSAA (Rgba16f only) renders into multisample colour + `Depth32Float` and resolves into single-sample textures (colour always; depth when `depth_readable`); `depth_readable` sets `Depth32Float` ShaderRead and `Store` at 1×. Fails `.BadInput` (zero size, sample count not 1/4), `.UnsupportedFormat` (4× on `Srgba8` or no 4× support), `.TooLarge { w, h }`. `RenderTarget` exposes `samples: u64` and `depth_readable: bool`. |
 | `RenderTarget.readback_depth_f32(rt) -> Vec<f32> fails { GpuError }` (v0.7.0) | Reads `w * h` f32 NDC depths (0 near .. 1 far, row-major top-to-bottom) from a target created with `depth_readable = true` (4× reads the resolved depth). `.UnsupportedFormat` when depth is not readable, `.FrameState` while open / before the first frame. |
 | `RenderTarget.release(rt) fails { GpuError }` | Free the target textures (fails `.FrameState` while a frame is open, `.BadHandle` on double release). |
@@ -1231,6 +1279,9 @@ chain.release(ctx)?; out.release()?; hdr.release()?;
 | `PostChain.process_ssr(chain, hdr: RenderTarget, out: RenderTarget, settings: PostSettings, ssr: SsrPass) fails { GpuError }` (v0.14.0) | Same chain with the `SsrPass.compute` blurred reflection delta added to the scene colour inside the composite before bloom/exposure/ACES (`texture(6)`, enabled by composite `u[6]`; composite alpha clamped to 1 first). Requires `ssr` computed on the same `hdr` (matching size, completed frame; `.BadInput`/`.FrameState` otherwise); `.UnsupportedFormat` when `hdr` is `Srgba8` or `out` is `Rgba16f`; `.BadInput` on size mismatch or pass/size mismatch; `.BadHandle` for stale handles. With no SSR result the image equals `PostChain.process` byte for byte (max diff 0). |
 | `PostChain.release(chain, ctx: GpuContext) fails { GpuError }` | Free the pyramid textures (`.BadHandle` on double release / foreign handle). |
 | `Downsampler { Box2x2, Lanczos2 }`, `PostChain.process_downsample(chain, src, dst, d) fails { GpuError }` (v0.18.0), `lanczos2_weight(t)` | Linear-HDR downsample for SSAA: render the scene into an `Rgba16f` target at 2× the display pixel size (`samples = 1`), downsample to 1×, then bloom/tonemap at 1× (`chain.process(downsampled, out, …)`). `src` must be `Rgba16f` (1× or 4× resolved) with a completed frame; `dst` is `Rgba16f` or `Srgba8` with `src = dst × (kx, ky)`, factors 1..=8; no open frames. `Box2x2` is the exact `kx × ky` mean (identical block values stay identical), `Lanczos2` the scaled separable `sinc(t)·sinc(t/2)` kernel (half-width `2k` source texels, normalised). Fails `.UnsupportedFormat` (src not `Rgba16f`, dst depth-only), `.BadInput` (non-integer factor / out of 1..=8), `.FrameState`, `.BadHandle`. Measured 1280×880 → 640×440: box 0.58 ms, Lanczos2 3.24 ms. |
+| `VELOCITY_UNIFORM_FLOATS` (24), `velocity_uniform_floats(vp_prev, wind_prev, wind_cur, jx, jy, inv_w, inv_h, on) -> Vec<f32>`, `GpuContext.set_velocity(params, on) fails { GpuError }`, `velocity_on()`, `RenderTarget.velocity_bytes()`, `RenderTarget.readback_velocity() fails { GpuError }` (v0.19.0) | Velocity MRT plumbing. The packed block is `vp_prev` (16, **un-jittered** previous camera VP), `wind_prev`, `wind_cur`, `jx`, `jy`, `1/w`, `1/h`, reserved, enabled. `set_velocity(..., on = true)` makes every mesh/instanced/points draw into a `TargetOpts.velocity` target write `[[color(1)]]` UV-space velocity (`cur_ndc - prev_ndc`) with the current jitter subtracted; `on = false` is the exact v0.18 draw path. `readback_velocity()` returns `2*w*h` floats decoded from `RG16F` (`.BadInput` without the attachment). Skip velocity on env-face/QA capture frames. |
+| `Taa`, `TaaCam`, `HistoryFilter { Nearest, CatmullRom }`, `ResolveTaps { T5, T16 }`, `taa_valid`, `taa_history_bytes(w,h)`, `PostChain.process_taa(hdr, vel, out, settings, taa, cam) fails { GpuError }`, `PostChain.process_sharpen(src, dst, amount) fails { GpuError }` (v0.19.0) | TAA v3: velocity reprojection (depth fallback for sky), 3×3 neighbourhood clip (`mean ± clip_gamma·σ`), Catmull-Rom / nearest history, `cur_w = clamp(1 - blend_max, blend_min, 1)`, reset on first frame/`reset`/no history, then the normal ACES chain from the ping-pong `RGBA16F` history (`taa_history_bytes(1280,880) == 17.19 MiB` per texture). `hdr` must be `Rgba16f`; `vel` a same-size velocity target; `out` `Srgba8`. `Taa.lod_bias` is validated `[-4, 0]` and stored (the caller applies it to its samplers). `process_sharpen` is a separate display-only 5-tap unsharp (`amount 0` byte-identical, never in history). |
+| `MeshOpts.planar_reflect` (bit 32768), `PlanarRefl { vp_mirror, tex, strength }`, `GpuContext.set_planar(Option<PlanarRefl>) fails { GpuError }`, `clear_planar()`, `planar_on()`, `oblique_clip(proj, plane) -> geom.Mat4` (v0.19.0) | Planar reflection hook: meshes with `planar_reflect` sample the bound mirrored-scene texture by screen UV and add `tex.rgb * (0.04 + 0.96·(1 - N·V)^5) * strength`; gpu3d does not render the mirror pass — the caller draws it with `oblique_clip(proj, plane)` (Lengyel, Metal `[0, w]` clip z) and binds the result. `strength >= 0` finite; default off is byte-identical. |
 
 ### Ambient occlusion (v0.8.0; `src/ao.blood`)
 
@@ -1430,6 +1481,40 @@ sh.release(ctx)?;
   defaults byte-identical; 0G pane_sheen +~0.1 ms loaded at 1280x880, 0 extra
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
+
+### v0.19.0: MRT velocity + TAA v3 + planar hook (`src/context.blood`, `src/camera.blood`, `src/draw.blood`, `src/pack.blood`, `src/post.blood`, `src/gpu3d_metal.m`, `tests/wave14b_p2_tests.blood`)
+
+Extra-flag bits (the `mat_params5.w` float-encoded mask, stamped by
+`mesh_uniform_floats`): **32768** = `MeshOpts.planar_reflect` (all lower bits
+unchanged: 1 ORM, 2 detail, 4 detail_world_uv, 8 aerial, 16 ao_sun, 32
+detail_normal, 64 SSR, 128 leaf_transmission, 256 detail2, 512 SSR ReplaceEnv
+at draw time, 1024 probes, 4096 alpha_from_orm, 8192 aerial sky, 16384 pane
+sheen). The planar-strength value rides `probe_pad0.x` (uniform float 180),
+stamped by the bridge from the context; the pure packer and the 192-float block
+are unchanged.
+
+Velocity uniform block (`VELOCITY_UNIFORM_FLOATS = 24`): `0..16` previous
+un-jittered VP (column-major), `16` wind_prev, `17` wind_cur, `18` jx, `19` jy,
+`20` 1/w, `21` 1/h, `22` reserved, `23` enabled. It is passed as one float array
+(`set_velocity`) and bound at vertex `buffer(2)` (mesh/instanced) or
+`buffer(3)` (points); velocity draws come from the separate base+velocity MSL
+module (`g3d_vel_library`, compiled lazily on first use) so the shared module
+and every default render stay byte-identical.
+
+TAA packed params (`process_taa`, 64 floats): `0..16` vp_prev, `16..32`
+inverse(vp_cur), `32` jx, `33` jy, `34` 1/w, `35` 1/h, `36` blend_min, `37`
+blend_max, `38` clip_gamma, `39` lod_bias, `40` sharpen, `41` frame_index,
+`42` reset, `43` taps (4 or 16), `44` history filter (0 nearest, 1 Catmull-Rom),
+`45` enabled, `46` depth_available, `47` spare, `48..60` the normal post
+settings (exposure, bloom strength/radius/threshold, bloom, halo, look_on,
+contrast, saturation, split_tone, vignette, shoulder), `60..64` pad. History is
+two `RGBA16F` textures owned by the post chain (17.19 MiB each at 1280×880),
+ping-ponged per call; a size change (post-chain rebuild) resets it.
+
+Velocity memory / cost (planned from 0AA2): velocity 4.30 MiB at 1280×880;
+TAA history 2 × 17.19 MiB; the 0AA2 prototype measured +1.67 ms for the
+16-tap resolve + chain at 1× (cost gate for enabling it as a default lives in
+0AA3b, not here).
 
 ### v0.18.0: 1× depth-only target + `DepthFunc`, ray-hit material sampling + trace, deferred release, downsample (`src/context.blood`, `src/draw.blood`, `src/rt.blood`, `src/post.blood`, `src/probes.blood`, `src/readback.blood`, `src/gpu3d_metal.m`, `tests/wave14b_p1_tests.blood`)
 
@@ -2043,6 +2128,41 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **Velocity MRT (v0.19.0):** per-vertex screen-space velocity only — the
+  previous world position uses the previous **un-jittered** camera VP and the
+  previous wind time; there is no per-object CPU motion channel, so a moving
+  model/instance matrix, a spin whose `theta_scale_rad` changed between frames
+  (points/sprites), or shadowed motion from another pass is not represented.
+  Points/cyl-spin velocity is camera reprojection of the current spun position
+  (spin frozen between frames), and the sprite corner offset never contributes.
+  Velocity is written in UV units into one `RG16F` attachment (no 32-bit, no
+  alpha mask, no reactive mask); the attachment is cleared to 0 each frame and
+  only velocity PSOs write it, so `set_velocity(..., on = false)` leaves it 0.
+  `depth_only` + `velocity` is `.BadInput`; `readback_velocity` is a CPU
+  half-float decode of a full blit. Velocity is skipped on env-face/QA capture
+  frames only if the caller disables it (no automatic guard). Extra flag bit
+  32768 is the planar hook, not a velocity flag.
+- **TAA v3 (v0.19.0):** a plumbing resolve, not a quality default — 16-tap
+  Catmull-Rom or a 5-tap cross, 3×3 min/max + `mean ± γ·σ` clip, `cur_w =
+  clamp(1 - blend_max, blend_min, 1)`; no motion-vector dilation, no reactive
+  mask, no YCoCg, no mip bias application (lod_bias is stored/validated only),
+  no multi-frame reprojection refinement. History is half-float `RGBA16F`
+  (Apple truncates toward zero — KI-21), owned by the post chain (not the
+  retire queue), reset on `reset`/`frame_index == 0`/size change; silhouette
+  pixels can mix background through the Catmull history at a hard geometry edge.
+  The depth sky fallback needs `hdr.depth_readable` (otherwise velocity-only).
+  Display-only sharpen is a separate pass over `Srgba8` (`amount 0` exact copy)
+  and is never fed back into history. Cost and quality gates live in 0AA3b; do
+  not enable it by default here.
+- **Planar reflection (v0.19.0):** only a *hook* — gpu3d samples a caller-bound
+  mirrored-scene texture at the fragment's **screen UV** with a Schlick Fresnel
+  weight, so it is correct only for a flat mirror plane roughly facing the
+  camera; there is no reflection-matrix ray, no parallax, no roughness blur, no
+  occlusion, no refraction, no per-plane selection and no mirror pass encoding.
+  The caller must render the mirrored scene itself with
+  `oblique_clip(proj, plane)` and keep `tex` alive while bound. `vp_mirror` is
+  stored for inspection only. Strength rides `probe_pad0.x` (0 when unbound), so
+  the pure uniform packer is unchanged.
 - **FrameBatch (v0.16.0):** while a batch is open all passes of a frame share
   ONE `MTLCommandBuffer` (one commit + one `waitUntilCompleted` in
   `FrameBatch.end`); per-pass GPU ms come from up to `G3D_MAX_SPANS = 64`

@@ -366,3 +366,287 @@ pub fn PostChain.process_downsample(
         fail map_error(rc)
     }
 }
+
+// --- v0.19.0: TAA v3 plumbing -------------------------------------------------
+
+/// History reconstruction filter for `Taa.history_filter` (v0.19.0).
+@derive(Copy, Eq, Show)
+pub enum HistoryFilter {
+    /// Single nearest history tap (cheapest; aliases on sub-pixel motion).
+    Nearest
+    /// 4x4 Catmull-Rom history reconstruction (default; the 0AA2 prototype's
+    /// quality path).
+    CatmullRom
+}
+
+/// Neighbourhood-resolve tap budget for `Taa.resolve_taps` (v0.19.0).
+@derive(Copy, Eq, Show)
+pub enum ResolveTaps {
+    /// 5-tap cross + current sample (cheap resolve for the 0AA3b cost target).
+    T5
+    /// 16-tap (4x4) Catmull-Rom history reconstruction (0AA2 default).
+    T16
+}
+
+/// TAA resolve settings for `PostChain.process_taa` (v0.19.0).
+///
+/// `blend_max` is the **history** weight ceiling: `cur_w = clamp(1 -
+/// blend_max, blend_min, 1)`, so `blend_max = 0.9` keeps 10 % current / 90 %
+/// history in steady state. `blend_min` is the current-weight floor (more
+/// current sample on motion). `clip_gamma` scales the neighbourhood clip box
+/// (`mean ± gamma * sigma` around the 3x3 min/max box). `history_filter` and
+/// `resolve_taps` pick the history reconstruction. `lod_bias` is applied by
+/// the caller to its material samplers (negative sharpens minified textures);
+/// it is validated `[-4, 0]` and stored, not applied by gpu3d. `sharpen` is
+/// the recommended display-only unsharp amount for `process_sharpen` (never
+/// fed back into history — 0AA2 finding 3). `enabled = false` (`Taa.off()`)
+/// makes `process_taa` an error-free no-op path the caller should skip.
+@derive(Copy)
+pub struct Taa {
+    /// Current-sample weight floor in `[0, 1]` (default 0.1).
+    pub blend_min: f32
+    /// History weight ceiling in `[0, 1]` (default 0.9).
+    pub blend_max: f32
+    /// Neighbourhood clip sigma scale (finite, `>= 0`; default 1.0).
+    pub clip_gamma: f32
+    /// History reconstruction filter (default CatmullRom).
+    pub history_filter: HistoryFilter
+    /// Negative LOD bias for material samplers, validated `[-4, 0]`
+    /// (default 0.0).
+    pub lod_bias: f32
+    /// Recommended display-only sharpen amount in `[0, 4]` (default 0.0;
+    /// consumed by `PostChain.process_sharpen`, never by the resolve).
+    pub sharpen: f32
+    /// Resolve tap budget (default `T16`).
+    pub resolve_taps: ResolveTaps
+    /// `false` disables TAA (`Taa.off()`); the caller should keep the plain
+    /// `process` path.
+    pub enabled: bool
+}
+
+/// Default TAA settings: blend_min 0.1, blend_max 0.9, clip_gamma 1.0,
+/// Catmull-Rom history, LOD bias 0.0, sharpen 0.0 (off), 16 taps, enabled.
+pub fn Taa.new() -> Taa {
+    Taa {
+        blend_min: 0.1,
+        blend_max: 0.9,
+        clip_gamma: 1.0,
+        history_filter: .CatmullRom,
+        lod_bias: 0.0,
+        sharpen: 0.0,
+        resolve_taps: .T16,
+        enabled: true,
+    }
+}
+
+/// Disabled TAA: the same values as `Taa.new()` with `enabled = false`.
+pub fn Taa.off() -> Taa {
+    let t = Taa.new()
+    t.enabled = false
+    t
+}
+
+/// Camera history state for one `process_taa` call (v0.19.0).
+///
+/// `vp_cur` and `vp_prev` are **un-jittered** camera view-projections (the
+/// draw VPs are those plus `jitter_px` via `Camera.view_projection_jitter`);
+/// `jitter_px` is the sub-pixel jitter of the current frame in pixels;
+/// `frame_index` is a monotonic frame counter (0 = first frame → reset);
+/// `reset = true` forces a history reset this frame (first frame, camera
+/// teleport, target rebuild).
+@derive(Copy)
+pub struct TaaCam {
+    /// Un-jittered current camera view-projection.
+    pub vp_cur: geom.Mat4
+    /// Un-jittered previous camera view-projection.
+    pub vp_prev: geom.Mat4
+    /// Current frame jitter in pixels `(jx, jy)`.
+    pub jitter_px: [f32; 2]
+    /// Monotonic frame index (0 resets).
+    pub frame_index: u64
+    /// Force a history reset this frame.
+    pub reset: bool
+}
+
+/// True when `taa` has valid settings (v0.19.0): `blend_min`/`blend_max`
+/// finite in `[0, 1]` with `blend_min <= blend_max`, `clip_gamma` finite `>= 0`,
+/// `lod_bias` finite in `[-4, 0]`, `sharpen` finite in `[0, 4]`. The enums are
+/// always valid. `process_taa` rejects invalid settings with `.BadInput`.
+pub fn taa_valid(taa: Taa) -> bool {
+    let ok = taa.blend_min >= 0.0 && taa.blend_min <= 1.0
+    let ok = ok && taa.blend_max >= 0.0 && taa.blend_max <= 1.0
+    let ok = ok && taa.blend_min <= taa.blend_max
+    let ok = ok && taa.clip_gamma - taa.clip_gamma == 0.0 && taa.clip_gamma >= 0.0
+    let ok = ok && taa.lod_bias - taa.lod_bias == 0.0 && taa.lod_bias >= -4.0 && taa.lod_bias <= 0.0
+    ok && taa.sharpen - taa.sharpen == 0.0 && taa.sharpen >= 0.0 && taa.sharpen <= 4.0
+}
+
+/// Bytes of one TAA history target for a `w` x `h` frame (`RGBA16F` = 8 bytes
+/// per pixel; the chain owns two for ping-pong). At 1280x880 this is 17.19 MiB
+/// per texture — the 0AA2 measured history budget.
+pub fn taa_history_bytes(w: u64, h: u64) -> u64 {
+    w * h * 16u64
+}
+
+/// Runs the TAA v3 resolve and the normal tonemap chain (v0.19.0).
+///
+/// Pass 1 — TAA resolve (`hdr` + `vel` → the post chain's ping-pong history
+/// `RGBA16F` texture): reprojects with `uv_prev = uv - velocity`; when `hdr` is
+/// `depth_readable` and the depth is at the far plane (sky), falls back to a
+/// depth reprojection through `inverse(vp_cur)` and `vp_prev`. History is
+/// reconstructed with the configured filter (nearest / Catmull-Rom, 5- or
+/// 16-tap), the 3x3 neighbourhood is clipped to `mean ± clip_gamma * sigma`
+/// (the current sample is always admissible), and the blend is `cur_w =
+/// clamp(1 - blend_max, blend_min, 1)`. The history is reset (current frame
+/// only) when `cam.reset`, `cam.frame_index == 0`, or the chain has no valid
+/// history (first call or size change). Pass 2 — the bright/blur/composite
+/// chain runs against the resolved history into `out` (`Srgba8`), exactly like
+/// `process`.
+///
+/// Requirements: `hdr` is an `Rgba16f` target with a completed frame, `vel` is
+/// a target created with `TargetOpts.velocity = true` and the same size, `out`
+/// is `Srgba8` of the same size, no frame is open on any of them, and `taa`
+/// passes `taa_valid`. Fails `.UnsupportedFormat` on a format mismatch,
+/// `.BadInput` on a size mismatch or invalid settings, `.FrameState` on an open
+/// frame or missing `hdr` frame, `.BadHandle` on a stale target/chain.
+///
+/// Determinism: a fixed input sequence warms up in 16 frames and the resolve
+/// is byte-identical across two independent warm-up runs (tested).
+pub fn PostChain.process_taa(
+    chain: PostChain,
+    hdr: RenderTarget,
+    vel: RenderTarget,
+    out: RenderTarget,
+    settings: PostSettings,
+    taa: Taa,
+    cam: TaaCam,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if hdr.format is .Srgba8 {
+        fail .UnsupportedFormat
+    }
+    if out.format is .Rgba16f {
+        fail .UnsupportedFormat
+    }
+    if !vel.velocity {
+        fail .UnsupportedFormat
+    }
+    if hdr.w != out.w || hdr.h != out.h || hdr.w != vel.w || hdr.h != vel.h {
+        fail .BadInput
+    }
+    if !taa_valid(taa) {
+        fail .BadInput
+    }
+    let inv = match geom.Mat4.inverse(cam.vp_cur) {
+        .Some(m) => m
+        .None => fail .BadInput
+    }
+    let taps: u64 = match taa.resolve_taps {
+        .T5 => 4u64
+        .T16 => 16u64
+    }
+    let filt: u64 = match taa.history_filter {
+        .Nearest => 0u64
+        .CatmullRom => 1u64
+    }
+    let params = Vec.with_capacity<f32>(48u64)
+    for i in 0..16u64 {
+        params.push(cam.vp_prev.m[i])
+    }
+    for i in 0..16u64 {
+        params.push(inv.m[i])
+    }
+    params.push(cam.jitter_px[0])
+    params.push(cam.jitter_px[1])
+    params.push(1.0 / hdr.w.to_f32())
+    params.push(1.0 / hdr.h.to_f32())
+    params.push(taa.blend_min)
+    params.push(taa.blend_max)
+    params.push(taa.clip_gamma)
+    params.push(taa.lod_bias)
+    params.push(taa.sharpen)
+    params.push(cam.frame_index.to_f32())
+    params.push(if cam.reset { 1.0 } else { 0.0 })
+    params.push(taps.to_f32())
+    params.push(filt.to_f32())
+    params.push(if taa.enabled { 1.0 } else { 0.0 })
+    params.push(if hdr.depth_readable { 1.0 } else { 0.0 })
+    params.push(0.0)
+    let bloom: u64 = if settings.bloom_enabled { 1u64 } else { 0u64 }
+    let halo: u64 = match settings.alpha_mode {
+        .SceneAlpha => 0u64
+        .HaloDilate => 1u64
+    }
+    let look_on: u64 = match settings.look {
+        .Some(_) => 1u64
+        .None => 0u64
+    }
+    let lk = match settings.look {
+        .Some(l) => l
+        .None => Look.identity()
+    }
+    // Post settings ride the same packed array (0AA2 finding 1: never pass a
+    // long scalar list after an array parameter).
+    params.push(settings.exposure)
+    params.push(settings.bloom_strength)
+    params.push(settings.bloom_radius)
+    params.push(settings.bloom_threshold)
+    params.push(bloom.to_f32())
+    params.push(halo.to_f32())
+    params.push(look_on.to_f32())
+    params.push(lk.contrast)
+    params.push(lk.saturation)
+    params.push(lk.split_tone)
+    params.push(lk.vignette)
+    params.push(lk.shoulder)
+    params.push(0.0)
+    params.push(0.0)
+    params.push(0.0)
+    params.push(0.0)
+    let rc = GpuMetal.gpu3d_post_process_taa(
+        hdr.ctx.handle,
+        chain.id,
+        hdr.id,
+        vel.id,
+        out.id,
+        params,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Display-only unsharp pass (v0.19.0): sharpens `src` into `dst` without ever
+/// feeding the result back into TAA history (0AA2 finding 3 — an unsharp inside
+/// the resolve compounds each frame). `amount == 0` copies `src` byte-exactly.
+///
+/// `src` and `dst` are `Srgba8` targets of the same size (`dst` distinct),
+/// `src` holds a completed frame, neither has an open frame. The shader is a
+/// 5-tap cross unsharp in display space:
+/// `c + amount * (c - mean(4 neighbours))`, alpha = `src.a`. Apply it after
+/// `process` / `process_taa` (e.g. `process_taa -> process_sharpen -> present`).
+/// Fails `.UnsupportedFormat` for a non-`Srgba8` source/destination,
+/// `.BadInput` on a size mismatch or non-finite/negative amount, `.FrameState`
+/// on an open frame or missing source frame, `.BadHandle` for stale targets.
+pub fn PostChain.process_sharpen(
+    chain: PostChain,
+    src: RenderTarget,
+    dst: RenderTarget,
+    amount: f32,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if src.format is .Rgba16f {
+        fail .UnsupportedFormat
+    }
+    if dst.format is .Rgba16f || dst.depth_only {
+        fail .UnsupportedFormat
+    }
+    if src.w != dst.w || src.h != dst.h {
+        fail .BadInput
+    }
+    if !(amount >= 0.0 && amount <= 8.0) {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_post_sharpen(src.ctx.handle, chain.id, src.id, dst.id, amount)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

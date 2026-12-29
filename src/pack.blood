@@ -452,6 +452,7 @@ pub fn mesh_uniform_floats(
         + (if mat.alpha_from_orm { 4096u64 } else { 0u64 })
         + (if aerial_sky { 8192u64 } else { 0u64 })
         + (if mat.pane_sheen { 16384u64 } else { 0u64 })
+        + (if mat.planar_reflect { 32768u64 } else { 0u64 })
     // v0.16.0 extra-flag bits: 1024 = mesh samples the bound probe atlas
     // (`MeshOpts.probes`), 4096 = alpha-test discard reads ORM alpha
     // (`MeshOpts.alpha_from_orm`), 8192 = aerial in-scatter samples the sky

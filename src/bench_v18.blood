@@ -87,10 +87,10 @@ priv fn b18_tile(ctx: GpuContext, base: u8) -> Texture needs { gpu3d.GpuMetal } 
 /// Linear-HDR downsample: a 2x HDR source rendered at 1280x880 and downsampled
 /// to 640x440 with Box2x2 and Lanczos2 (the SSAA flow keeps bloom/tonemap at 1x).
 priv fn b18_downsample(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let src = ctx.target_opts(TargetOpts { w: B18_W, h: B18_H, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
+    let src = ctx.target_opts(TargetOpts { w: B18_W, h: B18_H, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
     let dw = B18_W / 2u64
     let dh = B18_H / 2u64
-    let dst = ctx.target_opts(TargetOpts { w: dw, h: dh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
+    let dst = ctx.target_opts(TargetOpts { w: dw, h: dh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
     let quad = b18_quad(ctx, 6.0, 0.0)?
     let tile = b18_tile(ctx, 96u8)?
     let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 8.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9f32, 0.1, 100.0)
@@ -228,9 +228,136 @@ priv fn b18_rt_trace(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMe
     ok
 }
 
-/// v0.18.0 bench entry (`bench_run` calls this): downsample + RT trace scenes.
-pub fn bench_v18(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let okd = b18_downsample(ctx)?
-    let okr = b18_rt_trace(ctx)?
-    okd && okr
+/// v0.19.0 TAA scene: 1280x880 HDR + velocity target, mesh + static velocity,
+/// `process_taa` (16-tap Catmull resolve + ACES chain) per frame.
+priv fn b18_taa(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let w = B18_W
+    let h = B18_H
+    let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true })?
+    let out = ctx.target(w, h)?
+    let chain = ctx.post_chain()?
+    let quad = b18_quad(ctx, 6.0, 0.0)?
+    let tile = b18_tile(ctx, 96u8)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 8.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9f32, 0.1, 100.0)
+    let aspect = w.to_f32() / h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let s = PostSettings.default()
+    s.bloom_enabled = false
+    let taa = Taa.new()
+    let o = MeshOpts.default()
+    o.albedo = .Some(tile)
+    o.sun_dir = geom.Vec3.new(0.3, 0.7, 0.5)
+    let frame_ms: [f64; 2] = [0.0, 0.0]
+    let fi = 0u64
+    for bi in 0..B18_BLOCKS {
+        let acc = 0.0
+        for _ in 0..B18_FRAMES {
+            hdr.begin_frame([0.05, 0.06, 0.08, 1.0], 1.0)?
+            hdr.draw_mesh(quad, cam, o)?
+            hdr.end_frame()?
+            ctx.set_velocity(velocity_uniform_floats(vp, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true), true)?
+            let tc = TaaCam { vp_cur: vp, vp_prev: vp, jitter_px: [0.0, 0.0], frame_index: fi, reset: fi == 0u64 }
+            let t0 = std.perf.now_ns()
+            chain.process_taa(hdr, hdr, out, s, taa, tc)?
+            let t1 = std.perf.now_ns()
+            acc += (t1 - t0).to_f64() / 1000000.0
+            fi += 1u64
+        }
+        frame_ms[bi] = acc / B18_FRAMES.to_f64()
+    }
+    let ms = b18_min3(frame_ms[0], frame_ms[1])
+    let ok = ms <= 1000.0 / B18_GATE_FPS
+    b18_out("v18_taa target=${w}x${h} taps=16 taa_ms=${ms} gate_30fps=${ok}\n")
+    chain.release(ctx)?
+    tile.release(ctx)?
+    quad.release(ctx)?
+    out.release()?
+    hdr.release()?
+    ok
+}
+
+/// v0.19.0 planar scene: a glass quad with a bound mirror texture, off vs on.
+priv fn b18_planar(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let w = B18_W
+    let h = B18_H
+    let rt = ctx.target(w, h)?
+    let quad = b18_quad(ctx, 6.0, 0.0)?
+    let mirror = b18_tile(ctx, 150u8)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 8.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9f32, 0.1, 100.0)
+    let vp = cam.view_projection(w.to_f32() / h.to_f32())
+    let o = MeshOpts.default()
+    o.planar_reflect = true
+    o.sun_dir = geom.Vec3.new(0.3, 0.7, 0.5)
+    let off_ms = 0.0
+    let on_ms = 0.0
+    for bi in 0..B18_BLOCKS {
+        let a = 0.0
+        let b = 0.0
+        for _ in 0..B18_FRAMES {
+            ctx.clear_planar()
+            let t0 = std.perf.now_ns()
+            rt.begin_frame([0.05, 0.06, 0.08, 1.0], 1.0)?
+            rt.draw_mesh(quad, cam, o)?
+            rt.end_frame()?
+            let t1 = std.perf.now_ns()
+            ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 0.8 }))?
+            let t2 = std.perf.now_ns()
+            rt.begin_frame([0.05, 0.06, 0.08, 1.0], 1.0)?
+            rt.draw_mesh(quad, cam, o)?
+            rt.end_frame()?
+            let t3 = std.perf.now_ns()
+            a += (t1 - t0).to_f64() / 1000000.0
+            b += (t3 - t2).to_f64() / 1000000.0
+        }
+        off_ms = if bi == 0u64 { a / B18_FRAMES.to_f64() } else { off_ms }
+        on_ms = if bi == 0u64 { b / B18_FRAMES.to_f64() } else { on_ms }
+    }
+    let ok = off_ms <= 1000.0 / B18_GATE_FPS && on_ms <= 1000.0 / B18_GATE_FPS
+    b18_out("v18_planar target=${w}x${h} off_ms=${off_ms} on_ms=${on_ms} delta_ms=${on_ms - off_ms} gate_30fps=${ok}\n")
+    ctx.clear_planar()
+    mirror.release(ctx)?
+    quad.release(ctx)?
+    rt.release()?
+    ok
+}
+
+/// v0.19.0 bench entry (`bench_run` calls this): downsample + RT trace + TAA +
+/// planar scenes. Flags after `--`:
+/// `--aa off|taa|ssaa` (off skips TAA, ssaa runs only the downsample),
+/// `--rt off`, `--planar off`, `--prepass` (accepted).
+pub fn bench_v18(ctx: GpuContext) -> bool needs { std.sys.Stdio, std.sys.Env, gpu3d.GpuMetal } fails { GpuError } {
+    let aa = "all"
+    let rt_on = true
+    let planar_on = true
+    let args = std.os.args()
+    let i = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if std.text.starts_with(a, "--aa") {
+            if i + 1u64 < args.len() {
+                let v: str = args[i + 1u64].clone()
+                if std.text.starts_with(v, "taa") {
+                    aa = "taa"
+                } else if std.text.starts_with(v, "ssaa") {
+                    aa = "ssaa"
+                } else {
+                    aa = "off"
+                }
+            }
+        }
+        if std.text.starts_with(a, "--rt") && i + 1u64 < args.len() {
+            let v: str = args[i + 1u64].clone()
+            rt_on = !std.text.starts_with(v, "off")
+        }
+        if std.text.starts_with(a, "--planar") && i + 1u64 < args.len() {
+            let v: str = args[i + 1u64].clone()
+            planar_on = !std.text.starts_with(v, "off")
+        }
+        i += 1u64
+    }
+    let okd = if std.text.starts_with(aa, "taa") { true } else { b18_downsample(ctx)? }
+    let okr = if rt_on { b18_rt_trace(ctx)? } else { true }
+    let okt = if std.text.starts_with(aa, "off") || std.text.starts_with(aa, "ssaa") { true } else { b18_taa(ctx)? }
+    let okp = if planar_on { b18_planar(ctx)? } else { true }
+    okd && okr && okt && okp
 }

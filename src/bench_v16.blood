@@ -211,7 +211,7 @@ priv fn b6_median3(a: f64, b: f64, c: f64) -> f64 {
 
 // 1. FrameBatch: unbatched (2 commits/waits: scene + post) vs batched (1 commit/wait)
 priv fn b6_batch(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let hdr = ctx.target_opts(TargetOpts { w: B6_W, h: B6_H, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false })?
+    let hdr = ctx.target_opts(TargetOpts { w: B6_W, h: B6_H, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
     let out = ctx.target(B6_W, B6_H)?
     let ground = b6_ground(ctx, 30.0)?
     let cam = b6_cam([0.0, 8.0, 18.0], [0.0, 0.0, 0.0], 0.9)

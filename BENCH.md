@@ -897,3 +897,21 @@ gate: PASS (all scenes >= 30 fps wall at 1280x880)
   cost nothing measurable beyond the depth-only prepass that already exists
   (`v0.8.0` pre-pass ≈ 0.07 ms GPU at 1280×880); the retire queue is a CPU-side
   list (no GPU work).
+
+## v0.19.0 — MRT velocity / TAA v3 / planar hook (loaded, annotated)
+
+Host: Apple M4, 1280×880, `blood run --release gpu3d.main -- --bench`,
+**host load average 16.66 / 15.91 / 14.01** (shared machine, min-of-2 blocks ×
+5 frames per scene; these are loaded numbers, not a quiet window).
+
+- `v18_downsample` box 0.704 ms, Lanczos2 3.619 ms (repeat_diffs 0).
+- `v18_rt_trace` shade 1.193 ms, reflect 1.460 ms (281,600 rays, hits 281,600).
+- **`v18_taa` 16-tap Catmull-Rom resolve + ACES chain: 2.282 ms** per frame
+  (1280×880, 1×, HDR + velocity target, one mesh; matches the 0AA2 prototype's
+  2.26 ms and its +1.67 ms-over-off figure — the resolve is bandwidth-bound).
+- **`v18_planar` glass quad: off 1.612 ms, on 1.424 ms (delta −0.187 ms)** —
+  the added screen-UV sample + Fresnel is inside the loaded-run noise (one
+  texture fetch, no geometry, no extra pass); planar correctness/visuals are a
+  Phase S (0P) question, not a cost question.
+- Velocity memory: `RG16F` attachment 4.30 MiB at 1280×880. TAA history: two
+  `RGBA16F` textures, 17.19 MiB each (34.4 MiB per chain at 1×).

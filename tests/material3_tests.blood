@@ -977,7 +977,7 @@ test "wind sway: all VS paths, t determinism, shadow and AO depth follow" {
 
         // AO depth pre-pass (rigid + instanced): depth moves with t; amp 0 == None;
         // rigid vs instanced parity.
-        let rtd = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rtd = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let dopts = o.clone()
         ctx.set_time(0.0)?
         rtd.begin_frame(clear, 1.0)?
@@ -1536,7 +1536,7 @@ test "Ao.full_res contact shadows: full-res AO multiplies the sun term; default 
         let h = 120u64
         let ground = m3_ground(ctx, 80.0)?
         let box = m3_box(ctx, 0.0, 0.8, -2.0, 0.8, 0.8, 0.8)?
-        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let pass = ctx.ao_pass()?
         let cam = m3_cam([0.0, 2.4, 3.8], [0.0, 0.4, -1.2], [0.0, 1.0, 0.0], 0.959931, 100.0)
         let ao_rec = Ao.new()
@@ -1645,7 +1645,7 @@ test "v0.13 validation: invalid wind/aerial/detail/backlight/time fail typed err
     provide { std.sys.Host, gpu3d.GpuMetal } {
         let ctx = GpuContext.new()?
         let rt = ctx.target(16u64, 16u64)?
-        let rtd = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let rtd = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
         let cam = m3_cam_z(2.0)
         let mesh = m3_plane(ctx, 2.0)?
         let b = instance_batch_new()
