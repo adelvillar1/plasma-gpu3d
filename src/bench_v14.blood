@@ -224,7 +224,7 @@ priv fn b4_ssr_draw_scene(
 /// Bench 1: interleaved A (scene + post) / B (scene + SSR compute + post_ssr)
 /// blocks, 3 blocks x 20 frames, median deltas at 12/24/48 steps.
 priv fn b4_ssr(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let hdr = ctx.target_opts(TargetOpts { w: B4_W, h: B4_H, format: .Rgba16f, samples: 4u64, depth_readable: true })?
+    let hdr = ctx.target_opts(TargetOpts { w: B4_W, h: B4_H, format: .Rgba16f, samples: 4u64, depth_readable: true, depth_only: false })?
     let out = ctx.target(B4_W, B4_H)?
     let chain = ctx.post_chain()?
     let sp = ctx.ssr_pass()?

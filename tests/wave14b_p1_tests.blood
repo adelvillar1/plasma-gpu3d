@@ -1,0 +1,695 @@
+/// Wave 14B Phase P1 verification (gpu3d v0.18.0):
+/// - P1.1 1x depth-only target (`TargetOpts.depth_only` / `GpuContext.depth_target`,
+///   no colour allocation) + `DepthFunc { LessEqualWrite, Always, EqualNoWrite }`
+///   and a working depth-EQUAL front-most gate against a 1x pre-pass;
+/// - P1.2 ray-hit material sampling (`RtMaterial`/`UvMap`, barycentric + planar
+///   UV math, material-record packing, textured/planar/flat hit lookups through
+///   `rt_scene_hits` + `rt_trace`);
+/// - P1.3 deferred release queue (`retire_*`, batch stamping, immediate release
+///   outside a batch);
+/// - P1.4 `PostChain.process_downsample` (Box2x2 / Lanczos2) + SSAA wiring.
+/// Defaults stay byte-identical to v0.17.0 (all prior pinned-hash tests run
+/// unchanged in the same suite).
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w14b_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w14b_abs_diff(a: u8, b: u8) -> u64 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    if x > y { x - y } else { y - x }
+}
+
+/// Two-triangle quad in the plane z = `z`, half-size `half`, normal +Z, UVs 0..1
+/// (uv 0,0 at world -x,+y as in the wave14 quad).
+priv fn w14b_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Emissive-only material (no sun, no ambient) so the pixel value *is* the colour.
+priv fn w14b_emit(r: f32, g: f32, b: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [r, g, b]
+    o
+}
+
+priv fn w14b_cam(eye_z: f64, fov: f32) -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 0.0, eye_z), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), fov, 0.1, 200.0)
+}
+
+/// 4x4 texture with four solid 2x2 quadrants: TL red, TR green, BL blue, BR white.
+priv fn w14b_quad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(64u64)
+    let y = 0u64
+    while y < 4u64 {
+        let x = 0u64
+        while x < 4u64 {
+            let left = x < 2u64
+            let top = y < 2u64
+            if top && left {
+                v.push(255u8)
+                v.push(0u8)
+                v.push(0u8)
+            } else if top {
+                v.push(0u8)
+                v.push(255u8)
+                v.push(0u8)
+            } else if left {
+                v.push(0u8)
+                v.push(0u8)
+                v.push(255u8)
+            } else {
+                v.push(255u8)
+                v.push(255u8)
+                v.push(255u8)
+            }
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 4u64, 4u64, true)?
+}
+
+/// A constant-colour RGBA16F-legal source block colour (exactly representable).
+priv fn w14b_solid_tex(ctx: GpuContext, r: u8, g: u8, b: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(4u64)
+    v.push(r)
+    v.push(g)
+    v.push(b)
+    v.push(255u8)
+    ctx.texture(v.view_of(), 1u64, 1u64, false)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// P1.1a: depth-only target allocates depth and no colour
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p1 depth-only target: no colour, readable 1x depth, typed readback errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 32u64
+        let dt = ctx.depth_target(w, h)?
+        assert dt.w == w && dt.h == h
+        assert dt.depth_only
+        assert dt.depth_readable
+        assert dt.samples == 1u64
+        // No colour texture exists -> colour readback is refused (typed).
+        let e_col = try {
+            let img = dt.readback_rgba8()?
+            let _ = img.w
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_col == 1u64
+        // Depth pre-pass into the depth-only target: near quad covers the centre.
+        let near = w14b_quad(ctx, 0.6, 0.5)?
+        let o = MeshOpts.default()
+        dt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        dt.draw_mesh_depth(near, w14b_cam(4.0, 0.7), o)?
+        dt.end_frame()?
+        let d = dt.readback_depth_f32()?
+        assert d.len() == w * h
+        let centre = d[(h / 2u64) * w + w / 2u64]
+        let corner = d[0u64]
+        assert centre > 0.0 && centre < 1.0
+        assert corner == 1.0
+        // `TargetOpts.depth_only` with 4x MSAA is a typed BadInput.
+        let bad = TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: true }
+        let e = try {
+            let t = ctx.target_opts(bad)?
+            let _ = t.id
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e == 1u64
+        dt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P1.1b: DepthFunc.EqualNoWrite against a 1x pre-pass depth gate
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p1 equal depth gate: only fragments matching the 1x prepass depth shade" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 64u64
+        // The two occluders: a small near quad (centre of the frame) and a big far
+        // quad behind it.
+        let near = w14b_quad(ctx, 0.6, 0.5)?
+        let far = w14b_quad(ctx, 4.0, -2.0)?
+        let cam = w14b_cam(4.0, 0.7)
+
+        // ---- run A: prepass (both quads depth-only) then a far-quad draw with
+        // EQUAL: it must paint only where the far quad is front-most.
+        let rt_a = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        let po = MeshOpts.default()
+        rt_a.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_a.draw_mesh_depth(near, cam, po)?
+        rt_a.draw_mesh_depth(far, cam, po)?
+        let eq = w14b_emit(0.0, 1.0, 0.0)
+        eq.depth_write = false
+        eq.depth_func = .EqualNoWrite
+        rt_a.draw_mesh(far, cam, eq)?
+        rt_a.end_frame()?
+        let a = rt_a.readback_rgba8()?
+        let a_centre = w14b_px(a, w / 2u64, h / 2u64)
+        let a_edge = w14b_px(a, 2u64, h / 2u64)
+        // Centre is inside the near quad footprint -> depth differs -> rejected.
+        assert a_centre[0] == 0u8 && a_centre[1] == 0u8 && a_centre[2] == 0u8
+        // Off-centre is far-quad only -> depth equal -> green.
+        assert a_edge[1] > 200u8 && a_edge[0] < 40u8
+
+        // ---- run B: same scene, far-quad draw with ALWAYS (no write): the whole
+        // far quad paints, proving EQUAL is what rejected the centre.
+        let rt_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        rt_b.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_b.draw_mesh_depth(near, cam, po)?
+        rt_b.draw_mesh_depth(far, cam, po)?
+        let al = w14b_emit(0.0, 1.0, 0.0)
+        al.depth_write = false
+        al.depth_func = .Always
+        rt_b.draw_mesh(far, cam, al)?
+        rt_b.end_frame()?
+        let b = rt_b.readback_rgba8()?
+        let b_centre = w14b_px(b, w / 2u64, h / 2u64)
+        assert b_centre[1] > 200u8 && b_centre[0] < 40u8
+
+        // ---- run C: default depth state (LessEqualWrite) still depth-tests: the
+        // near quad drawn second must win in the centre.
+        let rt_c = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        rt_c.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_c.draw_mesh(far, cam, w14b_emit(0.0, 1.0, 0.0))?
+        rt_c.draw_mesh(near, cam, w14b_emit(1.0, 0.0, 0.0))?
+        rt_c.end_frame()?
+        let c = rt_c.readback_rgba8()?
+        let c_centre = w14b_px(c, w / 2u64, h / 2u64)
+        assert c_centre[0] > 200u8 && c_centre[1] < 40u8
+
+        // ---- run D: a prepass into the depth-only target produces the same depth
+        // values as the colour target's prepass (1x sampling identical).
+        let dt = ctx.depth_target(w, h)?
+        dt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        dt.draw_mesh_depth(near, cam, po)?
+        dt.draw_mesh_depth(far, cam, po)?
+        dt.end_frame()?
+        let d_only = dt.readback_depth_f32()?
+        let rt_d = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false })?
+        rt_d.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_d.draw_mesh_depth(near, cam, po)?
+        rt_d.draw_mesh_depth(far, cam, po)?
+        rt_d.end_frame()?
+        let d_col = rt_d.readback_depth_f32()?
+        assert d_only.len() == d_col.len()
+        let maxd = 0.0f32
+        for i in 0..d_only.len() {
+            let diff = d_only[i] - d_col[i]
+            let ad = if diff < 0.0 { -diff } else { diff }
+            if ad > maxd { maxd = ad }
+        }
+        assert maxd == 0.0
+
+        rt_a.release()?
+        rt_b.release()?
+        rt_c.release()?
+        rt_d.release()?
+        dt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P1.1c + P1.3: pure flags/validation and the retire queue
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p1 pure: DepthFunc flags, validation pair, downsampler codes, planar/bary UV, material records" {
+    // ---- DepthFunc default + validation pair ----
+    let o = MeshOpts.default()
+    assert o.depth_func is DepthFunc.LessEqualWrite
+    assert o.depth_write
+    assert mat_params_valid(o)
+    let eq = MeshOpts.default()
+    eq.depth_write = false
+    eq.depth_func = .EqualNoWrite
+    assert mat_params_valid(eq)
+    let eq_bad = MeshOpts.default()
+    eq_bad.depth_func = .EqualNoWrite
+    assert !mat_params_valid(eq_bad)
+    let al = MeshOpts.default()
+    al.depth_write = false
+    al.depth_func = .Always
+    assert mat_params_valid(al)
+    let al_bad = MeshOpts.default()
+    al_bad.depth_func = .Always
+    assert !mat_params_valid(al_bad)
+
+    // ---- Downsampler codes + Lanczos-2 weights ----
+    assert Downsampler.code(.Box2x2) == 0u64
+    assert Downsampler.code(.Lanczos2) == 1u64
+    assert lanczos2_weight(0.0) == 1.0
+    assert lanczos2_weight(-0.0) == 1.0
+    assert lanczos2_weight(2.0) == 0.0
+    assert lanczos2_weight(3.5) == 0.0
+    assert std.f32.abs(lanczos2_weight(1.0)) < 1.0e-6
+    // L(0.5) = sinc(0.5) * sinc(0.25) = 0.6366 * 0.9003 = 0.5732
+    let w_half = lanczos2_weight(0.5)
+    assert w_half > 0.572 && w_half < 0.575
+    // L(1.5) = sinc(1.5) * sinc(0.75) = -0.2122 * 0.3001 = -0.0637
+    let w_15 = lanczos2_weight(1.5)
+    assert w_15 < -0.063 && w_15 > -0.065
+    // symmetric
+    assert std.f32.abs(lanczos2_weight(0.7) - lanczos2_weight(-0.7)) < 1.0e-7
+    // a normalised 1-D kernel over integer taps sums to 1
+    let sum = 0.0f32
+    let n = -3i64
+    while n <= 3i64 {
+        sum += lanczos2_weight(n.to_f32())
+        n += 1i64
+    }
+    assert std.f32.abs(sum - 1.0) < 1.0e-5
+
+    // ---- planar UV math (axis 0/1/2, scale + offset) ----
+    let texless = RtMaterial.flat()
+    let p = geom.Vec3.new(2.0, 3.0, 5.0)
+    // Flat / Mesh contribute no planar UV
+    let flat_uv = rt_planar_uv(texless, p)
+    assert flat_uv.0 == 0.0 && flat_uv.1 == 0.0
+    let dummy = Texture { id: 1u64, w: 4u64, h: 4u64, srgb: true, mip_levels: 1u64, mip_mode: .None }
+    let m0 = RtMaterial.planar(dummy, 0u64, 2.0, [0.25, 0.5], 0.5)
+    let uv0 = rt_planar_uv(m0, p)
+    assert uv0.0 == 5.0 / 2.0 + 0.25 && uv0.1 == 3.0 / 2.0 + 0.5
+    let m1 = RtMaterial.planar(dummy, 1u64, 4.0, [0.0, 0.0], 0.5)
+    let uv1 = rt_planar_uv(m1, p)
+    assert uv1.0 == 2.0 / 4.0 && uv1.1 == 5.0 / 4.0
+    let m2 = RtMaterial.planar(dummy, 2u64, 4.0, [0.5, 0.5], 0.5)
+    let uv2 = rt_planar_uv(m2, p)
+    assert uv2.0 == 2.0 / 4.0 + 0.5 && uv2.1 == 3.0 / 4.0 + 0.5
+
+    // ---- barycentric UV interpolation ----
+    let a0 = (0.0f32, 0.0f32)
+    let a1 = (1.0f32, 0.0f32)
+    let a2 = (0.0f32, 1.0f32)
+    let at0 = rt_bary_uv(a0, a1, a2, 0.0, 0.0)
+    assert at0.0 == 0.0 && at0.1 == 0.0
+    let at1 = rt_bary_uv(a0, a1, a2, 1.0, 0.0)
+    assert at1.0 == 1.0 && at1.1 == 0.0
+    let at2 = rt_bary_uv(a0, a1, a2, 0.0, 1.0)
+    assert at2.0 == 0.0 && at2.1 == 1.0
+    let mid = rt_bary_uv(a0, a1, a2, 0.25, 0.25)
+    assert std.f32.abs(mid.0 - 0.25) < 1.0e-6 && std.f32.abs(mid.1 - 0.25) < 1.0e-6
+    let c = rt_bary_uv((0.0f32, 0.0f32), (4.0f32, 0.0f32), (0.0f32, 4.0f32), 1.0 / 3.0, 1.0 / 3.0)
+    assert std.f32.abs(c.0 - 4.0 / 3.0) < 1.0e-5 && std.f32.abs(c.1 - 4.0 / 3.0) < 1.0e-5
+
+    // ---- material validity ----
+    assert rt_material_valid(RtMaterial.flat())
+    assert !rt_material_valid(RtMaterial.planar(dummy, 3u64, 1.0, [0.0, 0.0], 0.5))
+    assert !rt_material_valid(RtMaterial.planar(dummy, 1u64, 0.0, [0.0, 0.0], 0.5))
+    let bad_r = RtMaterial.flat()
+    bad_r.roughness = 1.5
+    assert !rt_material_valid(bad_r)
+    let bad_e = RtMaterial.flat()
+    bad_e.emissive = -1.0
+    assert !rt_material_valid(bad_e)
+    assert RT_MATERIAL_FLOATS == 12u64
+    assert RT_MATERIAL_PX == 256u64
+    assert RT_MATERIAL_MAX_SLICES == 64u64
+    // 64 slices at 256^2 RGBA8 = exactly the 16 MiB budget
+    assert RT_MATERIAL_MAX_SLICES * RT_MATERIAL_PX * RT_MATERIAL_PX * 4u64 == 16u64 * 1024u64 * 1024u64
+
+    // ---- material record packing (2 parts) ----
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = w14b_quad(ctx, 1.0, 0.0)?
+        let tex = w14b_quad_tex(ctx)?
+        let p0 = rt_part_material(mesh, RtMaterial.planar(tex, 2u64, 4.0, [0.5, 0.25], 0.3))
+        let p1 = rt_part(mesh)
+        let parts = Vec.with_capacity<RtPart>(2u64)
+        parts.push(p0)
+        parts.push(p1)
+        let recs = rt_material_records(parts.view_of())
+        assert recs.len() == 2u64 * RT_MATERIAL_FLOATS
+        assert recs[0] == 1.0    // planar
+        assert recs[1] == 2.0    // axis
+        assert recs[2] == 4.0    // scale_m
+        assert recs[3] == 0.3    // roughness
+        assert recs[4] == 0.0    // emissive
+        assert recs[5] == 0.0    // facade
+        assert recs[6] == 0.5 && recs[7] == 0.25
+        assert recs[8] == 1.0 && recs[9] == 1.0
+        assert recs[12] == 2.0   // flat
+        assert recs[13] == 0.0
+        assert recs[15] == 1.0   // roughness 1
+        mesh.release(ctx)?
+        tex.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave14b p1 retire queue: batch stamping, batch_end free, immediate outside a batch" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 32u64
+        let rt = ctx.target(w, h)?
+        let cam = w14b_cam(4.0, 0.7)
+        let mesh = w14b_quad(ctx, 1.0, 0.0)?
+        let pos = Vec.with_capacity<f32>(3u64)
+        pos.push(0.0)
+        pos.push(0.0)
+        pos.push(0.0)
+        let col = Vec.with_capacity<f32>(3u64)
+        col.push(1.0)
+        col.push(1.0)
+        col.push(1.0)
+        let cloud = ctx.point_cloud_uniform(pos.view_of(), col.view_of(), 4.0, 1.0)?
+        assert ctx.retire_pending() == 0u64
+
+        // ---- inside a batch: the handle survives the rest of the batch and is
+        // freed by batch_end ----
+        let batch = ctx.batch_begin()?
+        let po = PointOpts.default()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(cloud, cam, po)?
+        ctx.retire_point_cloud(cloud)?
+        assert ctx.retire_pending() == 1u64
+        // still drawable later in the same batch
+        rt.draw_points(cloud, cam, po)?
+        rt.end_frame()?
+        batch.end()?
+        assert ctx.retire_pending() == 0u64
+        // the queue freed it: a later draw must fail BadHandle
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let e_after = try {
+            let _ = rt.draw_points(cloud, cam, po)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert e_after == 1u64
+
+        // ---- mesh / texture / target kinds follow the same rule ----
+        let batch2 = ctx.batch_begin()?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        mesh.release(ctx) catch { _ => {} }
+        rt.end_frame()?
+        // (mesh released above to keep this test short; rebuild one for retirement)
+        let mesh2 = w14b_quad(ctx, 1.0, 0.0)?
+        ctx.retire_mesh(mesh2)?
+        let tex2 = w14b_quad_tex(ctx)?
+        ctx.retire_texture(tex2)?
+        assert ctx.retire_pending() == 2u64
+        batch2.end()?
+        assert ctx.retire_pending() == 0u64
+
+        // ---- outside a batch: immediate free, nothing queued ----
+        let mesh3 = w14b_quad(ctx, 1.0, 0.0)?
+        ctx.retire_mesh(mesh3)?
+        assert ctx.retire_pending() == 0u64
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let e_now = try {
+            let _ = rt.draw_mesh(mesh3, cam, MeshOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert e_now == 1u64
+        // drain outside a batch is a no-op
+        assert ctx.retire_drain() == 0u64
+        // an aborted batch still frees its queue
+        let mesh4 = w14b_quad(ctx, 1.0, 0.0)?
+        let batch3 = ctx.batch_begin()?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh4, cam, MeshOpts.default())?
+        ctx.retire_mesh(mesh4)?
+        rt.end_frame()?
+        assert ctx.retire_pending() == 1u64
+        batch3.abort()
+        assert ctx.retire_pending() == 0u64
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P1.4: linear-HDR downsample (SSAA support)
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p1 downsample: box mean is exact on a 2x block pattern, deterministic, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let sw = 32u64
+        let sh = 32u64
+        let dw = 16u64
+        let dh = 16u64
+        let src = ctx.target_opts(TargetOpts { w: sw, h: sh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
+        // 4x4 blocks of 8x8 px, alternating 0.25 / 0.75 linear grey.
+        let t_dark = w14b_solid_tex(ctx, 64u8, 64u8, 64u8)?     // 64/255 = 0.251 (sRGB decode)
+        let t_light = w14b_solid_tex(ctx, 191u8, 191u8, 191u8)? // 191/255
+        src.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let by = 0u64
+        while by < 4u64 {
+            let bx = 0u64
+            while bx < 4u64 {
+                let even = (bx + by) % 2u64 == 0u64
+                let t = if even { t_dark } else { t_light }
+                let q = QuadOpts.default()
+                // affine quad: unit (u,v) -> pixel (a*u + b*v + tx, c*u + d*v + ty)
+                let tr = QuadTransform { a: 8.0, b: 0.0, c: 0.0, d: 8.0, tx: bx.to_f32() * 8.0, ty: by.to_f32() * 8.0 }
+                src.draw_textured_quad(t, tr, q)?
+                bx += 1u64
+            }
+            by += 1u64
+        }
+        src.end_frame()?
+        let chain = ctx.post_chain()?
+        let dst = ctx.target(dw, dh)?
+        chain.process_downsample(src, dst, .Box2x2)?
+        let img = dst.readback_rgba8()?
+        // Each 4x4 destination block averages one 8x8 source block: dark blocks
+        // must read one byte value, light blocks another, and dark < light.
+        let dark0 = w14b_px(img, 2u64, 2u64)   // dst block (0,0) -> dark
+        let light0 = w14b_px(img, 6u64, 2u64)  // dst block (1,0) -> light
+        let light1 = w14b_px(img, 2u64, 6u64)  // dst block (0,1) -> light
+        let dark1 = w14b_px(img, 6u64, 6u64)   // dst block (1,1) -> dark
+        assert dark0[0] == dark1[0]
+        assert light0[0] == light1[0]
+        assert light0[0].to_u64() > dark0[0].to_u64() + 30u64
+        // uniform inside a block (box of a constant block is that constant)
+        let same = w14b_px(img, 1u64, 1u64)
+        assert w14b_abs_diff(same[0], dark0[0]) <= 1u64
+        // determinism: a second run is byte-identical
+        let dst2 = ctx.target(dw, dh)?
+        chain.process_downsample(src, dst2, .Box2x2)?
+        let img2 = dst2.readback_rgba8()?
+        let diffs = 0u64
+        for i in 0..img.rgba.len() {
+            if img.rgba[i] != img2.rgba[i] { diffs += 1u64 }
+        }
+        assert diffs == 0u64
+        // Lanczos2 also runs on the same source and keeps the block ordering
+        let dst3 = ctx.target(dw, dh)?
+        chain.process_downsample(src, dst3, .Lanczos2)?
+        let img3 = dst3.readback_rgba8()?
+        let l_dark = w14b_px(img3, 2u64, 2u64)
+        let l_light = w14b_px(img3, 6u64, 2u64)
+        assert l_light[0] > l_dark[0]
+        // typed errors: non-integer fraction, wrong source format, depth-only dst
+        let odd = ctx.target(20u64, 20u64)?
+        let e1 = try {
+            let _ = chain.process_downsample(src, odd, .Box2x2)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e1 == 1u64
+        let ldr = ctx.target(sw, sh)?
+        let e2 = try {
+            let _ = chain.process_downsample(ldr, dst, .Box2x2)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e2 == 1u64
+        let dtg = ctx.depth_target(dw, dh)?
+        let e3 = try {
+            let _ = chain.process_downsample(src, dtg, .Box2x2)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e3 == 1u64
+        t_dark.release(ctx)?
+        t_light.release(ctx)?
+        odd.release()?
+        ldr.release()?
+        dtg.release()?
+        dst.release()?
+        dst2.release()?
+        dst3.release()?
+        src.release()?
+        chain.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P1.2: ray-hit material sampling (mesh UV, planar UV, flat fallback)
+// ---------------------------------------------------------------------------------------------
+
+test "wave14b p1 rt hit material: textured mesh-UV hits, planar UV hits, flat fallback, stats" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        if !ctx.rt_supports() {
+            ctx.drop()
+            return
+        }
+        let w = 32u64
+        let h = 32u64
+        let out = ctx.target(w, h)?
+        let quad = w14b_quad(ctx, 2.0, 0.0)?
+        let tex = w14b_quad_tex(ctx)?
+        let cam = w14b_cam(4.0, 0.7)
+        // Sun straight at the quad, no ambient: hit colour == albedo.
+        let rig = MeshOpts.default()
+        rig.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        rig.sun_color = [1.0, 1.0, 1.0]
+        rig.ambient = [0.0, 0.0, 0.0]
+        let opts = RtTraceOpts.default()
+        opts.rig = rig
+        opts.clear = [0.0, 0.0, 0.0, 1.0]
+        opts.max_distance_m = 50.0
+
+        // ---- mesh-UV textured hit ----
+        let parts = Vec.with_capacity<RtPart>(1u64)
+        parts.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+        let scene = ctx.rt_scene_hits(parts.view_of())?
+        assert scene.parts == 1u64
+        assert scene.material_bytes == 256u64 * 256u64 * 4u64
+        assert scene.hit_bytes == 4u64 * 32u64 + 6u64 * 4u64 + 48u64
+        assert RtScene.material_bytes(scene) == scene.material_bytes
+        let st = ctx.rt_trace(out, cam, scene, opts)?
+        assert st.rays == w * h
+        assert st.hits > 0u64
+        let img = out.readback_rgba8()?
+        // The quad fills the frame; quadrant texel colours (sRGB bytes).
+        let tl = w14b_px(img, 4u64, 4u64)
+        let tr = w14b_px(img, w - 5u64, 4u64)
+        let bl = w14b_px(img, 4u64, h - 5u64)
+        let br = w14b_px(img, w - 5u64, h - 5u64)
+        assert tl[0] > 200u8 && tl[1] < 40u8 && tl[2] < 40u8
+        assert tr[1] > 200u8 && tr[0] < 40u8 && tr[2] < 40u8
+        assert bl[2] > 200u8 && bl[0] < 40u8 && bl[1] < 40u8
+        assert br[0] > 200u8 && br[1] > 200u8 && br[2] > 200u8
+        scene.release(ctx)?
+
+        // ---- planar UV hit: same tile, world-projected (quad spans -2..2 m) ----
+        let parts_p = Vec.with_capacity<RtPart>(1u64)
+        parts_p.push(rt_part_material(quad, RtMaterial.planar(tex, 2u64, 4.0, [0.5, 0.5], 0.4)))
+        let scene_p = ctx.rt_scene_hits(parts_p.view_of())?
+        let st_p = ctx.rt_trace(out, cam, scene_p, opts)?
+        assert st_p.hits > 0u64
+        let img_p = out.readback_rgba8()?
+        let p_tl = w14b_px(img_p, 4u64, 4u64)
+        let p_br = w14b_px(img_p, w - 5u64, h - 5u64)
+        // Planar v runs along +world y, so the world top-left of the quad maps to
+        // uv (0, 1) = the tile's bottom-left (blue) and the world bottom-right to
+        // uv (1, 0) = the tile's top-right (green).
+        assert p_tl[2] > 200u8 && p_tl[0] < 40u8 && p_tl[1] < 40u8
+        assert p_br[1] > 200u8 && p_br[0] < 40u8 && p_br[2] < 40u8
+        scene_p.release(ctx)?
+
+        // ---- flat fallback: no texture -> uniform grey across the hit surface ----
+        let parts_f = Vec.with_capacity<RtPart>(1u64)
+        parts_f.push(rt_part(quad))
+        let scene_f = ctx.rt_scene_hits(parts_f.view_of())?
+        assert scene_f.material_bytes == 0u64
+        let st_f = ctx.rt_trace(out, cam, scene_f, opts)?
+        assert st_f.hits > 0u64
+        let img_f = out.readback_rgba8()?
+        let f_tl = w14b_px(img_f, 4u64, 4u64)
+        let f_br = w14b_px(img_f, w - 5u64, h - 5u64)
+        assert w14b_abs_diff(f_tl[0], f_br[0]) <= 1u64
+        assert w14b_abs_diff(f_tl[1], f_br[1]) <= 1u64
+        // flat albedo 0.5 * sun 1.0 -> ~0.5 linear -> ~188 sRGB (accept 184..192)
+        assert f_tl[0] > 184u8 && f_tl[0] < 192u8
+        scene_f.release(ctx)?
+
+        // ---- typed errors: a capability-only scene has no hit data ----
+        let cap = ctx.rt_scene(parts_f.view_of())?
+        let e = try {
+            let s = ctx.rt_trace(out, cam, cap, opts)?
+            let _ = s.rays
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e == 1u64
+        cap.release(ctx)?
+
+        quad.release(ctx)?
+        tex.release(ctx)?
+        out.release()?
+        ctx.drop()
+    }
+}

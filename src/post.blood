@@ -283,3 +283,86 @@ pub fn PostChain.process_ssr(
         fail map_error(rc)
     }
 }
+
+// --- v0.18.0: linear-HDR downsample (SSAA support) -------------------------------------------
+
+/// Downsample filter for `PostChain.process_downsample` (v0.18.0).
+@derive(Copy, Eq, Show)
+pub enum Downsampler {
+    /// Box filter: the destination texel is the plain mean of its `kx × ky`
+    /// source texels (exact for an integer factor — a 2×2 box of a 2× pattern is
+    /// the exact block mean).
+    Box2x2
+    /// Scaled separable Lanczos-2: `L(t) = sinc(t) * sinc(t/2)` for `|t| < 2`
+    /// with the kernel half-width stretched to `2 * k` source texels and the
+    /// weights normalised. Sharper than a box, mild ringing on hard edges.
+    Lanczos2
+}
+
+/// Code for the bridge `mode` argument.
+pub fn Downsampler.code(d: Downsampler) -> u64 {
+    match d {
+        .Box2x2 => 0u64
+        .Lanczos2 => 1u64
+    }
+}
+
+/// Scaled Lanczos-2 kernel weight at kernel-space distance `t` (pure; the CPU
+/// mirror of the shader's `g3d_lanczos2`): `sinc(t) * sinc(t/2)` for `|t| < 2`,
+/// `1` at `t = 0`, `0` outside. The shader evaluates it at
+/// `t = (src_texel_centre - dst_centre) / k`, so the kernel's half-width is
+/// `2 * k` source texels.
+pub fn lanczos2_weight(t: f32) -> f32 {
+    let a = if t < 0.0 { -t } else { t }
+    if a < 1.0e-6 {
+        return 1.0
+    }
+    if a >= 2.0 {
+        return 0.0
+    }
+    let p0 = std.f32.PI * a
+    let p1 = 0.5 * p0
+    (std.f32.sin(p0) / p0) * (std.f32.sin(p1) / p1)
+}
+
+/// Renders `src` at a coarser resolution into `dst` in linear HDR (v0.18.0) —
+/// the SSAA path: render the scene into an `Rgba16f` target at 2× the display
+/// pixel size (`samples = 1`), then run bloom/tonemap at 1× from the
+/// downsampled result.
+///
+/// - `src` must be an `Rgba16f` target (`samples` 1 or 4 — the resolved colour is
+///   read) with at least one completed frame;
+/// - `dst` must be `src.w = dst.w * kx` and `src.h = dst.h * ky` with integer
+///   `kx`, `ky` in `1..=8`; `dst` may be `Rgba16f` (HDR chain) or `Srgba8`
+///   (display/readback path — the result is sRGB-encoded on write);
+/// - neither target may have an open frame.
+///
+/// Fails `.UnsupportedFormat` when `src` is not `Rgba16f` or `dst` is
+/// depth-only, `.BadInput` for a factor outside 1..=8 or a size that is not an
+/// exact integer fraction, `.FrameState` while a frame is open or before `src`'s
+/// first completed frame, `.BadHandle` for a stale target/chain.
+pub fn PostChain.process_downsample(
+    chain: PostChain,
+    src: RenderTarget,
+    dst: RenderTarget,
+    d: Downsampler,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if src.format is .Srgba8 {
+        fail .UnsupportedFormat
+    }
+    if dst.depth_only {
+        fail .UnsupportedFormat
+    }
+    if src.w % dst.w != 0u64 || src.h % dst.h != 0u64 {
+        fail .BadInput
+    }
+    let kx = src.w / dst.w
+    let ky = src.h / dst.h
+    if kx < 1u64 || kx > 8u64 || ky < 1u64 || ky > 8u64 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_post_downsample(src.ctx.handle, chain.id, src.id, dst.id, Downsampler.code(d), kx, ky)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

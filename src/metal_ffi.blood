@@ -39,6 +39,14 @@ pub extern service GpuMetal {
     fn gpu3d_ctx_rt_scene_bound(ctx: u64) -> u64 = "gpu3d_ctx_rt_scene_bound"
     fn gpu3d_rt_info(ctx: u64, rid: u64, mut out: [f32]) -> i64 = "gpu3d_rt_info"
     fn gpu3d_rt_stats(ctx: u64, rid: u64, mut out: [f32]) -> i64 = "gpu3d_rt_stats"
+    // v0.18.0: ray-hit material scene build + fullscreen trace pass + stats.
+    fn gpu3d_rt_scene_new_hits(ctx: u64, mesh_ids: [u64], recs: [f32], tex_ids: [u64]) -> i64 = "gpu3d_rt_scene_new_hits"
+    fn gpu3d_rt_trace(ctx: u64, out: u64, rid: u64, params: [f32], shadow_id: u64, probe_tex_id: u64) -> i64 = "gpu3d_rt_trace"
+    fn gpu3d_rt_stats_read(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_rt_stats_read"
+    // v0.18.0: deferred release queue (kind 1 points, 2 mesh, 3 texture, 4 target).
+    fn gpu3d_retire_add(ctx: u64, kind: u64, oid: u64) -> i64 = "gpu3d_retire_add"
+    fn gpu3d_retire_pending(ctx: u64) -> i64 = "gpu3d_retire_pending"
+    fn gpu3d_retire_drain(ctx: u64) -> i64 = "gpu3d_retire_drain"
     fn gpu3d_ctx_set_ssr_mode(ctx: u64, mode: u64) -> i64 = "gpu3d_ctx_set_ssr_mode"
     fn gpu3d_ctx_ssr_replace(ctx: u64) -> i64 = "gpu3d_ctx_ssr_replace"
     fn gpu3d_ctx_set_time(ctx: u64, t: f32) -> i64 = "gpu3d_ctx_set_time"
@@ -96,6 +104,8 @@ pub extern service GpuMetal {
     fn gpu3d_post_free(ctx: u64, id: u64) -> i64 = "gpu3d_post_free"
     fn gpu3d_post_process(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64, look_on: u64, contrast: f32, saturation: f32, split_tone: f32, vignette: f32, shoulder: f32) -> i64 = "gpu3d_post_process"
     fn gpu3d_post_process_ssr(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64, look_on: u64, contrast: f32, saturation: f32, split_tone: f32, vignette: f32, shoulder: f32, ssr: u64) -> i64 = "gpu3d_post_process_ssr"
+    // v0.18.0: linear-HDR downsample (mode 0 = Box2x2, 1 = Lanczos2).
+    fn gpu3d_post_downsample(ctx: u64, id: u64, src: u64, dst: u64, mode: u64, kx: u64, ky: u64) -> i64 = "gpu3d_post_downsample"
 
     fn gpu3d_ssr_new(ctx: u64) -> i64 = "gpu3d_ssr_new"
     fn gpu3d_ssr_free(ctx: u64, id: u64) -> i64 = "gpu3d_ssr_free"

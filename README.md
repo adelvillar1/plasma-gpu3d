@@ -23,7 +23,11 @@ multi-geometry BLAS capability in a separate RT MSL library,
 LessEqual/no-write depth state, `MeshOpts.pane_sheen` (Fresnel env reflection
 x ORM-alpha pane mask, params in `mat_params8.zw`, 0.80 headroom guard), point
 sprite size clamp + non-finite sanitiser (KI-71), `ShadowConfig` extent
-helpers 280 -> 560 m), instanced
+helpers 280 -> 560 m; v0.18.0: 1× depth-only target + working
+`DepthFunc.EqualNoWrite` front-most gate, ray-hit material sampling
+(`RtMaterial`/`UvMap`, material-array texels, `rt_scene_hits` + `rt_trace`,
+shadow/probe/roughness-cone shading), deferred release queue
+(`retire_*`), linear-HDR `process_downsample` Box2x2/Lanczos2 for SSAA), instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -33,10 +37,66 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.17.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.18.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.18.0 adds the **Wave 14B Phase P1 engine plumbing**; every default path is
+byte-identical to v0.17.0 (all 144 prior tests unchanged and all pinned hashes
+pass; every new field defaults to the v0.17 behaviour, no uniform lane is added):
+- **1× depth-only target** (`TargetOpts.depth_only`, `ctx.depth_target(w, h)`):
+  a single-sample `Depth32Float` texture (`ShaderRead`) and **no colour
+  allocation** — `colorAttachments[0].pixelFormat = MTLPixelFormatInvalid`
+  (**4.3 MiB** at 1280×880 instead of 12.9 MiB colour+depth). Draw opaque
+  occluders/receivers into it with `draw_mesh_depth` (the pass writes depth only),
+  read it with `readback_depth_f32`, or use it as the front-most gate for the RT
+  work in P2/0R3. `readback_rgba8`/presentation on it fail `.UnsupportedFormat`;
+  `samples = 4` is `.BadInput`. Proved equal to a colour target's 1× pre-pass
+  depth (byte-identical depth arrays).
+- **`DepthFunc` / `MeshOpts.depth_func`** (default `.LessEqualWrite`): the lit-mesh
+  PSO now declares `depthAttachmentPixelFormat = Depth32Float` (KI-72 / 0R2
+  finding 1 — a pipeline that omits it silently ignored the compare function) and
+  the bridge caches an `MTLCompareFunctionEqual` / no-write state. `.EqualNoWrite`
+  (draw flags bit **256**, requires `depth_write = false`) shades **only the
+  fragment whose depth matches a 1× pre-pass written by the same raster**; the
+  test proves an occluded fragment is rejected and the front-most one passes
+  (`.Always` / bit 512 and the default path paint the same quad, so the rejection
+  is the EQUAL state). MSAA-resolved depth is still not equality-comparable.
+- **Ray-hit material sampling** (`RtPart.material: RtMaterial`): `RtMaterial
+  { texture, uv: UvMap { Mesh, Planar { axis, scale_m, offset }, Flat }, roughness,
+  emissive, facade_grid }`; `ctx.rt_scene_hits(parts)` builds the same identity
+  BLAS **plus** a flat pos+normal+uv vertex copy, the flat index copy, a 48 B
+  per-geometry record table and one 256² RGBA8 sRGB **material-array slice per
+  textured part** (`≤ 64` slices = **16 MiB** ceiling). `ctx.rt_trace(out, cam,
+  scene, opts)` is one fullscreen trace pass: primary-hit shading
+  (`RtTraceMode.Shade`: barycentric-interpolated normal + UV, real texel lookup,
+  sun shadow 1-tap, probe-atlas fill, emissive, optional facade window grid) or a
+  **roughness-coned reflection** hit (`RtTraceMode.Reflect`, env-gradient miss),
+  with live `RtTraceStats { rays, hits, ms }`. `rt_scene` (v0.16) stays the
+  capability-only build; measured 640×440: shade **0.58 ms**, reflect **0.65 ms**
+  for 281,600 rays on a 6-tri ray hit-data scene (BENCH.md).
+- **Deferred release queue** (`retire_mesh/retire_point_cloud/retire_texture/
+  retire_target`, `retire_pending`, `retire_drain`): inside a `FrameBatch` the
+  handle is stamped with the batch index, stays drawable for the rest of that
+  batch and is freed by `batch_end` (after commit+wait) / `batch_abort` /
+  `retire_drain`; **outside a batch it frees immediately** (the v0.17 contract).
+  This supersedes the "no library-side deferred release yet" note: the
+  release-and-reupload pattern no longer needs app-side deferral.
+- **`PostChain.process_downsample(src, dst, Downsampler)`** (`Box2x2` /
+  `Lanczos2`, linear HDR, any integer factor 1..=8): the SSAA flow — render the
+  HDR target at 2× pixel size with `samples = 1`, downsample to 1× and run
+  bloom/tonemap at 1×. Measured 1280×880 → 640×440: box **0.58 ms**, Lanczos2
+  **3.24 ms**, byte-deterministic.
+- **Tests**: 6 new tests in `tests/wave14b_p1_tests.blood` (**150 total**); 2 new
+  bench scenes (`src/bench_v18.blood`).
+- **Known issues**: KI-77..KI-82 in [docs/known-issues.md](docs/known-issues.md).
+- **Migration (struct literals):** `TargetOpts` +`depth_only`, `MeshOpts`
+  +`depth_func`, `RtPart` +`material`, `RtScene` +`material_bytes`/`hit_bytes`,
+  `ProbesInfo` +`texture_id`, `RenderTarget` +`depth_only` (consumers that build
+  these literals must add the fields; `TargetOpts.new`, `MeshOpts.default()`,
+  `rt_part`, `RtMaterial.flat()` fill them). No FFI signature changes to existing
+  entry points; the uniform block stays **192 floats**.
 
 v0.15.0 adds the **Wave 12 Phase 1 engine surface**; every default path is
 byte-identical to v0.14.0 wherever the new feature is off (all pinned
@@ -777,7 +837,7 @@ objects.
 | `GpuContext.drop(mut ctx: GpuContext)` | Release the context and all objects still in it. |
 | `GpuContext.target(ctx, w: u64, h: u64) -> RenderTarget fails { GpuError }` | `RGBA8Unorm_sRGB` colour target + `Depth32Float` depth. `.BadInput` for zero size, `.TooLarge { w, h }` past limits. |
 | `GpuContext.target_with_format(ctx, w, h, format: TargetFormat) -> RenderTarget fails { GpuError }` | Same with `TargetFormat.Srgba8` or `TargetFormat.Rgba16f` (linear half-float HDR scene target for `PostChain`). |
-| `TargetOpts { w, h, format, samples, depth_readable }` (`@derive(Copy)`), `TargetOpts.new(w, h)` (v0.7.0) | Target creation options: `TargetOpts.new(w, h)` = `Srgba8`, `samples` 1 (`TARGET_SAMPLES_1X`), `depth_readable` false. `samples` accepts `1` or `4` (`TARGET_SAMPLES_4X`); `depth_readable` enables depth sampling/readback. |
+| `TargetOpts { w, h, format, samples, depth_readable, depth_only }` (`@derive(Copy)`), `TargetOpts.new(w, h)` (v0.7.0; `depth_only` v0.18.0) | Target creation options: `TargetOpts.new(w, h)` = `Srgba8`, `samples` 1 (`TARGET_SAMPLES_1X`), `depth_readable` false, `depth_only` false. `depth_only = true` allocates a 1× `Depth32Float` with **no colour texture** (see `GpuContext.depth_target`). `samples` accepts `1` or `4` (`TARGET_SAMPLES_4X`); `depth_readable` enables depth sampling/readback. |
 | `GpuContext.target_opts(ctx, opts: TargetOpts) -> RenderTarget fails { GpuError }` (v0.7.0) | Creates a target from `TargetOpts`: 4× MSAA (Rgba16f only) renders into multisample colour + `Depth32Float` and resolves into single-sample textures (colour always; depth when `depth_readable`); `depth_readable` sets `Depth32Float` ShaderRead and `Store` at 1×. Fails `.BadInput` (zero size, sample count not 1/4), `.UnsupportedFormat` (4× on `Srgba8` or no 4× support), `.TooLarge { w, h }`. `RenderTarget` exposes `samples: u64` and `depth_readable: bool`. |
 | `RenderTarget.readback_depth_f32(rt) -> Vec<f32> fails { GpuError }` (v0.7.0) | Reads `w * h` f32 NDC depths (0 near .. 1 far, row-major top-to-bottom) from a target created with `depth_readable = true` (4× reads the resolved depth). `.UnsupportedFormat` when depth is not readable, `.FrameState` while open / before the first frame. |
 | `RenderTarget.release(rt) fails { GpuError }` | Free the target textures (fails `.FrameState` while a frame is open, `.BadHandle` on double release). |
@@ -845,6 +905,19 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage, normal_texture, normal_strength, roughness, specular, metallic, env_reflect, translucency, orm_texture, detail_texture, detail_scale, detail_strength, detail_world_uv, detail_normal, aerial, wind, backlight_floor, detail2_texture, detail2_scale, detail2_strength, detail_parallax, detail_parallax_steps, leaf_transmission, ssr, probes, alpha_from_orm, depth_write, pane_sheen, pane_sheen_strength, pane_sheen_power }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×), **material v2 (v0.12.0): normal_texture `.None`, normal_strength 0, roughness 1.0, specular 0.0, metallic 0.0, env_reflect 0.0, translucency 0.0**; **material v3 (v0.13.0): orm_texture `.None`, detail_texture `.None`, detail_scale 1.0, detail_strength 0.25, detail_world_uv false, detail_normal false (v0.13.1), aerial `.None`, wind `.None`, backlight_floor 0.0**; **v0.14.0: detail2_texture `.None`, detail2_scale 1.0, detail2_strength 0.0, detail_parallax 0.0, detail_parallax_steps 8, leaf_transmission false, ssr false**; **v0.16.0: probes false, alpha_from_orm false**; **v0.17.0: depth_write true, pane_sheen false, pane_sheen_strength 0.0, pane_sheen_power 5.0** (all-neutral defaults keep the v0.11..v0.16 paths byte-identical; see the v0.13.0/v0.13.1/v0.14.0/v0.16.0/v0.17.0 API sections). |
 | `alpha_cutoff_valid(cutoff: f32) -> bool` (v0.10.0, pure) | True when `cutoff` is finite and in `[0, 1]` (NaN/±Inf/out-of-range false). `draw_mesh`, `ShadowMap.draw_mesh` and `draw_mesh_depth` fail `.BadInput` for an invalid `alpha_cutoff` before any GPU work. |
 | `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. **v0.10.0:** when `alpha_test` is true the fragment is discarded if sampled texture alpha `< alpha_cutoff` (raw straight alpha; before lighting); when `double_sided` is true back-face culling is disabled and back-facing fragments negate the shading normal (`[[front_facing]]`). `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces unless `double_sided`; `depth_test` = `less_equal` + writes unless `depth_write = false` (v0.17.0: tests `less_equal` without writing depth; draw flags bit 128; ignored when `depth_test = false` and by shadow/AO depth passes). `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write (stored alpha is `albedo.a * alpha`, so an alpha-0 texel with `alpha_test = false` writes RGB with alpha 0). |
+**Depth function (v0.18.0).** `MeshOpts.depth_func` selects the compare function for a
+depth-tested lit draw: `.LessEqualWrite` (default — `less_equal`, writes follow
+`depth_write`, byte-identical to v0.1–v0.17), `.Always` (`always`, no write; same
+state as `depth_test = false`), `.EqualNoWrite` (`equal`, no write). Use the 1×
+depth-only target (`ctx.depth_target`) or a `depth_readable` 1× target to write a
+front-most pre-pass with `draw_mesh_depth` (the receiver included), then shade only
+those fragments with `depth_func = .EqualNoWrite` and `depth_write = false` — the
+receiver pass costs exactly the front-most covered pixels (0R2's requirement for
+textured RT reflections). The pair is validated: `.Always`/`.EqualNoWrite` with
+`depth_write = true` fails `.BadInput` at `draw_mesh`. EQUAL is exact only against a
+single-sample depth buffer written by the same raster; MSAA-resolved depth is not
+equality-comparable (KI-77).
+
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
 | `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
@@ -1157,6 +1230,7 @@ chain.release(ctx)?; out.release()?; hdr.release()?;
 | `PostChain.process(chain, hdr: RenderTarget, out: RenderTarget, settings: PostSettings) fails { GpuError }` | `hdr` must be `Rgba16f` with a completed frame; `out` must be `Srgba8` of the same `w`/`h`; neither may have an open frame. Bright pass `smoothstep(threshold, threshold + 0.01, dot(rgb, (0.299, 0.587, 0.114))) * texel`; 5 mips at `ceil(prev/2)` with `K = [3, 5, 7, 9, 11]` Gaussian coefficients `0.39894 * exp(-0.5 i² / K²) / K` normalized by `c0 + 2·Σc_i`; composite `scene + strength · Σ_i mix(f_i, 1.2 − f_i, radius) · V_i` (`f = {1.0, 0.8, 0.6, 0.4, 0.2}`); `exposure / 0.6`; exact three-r160 `ACESInputMat` + `RRTAndODTFit` + `ACESOutputMat` + `saturate`; written as linear ACES into `Srgba8` (hardware sRGB encode). `bloom_enabled = false` encodes only the composite pass. Fails `.UnsupportedFormat` (formats), `.BadInput` (size mismatch), `.FrameState` (open frame / source without a completed frame), `.BadHandle` (stale target/chain). |
 | `PostChain.process_ssr(chain, hdr: RenderTarget, out: RenderTarget, settings: PostSettings, ssr: SsrPass) fails { GpuError }` (v0.14.0) | Same chain with the `SsrPass.compute` blurred reflection delta added to the scene colour inside the composite before bloom/exposure/ACES (`texture(6)`, enabled by composite `u[6]`; composite alpha clamped to 1 first). Requires `ssr` computed on the same `hdr` (matching size, completed frame; `.BadInput`/`.FrameState` otherwise); `.UnsupportedFormat` when `hdr` is `Srgba8` or `out` is `Rgba16f`; `.BadInput` on size mismatch or pass/size mismatch; `.BadHandle` for stale handles. With no SSR result the image equals `PostChain.process` byte for byte (max diff 0). |
 | `PostChain.release(chain, ctx: GpuContext) fails { GpuError }` | Free the pyramid textures (`.BadHandle` on double release / foreign handle). |
+| `Downsampler { Box2x2, Lanczos2 }`, `PostChain.process_downsample(chain, src, dst, d) fails { GpuError }` (v0.18.0), `lanczos2_weight(t)` | Linear-HDR downsample for SSAA: render the scene into an `Rgba16f` target at 2× the display pixel size (`samples = 1`), downsample to 1×, then bloom/tonemap at 1× (`chain.process(downsampled, out, …)`). `src` must be `Rgba16f` (1× or 4× resolved) with a completed frame; `dst` is `Rgba16f` or `Srgba8` with `src = dst × (kx, ky)`, factors 1..=8; no open frames. `Box2x2` is the exact `kx × ky` mean (identical block values stay identical), `Lanczos2` the scaled separable `sinc(t)·sinc(t/2)` kernel (half-width `2k` source texels, normalised). Fails `.UnsupportedFormat` (src not `Rgba16f`, dst depth-only), `.BadInput` (non-integer factor / out of 1..=8), `.FrameState`, `.BadHandle`. Measured 1280×880 → 640×440: box 0.58 ms, Lanczos2 3.24 ms. |
 
 ### Ambient occlusion (v0.8.0; `src/ao.blood`)
 
@@ -1356,6 +1430,28 @@ sh.release(ctx)?;
   defaults byte-identical; 0G pane_sheen +~0.1 ms loaded at 1280x880, 0 extra
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
+
+### v0.18.0: 1× depth-only target + `DepthFunc`, ray-hit material sampling + trace, deferred release, downsample (`src/context.blood`, `src/draw.blood`, `src/rt.blood`, `src/post.blood`, `src/probes.blood`, `src/readback.blood`, `src/gpu3d_metal.m`, `tests/wave14b_p1_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `TargetOpts.depth_only: bool` (default `false`) | Depth-only target: single-sample `Depth32Float` (`ShaderRead`) and **no colour texture** (`colorAttachments[0].pixelFormat = Invalid`). `samples` must be `1`; `depth_readable` is forced on. 4.3 MiB at 1280×880. |
+| `GpuContext.depth_target(ctx, w, h) -> RenderTarget` | Convenience for `TargetOpts { depth_only: true }`. Draw into it with `draw_mesh_depth`, read it with `readback_depth_f32`; `readback_rgba8`/`png`/presentation fail `.UnsupportedFormat`. |
+| `RenderTarget.depth_only: bool` | True for a depth-only target (mirrors `TargetOpts.depth_only`). |
+| `DepthFunc { LessEqualWrite, Always, EqualNoWrite }` (`@derive(Copy, Eq, Show)`) | Depth compare function: `LessEqualWrite` (default; `less_equal`, writes follow `depth_write`), `Always` (`always`, no write), `EqualNoWrite` (`equal`, no write — only fragments whose depth matches a pre-pass written by the same 1× raster). |
+| `MeshOpts.depth_func: DepthFunc` | Per-draw depth function. Draw flags bit **256** = `EqualNoWrite`, bit **512** = `Always`; the pair is validated (`mat_params_valid`: `.Always`/`.EqualNoWrite` require `depth_write = false`, else `.BadInput`). The lit-mesh PSO now declares `depthAttachmentPixelFormat` (KI-72 / 0R2 finding 1). |
+| `UvMap { Mesh, Planar { axis: u64, scale_m: f32, offset: [f32; 2] }, Flat }` | Ray-hit UV source: mesh vertex UVs interpolated at the barycentric coordinate, planar world projection (axis 0 → `(z, y)`, 1 → `(x, z)`, 2 → `(x, y)`; `u = proj/scale + offset`), or flat (tile centre texel). |
+| `RtMaterial { texture: Option<Texture>, uv: UvMap, roughness: f32, emissive: f32, facade_grid: bool }` | Ray-hit material. `RtMaterial.flat()` (no texture, `Flat`, roughness 1), `RtMaterial.mesh_uv(tex, rough)`, `RtMaterial.planar(tex, axis, scale_m, offset, rough)`; `rt_material_valid(m)`. Textures must be uploaded `srgb = true` (the array is `RGBA8Unorm_sRGB`). |
+| `RtPart.material: RtMaterial` | New field; `rt_part(mesh)` = flat material, `rt_part_material(mesh, mat)` = explicit. |
+| `GpuContext.rt_scene_hits(ctx, parts) -> RtScene` | Identity BLAS + hit data: flat pos+normal+uv vertex copy (8 floats/vertex, base-indexed per part), flat index copy, 48 B per-geometry record (`vbase, ibase, flags, slice, (scale_m, off_u, off_v, roughness), (emissive, uv_scale_u, uv_scale_v, 0)`), one 256² RGBA8 sRGB material-array slice per textured part (≤ 64 slices = 16 MiB). Validates materials, identity models, ≤ 4096 parts, ≤ 64 textured parts. |
+| `RtScene.material_bytes(s) -> u64`, `RtScene.hit_data_bytes(s) -> u64` | Bytes of the material array (0 when no part has a texture) and of the hit side buffers. Also carried in `RtScene.material_bytes`/`hit_bytes`. |
+| `RtTraceMode { Shade, Reflect }`, `RtTraceOpts { mode, rig: MeshOpts, clear: [f32; 4], max_distance_m: f32, cone_rough_scale: f32, shadow: Option<ShadowMap>, hemi: Option<Hemi> }`, `RtTraceOpts.default()` | Trace pass options. `rig` fills the 192-float mesh uniform block (sun/ambient/emissive/env bands/shadow config); the probe tail is stamped from the context probe state. |
+| `GpuContext.rt_trace(ctx, out, cam, scene, opts) -> RtTraceStats` | One fullscreen trace pass into `out` (`Srgba8` or `Rgba16f`, no open frame): `Shade` shades the primary hit (barycentric normal+UV, real texel lookup, 1-tap sun shadow, probe-atlas fill, emissive, optional facade grid); `Reflect` traces a roughness-coned reflection ray and shades that hit (env-gradient on a miss). Camera basis / `tan(fov/2)` / aspect (`out.w/out.h`) are computed on the CPU. Fails `.UnsupportedFormat` for a `rt_scene` (capability-only, no hit data) or a depth-only `out`. |
+| `RtTraceStats { rays: u64, hits: u64, ms: f64 }` | Rays traced, rays that hit, pass wall ms. `RtStats.rays`/`hits` (`RtScene.stats`) report the same live counters. |
+| `rt_planar_uv(m, p) -> (f32, f32)`, `rt_bary_uv(uv0, uv1, uv2, bx, by) -> (f32, f32)`, `rt_material_records(parts) -> Vec<f32>`, `RT_MATERIAL_FLOATS = 12`, `RT_FLAT_ALBEDO = 0.5`, `RT_MATERIAL_PX = 256`, `RT_MATERIAL_MAX_SLICES = 64` | Pure helpers: the CPU mirrors of the trace kernel's planar UV, barycentric UV and record packing (used by the tests and callers that mirror the shading). |
+| `RetireKind { PointCloud, Mesh, Texture, Target }`, `ctx.retire_point_cloud/retire_mesh/retire_texture/retire_target(handle)`, `ctx.retire_pending() -> u64`, `ctx.retire_drain() -> u64` | Deferred release queue: inside a batch the handle is stamped with the batch index and freed by `batch_end`/`batch_abort`/`retire_drain`; outside a batch it frees immediately. |
+| `Downsampler { Box2x2, Lanczos2 }`, `PostChain.process_downsample(chain, src, dst, d)`, `lanczos2_weight(t) -> f32` | Linear-HDR downsample (SSAA support): `src` `Rgba16f` (1× or 4× resolved), `dst` `Rgba16f` or `Srgba8`, `src = dst * (kx, ky)`, integer factors 1..=8. `Box2x2` = exact `kx×ky` mean; `Lanczos2` = scaled separable `sinc(t)·sinc(t/2)` kernel (half-width `2k` texels), weights via `lanczos2_weight`. |
+| `ProbesInfo.texture_id: u64` | New field: the bound probe atlas' context-local texture id (0 unbound) — `rt_trace` binds the same atlas to the hit shade. |
 
 ### v0.16.0: FrameBatch + PassTimings, ProbeAtlas, Aerial.sky_sample, RtScene, alpha_from_orm (`src/batch.blood`, `src/probes.blood`, `src/rt.blood`, `src/draw.blood`, `src/pack.blood`, `src/buffers.blood`, `src/ui_bridge.blood`, `src/env_faces.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v16.blood`)
 
@@ -1855,16 +1951,27 @@ What this means for consumers:
    slices into Metal buffers (`MTLStorageModeShared`); the Blood Vec can be
    dropped/reused immediately. Textures are never mutated after upload; to
    change a texture, upload a new one (no mipmaps in v0.2).
-5a. **Release is immediate (v0.17.0 contract).** `PointCloud.release` (and the
-   other `*.release` methods) remove the handle from the context registry at
-   once — they do not wait for the GPU and do not defer while a frame or
-   `FrameBatch` is open. Callers must keep a handle alive until the last
-   command buffer that references it has completed: after `end_frame` /
-   `ShadowMap.end` returns (they wait), or only after `batch_end` with an open
-   batch. Releasing/re-uploading mid-batch can make a queued draw read a freed
-   or recycled buffer (the Wave 14 night-flash root cause — now also bounded by
-   the point-sprite size clamp in `g3d_points_vs`, KI-71). A library-side
-   deferred release is a recorded future KI, not shipped.
+5a. **Release is immediate (v0.17.0 contract) — superseded by the v0.18.0
+   deferred queue.** `PointCloud.release` (and the other `*.release` methods)
+   remove the handle from the context registry at once — they do not wait for
+   the GPU and do not defer while a frame or `FrameBatch` is open. Callers must
+   keep a handle alive until the last command buffer that references it has
+   completed: after `end_frame` / `ShadowMap.end` returns (they wait), or only
+   after `batch_end` with an open batch. Releasing/re-uploading mid-batch can
+   make a queued draw read a freed or recycled buffer (the Wave 14 night-flash
+   root cause — also bounded by the point-sprite size clamp in `g3d_points_vs`,
+   KI-71).
+5b. **Deferred release (v0.18.0).** `ctx.retire_point_cloud` / `retire_mesh` /
+   `retire_texture` / `retire_target` are the safe release path for the
+   release-and-reupload pattern: **inside a `FrameBatch`** the handle is queued
+   and stamped with that batch's index, stays drawable for the rest of the
+   batch, and is freed by `batch_end` (after its commit + wait), `batch_abort`
+   (the aborted batch never executed) or an explicit `retire_drain`; **outside a
+   batch** it frees immediately (identical to `*.release`). `retire_pending`
+   reports the queue depth, so a QA hook can assert it drains. The queued handle
+   is invalid only after the batch completes — a draw that still references it
+   later in the same batch is safe, which is exactly the contract the Wave 14
+   night-flash needed.
 6. **External presentation retains.** `present_to_window` hands the target's
    `MTLTexture` pointer to pkg/ui, which retains it only while bound (rebind or
    `Window.clear_external` releases pkg/ui's reference). gpu3d keeps its own

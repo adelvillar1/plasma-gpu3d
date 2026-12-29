@@ -212,7 +212,23 @@ pub fn Aerial.new_sky(
 }
 
 /// Options for `rt.draw_mesh(...)`.
+/// Depth compare function for a lit-mesh draw (v0.18.0). See
+/// `MeshOpts.depth_func`.
+@derive(Copy, Eq, Show)
+pub enum DepthFunc {
+    /// `less_equal`, depth writes follow `MeshOpts.depth_write` (default; the
+    /// v0.1–v0.17 behaviour).
+    LessEqualWrite
+    /// `always`, no depth write (same state as `depth_test = false`).
+    Always
+    /// `equal`, no depth write: only fragments whose depth matches a depth-only
+    /// pre-pass written earlier in the same 1x frame pass. Requires
+    /// `depth_write = false`.
+    EqualNoWrite
+}
+
 pub struct MeshOpts {
+
     /// Model matrix (column-major f32). Its upper-left 3x3 must be invertible
     /// (a singular model fails `.BadInput`).
     pub model: geom.Mat4
@@ -267,6 +283,19 @@ pub struct MeshOpts {
     /// when `depth_test` is `false` (already no-write) and by the depth-only
     /// shadow/AO passes. Default `true` keeps v0.1–v0.16 output byte-identical.
     pub depth_write: bool
+    /// Depth compare function for a depth-tested draw (v0.18.0; default
+    /// `.LessEqualWrite`). `DepthFunc.EqualNoWrite` compares `equal` and writes
+    /// no depth, so only the fragment whose depth *matches* the depth buffer
+    /// written by an earlier depth-only pre-pass shades — the front-most gate
+    /// (0R2). Requires `depth_write = false` (the pair is validated at
+    /// `draw_mesh`: `.BadInput` for `EqualNoWrite`/`Always` with
+    /// `depth_write = true`). Meaningful only on a single-sample target whose
+    /// depth was written by the same raster in this frame; MSAA-resolved depth
+    /// is not equality-comparable (KI-72). `DepthFunc.Always` = compare
+    /// `always`, no write (same state as `depth_test = false`). Draw flags
+    /// bit **256** = `EqualNoWrite`, bit **512** = `Always`. Default
+    /// `.LessEqualWrite` keeps v0.1–v0.17 output byte-identical.
+    pub depth_func: DepthFunc
     /// Counts as a shadow-map caster in `ShadowMap.draw_mesh` (v0.6.0).
     /// Default `false`; ignored by `RenderTarget.draw_mesh` (main pass).
     pub cast_shadow: bool
@@ -574,6 +603,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         cull_back: true,
         depth_test: true,
         depth_write: true,
+        depth_func: .LessEqualWrite,
         cast_shadow: false,
         receive_shadow: true,
         ao: false,
@@ -625,6 +655,13 @@ pub fn MeshOpts.default() -> MeshOpts {
 /// validate the rest.
 pub fn mat_params_valid(opts: MeshOpts) -> bool {
     let ok = opts.normal_strength - opts.normal_strength == 0.0
+    // v0.18.0: depth-state pair. EqualNoWrite / Always compare without writing,
+    // so depth_write must be false; LessEqualWrite accepts either depth_write.
+    let ok = ok && match opts.depth_func {
+        .LessEqualWrite => true,
+        .Always => !opts.depth_write,
+        .EqualNoWrite => !opts.depth_write,
+    }
     let ok = ok && opts.normal_strength >= 0.0
     let ok = ok && opts.roughness >= 0.0 && opts.roughness <= 1.0
     let ok = ok && opts.specular >= 0.0 && opts.specular <= 1.0
@@ -981,6 +1018,11 @@ pub fn RenderTarget.draw_mesh(
         + (if opts.double_sided { 32u64 } else { 0u64 })
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
+        + (match opts.depth_func {
+            .LessEqualWrite => 0u64
+            .Always => 512u64
+            .EqualNoWrite => 256u64
+        })
     let rc = GpuMetal.gpu3d_draw_mesh(
         rt.ctx.handle,
         rt.id,
@@ -1073,6 +1115,11 @@ pub fn RenderTarget.draw_mesh_instanced(
         + (if opts.double_sided { 32u64 } else { 0u64 })
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
+        + (match opts.depth_func {
+            .LessEqualWrite => 0u64
+            .Always => 512u64
+            .EqualNoWrite => 256u64
+        })
     let rc = GpuMetal.gpu3d_draw_mesh_inst(
         rt.ctx.handle,
         rt.id,

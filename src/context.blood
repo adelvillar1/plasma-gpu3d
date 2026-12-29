@@ -98,12 +98,26 @@ pub struct TargetOpts {
     /// `true`: the depth buffer is readable (`readback_depth_f32`); with 4x MSAA
     /// the MSAA depth is resolved into a single-sample `Depth32Float` texture.
     pub depth_readable: bool
+    /// Depth-only target (v0.18.0; default `false`): allocate a single-sample
+    /// `Depth32Float` texture (`ShaderRead`) and **no colour texture at all**
+    /// (`colorAttachments[0].pixelFormat = MTLPixelFormatInvalid`). ~4.3 MiB at
+    /// 1280x880. Only `samples = 1` is accepted; `depth_readable` is forced on.
+    /// Used for the 1x depth pre-pass that gates `MeshOpts.depth_func =
+    /// .EqualNoWrite` and for RT/reflection front-most gating.
+    pub depth_only: bool
 }
 
 /// Default target options for `w` x `h`: `format = .Srgba8`, `samples = 1`,
-/// `depth_readable = false` (identical to `GpuContext.target(w, h)`).
+/// `depth_readable = false`, `depth_only = false` (identical to `GpuContext.target(w, h)`).
 pub fn TargetOpts.new(w: u64, h: u64) -> TargetOpts {
-    TargetOpts { w: w, h: h, format: .Srgba8, samples: TARGET_SAMPLES_1X, depth_readable: false }
+    TargetOpts {
+        w: w,
+        h: h,
+        format: .Srgba8,
+        samples: TARGET_SAMPLES_1X,
+        depth_readable: false,
+        depth_only: false,
+    }
 }
 
 /// Maximum target/texture side length in pixels.
@@ -194,6 +208,10 @@ pub struct RenderTarget {
     pub samples: u64
     /// True when depth readback / depth sampling is enabled (v0.7.0).
     pub depth_readable: bool
+    /// True for a depth-only target (`TargetOpts.depth_only`, v0.18.0): no colour
+    /// texture exists, so `readback_rgba8` / `readback_png` / presentation fail
+    /// `.UnsupportedFormat`; `readback_depth_f32` works.
+    pub depth_only: bool
     priv ctx: GpuContext
     priv id: u64
 }
@@ -227,16 +245,35 @@ pub fn GpuContext.target_with_format(
     if rc < 0i64 {
         fail map_error(rc)
     }
-    RenderTarget { w: w, h: h, format: format, samples: 1u64, depth_readable: false, ctx: ctx, id: rc.to_u64() }
+    RenderTarget {
+        w: w,
+        h: h,
+        format: format,
+        samples: 1u64,
+        depth_readable: false,
+        depth_only: false,
+        ctx: ctx,
+        id: rc.to_u64(),
+    }
 }
 
 /// Creates a target from `TargetOpts` (v0.7.0): explicit format, sample count
 /// (`1` or `4`; 4x MSAA is `Rgba16f`-only, resolving colour — and depth when
 /// `depth_readable` — into single-sample textures) and readable-depth flag.
 ///
-/// Fails `.BadInput` for zero size or a sample count other than 1/4,
-/// `.UnsupportedFormat` for 4x MSAA on `Srgba8` (or no 4x support),
-/// `.TooLarge { w, h }` past the limits.
+/// Fails `.BadInput` for zero size, a sample count other than 1/4, or
+/// `depth_only` with `samples != 1`; `.UnsupportedFormat` for 4x MSAA on
+/// `Srgba8` (or no 4x support); `.TooLarge { w, h }` past the limits.
+///
+/// **v0.18.0 `depth_only`:** the target allocates only a single-sample
+/// `Depth32Float` texture (`ShaderRead`, so `readback_depth_f32` works) and no
+/// colour texture — `colorAttachments[0].pixelFormat = MTLPixelFormatInvalid`
+/// (~4.3 MiB at 1280x880 instead of 12.9 MiB colour + depth). Draw into it with
+/// `draw_mesh_depth` (`MeshOpts.depth_only` flag-free) to build a 1x depth
+/// pre-pass, then gate a lit receiver pass on the *same* depth buffer with
+/// `MeshOpts.depth_func = .EqualNoWrite` (the depth-only target cannot produce
+/// colour, so the gated pass renders into a normal 1x `depth_readable` target
+/// whose depth was written by the same prepass).
 pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
     if opts.w == 0u64 || opts.h == 0u64 {
         fail .BadInput
@@ -250,11 +287,19 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
     if opts.samples == TARGET_SAMPLES_4X && opts.format is .Srgba8 {
         fail .UnsupportedFormat
     }
-    let kind: u64 = match opts.format {
-        .Srgba8 => 0u64
-        .Rgba16f => 1u64
+    if opts.depth_only && opts.samples != TARGET_SAMPLES_1X {
+        fail .BadInput
     }
-    let dr: u64 = if opts.depth_readable { 1u64 } else { 0u64 }
+    let kind: u64 = 0u64
+    if opts.depth_only {
+        kind = 2u64
+    } else {
+        kind = match opts.format {
+            .Srgba8 => 0u64
+            .Rgba16f => 1u64
+        }
+    }
+    let dr: u64 = if opts.depth_readable || opts.depth_only { 1u64 } else { 0u64 }
     let rc = GpuMetal.gpu3d_target_new(ctx.handle, opts.w, opts.h, kind, opts.samples, dr)
     if rc < 0i64 {
         fail map_error(rc)
@@ -264,10 +309,21 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
         h: opts.h,
         format: opts.format,
         samples: opts.samples,
-        depth_readable: opts.depth_readable,
+        depth_readable: opts.depth_readable || opts.depth_only,
+        depth_only: opts.depth_only,
         ctx: ctx,
         id: rc.to_u64(),
     }
+}
+
+/// Convenience for a 1x depth-only target (`TargetOpts { w, h, depth_only:
+/// true }`, v0.18.0): a single-sample `Depth32Float` texture with no colour
+/// allocation. Draw opaque occluders/receivers into it with `draw_mesh_depth`,
+/// read it with `readback_depth_f32`, or consume it as a front-most gate.
+pub fn GpuContext.depth_target(ctx: GpuContext, w: u64, h: u64) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
+    let o = TargetOpts.new(w, h)
+    o.depth_only = true
+    ctx.target_opts(o)?
 }
 
 /// Releases the target's colour and depth textures. Fails `.FrameState` while
@@ -494,3 +550,80 @@ pub fn GpuContext.time(ctx: GpuContext) -> f32 needs { gpu3d.GpuMetal } {
     let t = GpuMetal.gpu3d_ctx_time(ctx.handle)
     t.to_f32()
 }
+
+// --- v0.18.0: deferred release queue ---------------------------------------------------------
+
+/// Object kind for the `retire_*` family (v0.18.0).
+@derive(Copy, Eq, Show)
+pub enum RetireKind {
+    /// `PointCloud` (`retire_point_cloud`).
+    PointCloud
+    /// `Mesh` (`retire_mesh`).
+    Mesh
+    /// `Texture` (`retire_texture`).
+    Texture
+    /// `RenderTarget` (`retire_target`).
+    Target
+}
+
+/// Bridge kind code for a `RetireKind` (1 points, 2 mesh, 3 texture, 4 target).
+pub fn RetireKind.code(k: RetireKind) -> u64 {
+    match k {
+        .PointCloud => 1u64
+        .Mesh => 2u64
+        .Texture => 3u64
+        .Target => 4u64
+    }
+}
+
+priv fn retire_common(ctx: GpuContext, kind: RetireKind, oid: u64) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_retire_add(ctx.handle, RetireKind.code(kind), oid)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Retires a point cloud (v0.18.0). **Outside a frame batch the object is freed
+/// immediately** (the v0.17 `PointCloud.release` contract). **Inside a
+/// `FrameBatch`** the handle is queued and stamped with the batch index; it stays
+/// alive and drawable for the rest of that batch and is freed by `batch_end`
+/// (after the commit + wait) / `batch_abort` / `retire_drain`. Use this for the
+/// release-and-reupload pattern: retire the old handle at the top of the frame,
+/// upload the new one, and let the library free the old buffer once the batch
+/// that may still reference it has completed (Wave 14 night-flash root cause).
+pub fn GpuContext.retire_point_cloud(ctx: GpuContext, cloud: PointCloud) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    retire_common(ctx, .PointCloud, cloud.id)?
+}
+
+/// Retires a mesh (v0.18.0); see `GpuContext.retire_point_cloud` for the contract.
+pub fn GpuContext.retire_mesh(ctx: GpuContext, mesh: Mesh) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    retire_common(ctx, .Mesh, mesh.id)?
+}
+
+/// Retires a texture (v0.18.0); see `GpuContext.retire_point_cloud` for the contract.
+pub fn GpuContext.retire_texture(ctx: GpuContext, tex: Texture) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    retire_common(ctx, .Texture, tex.id)?
+}
+
+/// Retires a render target (v0.18.0); see `GpuContext.retire_point_cloud` for the
+/// contract. A target retired while its own frame is open stays queued and is
+/// freed after the batch.
+pub fn GpuContext.retire_target(ctx: GpuContext, target: RenderTarget) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    retire_common(ctx, .Target, target.id)?
+}
+
+/// Number of objects waiting in the retire queue (0 outside a batch).
+pub fn GpuContext.retire_pending(ctx: GpuContext) -> u64 needs { gpu3d.GpuMetal } {
+    let n = GpuMetal.gpu3d_retire_pending(ctx.handle)
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+/// Drains everything that is safe to free (v0.18.0): every queued object when no
+/// batch is open, else only entries stamped with a completed batch. Returns the
+/// number freed. `batch_end` / `batch_abort` already drain; call this after a
+/// `present_to_window` (or on a teardown path) to be explicit.
+pub fn GpuContext.retire_drain(ctx: GpuContext) -> u64 needs { gpu3d.GpuMetal } {
+    let n = GpuMetal.gpu3d_retire_drain(ctx.handle)
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+

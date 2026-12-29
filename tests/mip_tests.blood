@@ -621,7 +621,7 @@ test "anisotropic filtering preserves grazing-angle detail better than trilinear
 test "A2C at 4x MSAA resolves intermediate coverage, monotonic and deterministic" {
     provide { gpu3d.GpuMetal } {
         let ctx = GpuContext.new()?
-        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
         let out = ctx.target(16u64, 16u64)?
         let chain = ctx.post_chain()?
         let settings = mt_post_off()
@@ -798,7 +798,7 @@ test "A2C at samples=1 falls back to the v0.10 cutoff byte for byte" {
 
         // (d) On 4x MSAA with A2C active, alpha_test discard is suppressed:
         // a2c+alpha_test and a2c-only render identically (intermediate alpha).
-        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
         let out = ctx.target(16u64, 16u64)?
         let chain = ctx.post_chain()?
         let settings = mt_post_off()
@@ -846,7 +846,7 @@ test "A2C at samples=1 falls back to the v0.10 cutoff byte for byte" {
 test "pipeline cache separates A2C variants within one frame at 4x MSAA" {
     provide { gpu3d.GpuMetal } {
         let ctx = GpuContext.new()?
-        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
         let out = ctx.target(16u64, 16u64)?
         let chain = ctx.post_chain()?
         let settings = mt_post_off()
@@ -906,7 +906,7 @@ test "shadow and AO depth passes keep the binary cutoff when alpha_to_coverage i
     provide { gpu3d.GpuMetal } {
         let ctx = GpuContext.new()?
         // AO depth pre-pass on a 4x MSAA depth_readable target.
-        let rt = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?
+        let rt = ctx.target_opts(TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: false })?
         let cam = mt_cam_z(2.0)
         let front = mt_plane(ctx, 0.0, 2.0)?
         let back = mt_plane(ctx, -1.0, 2.0)?

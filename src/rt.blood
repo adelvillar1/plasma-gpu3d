@@ -31,7 +31,8 @@
 namespace gpu3d
 
 /// One mesh part of an `RtScene`: the mesh whose existing vertex/index buffers
-/// become one triangle geometry (identity model only in v0.16.0).
+/// become one triangle geometry (identity model only in v0.16.0) plus the
+/// hit-shading material sampled when a ray hits it (v0.18.0).
 @derive(Copy)
 pub struct RtPart {
     /// Mesh whose GPU buffers back this geometry.
@@ -39,11 +40,203 @@ pub struct RtPart {
     /// Optional model matrix: must be `.None` or exactly the identity matrix
     /// (non-identity parts fail `.BadInput`; TLAS instances are deferred).
     pub model: Option<geom.Mat4>
+    /// Hit-shading material (v0.18.0; `RtMaterial.flat()` = flat grey, no
+    /// texture). Struct-literal consumers must add this field — `rt_part(mesh)`
+    /// and `rt_part_material(mesh, mat)` fill it.
+    pub material: RtMaterial
 }
 
-/// Builds an identity-model `RtPart` (no model matrix).
+/// UV source for a ray-hit material sample (v0.18.0).
+@derive(Copy)
+pub enum UvMap {
+    /// Interpolate the hit triangle's **vertex UVs** at the hit barycentric
+    /// coordinate (the mesh's own 2-float UV attribute; the bridge copies the
+    /// vertex buffer into the hit buffer at `rt_scene_hits` time, stride 32 B).
+    Mesh
+    /// Planar world-space mapping from the hit position: `axis` picks the
+    /// projected plane (0 = ±X face → `(z, y)`, 1 = ±Y (ground) → `(x, z)`,
+    /// 2 = ±Z face → `(x, y)`), `u = proj_u / scale_m + offset[0]`,
+    /// `v = proj_v / scale_m + offset[1]`. Use for terrain/ground tiles and
+    /// axis-aligned walls whose mesh has no useful UVs.
+    Planar { axis: u64, scale_m: f32, offset: [f32; 2] }
+    /// No UV: sample the tile's centre texel (a flat colour from the material
+    /// tile); with no texture the hit uses the flat grey fallback.
+    Flat
+}
+
+/// Ray-hit material (v0.18.0): what a traced ray sees when it hits this part.
+///
+/// The texture is the part's albedo (or ORM/roughness) tile. At `rt_scene_hits`
+/// time the bridge resamples it into a 256×256 slice of one RGBA8 sRGB 2D
+/// texture array (aspect stretched, no mips) and the trace kernel samples that
+/// slice at the hit UV — no per-hit CPU work, no texture readback. `roughness`
+/// drives the reflection-ray cone in `RtTraceMode.Reflect`; `emissive` adds a
+/// flat self-lit term to the hit shade; `facade_grid` overlays the 0R2 3.0 m
+/// floor / 3.6 m bay window grid so reflected buildings read as windows.
+@derive(Copy)
+pub struct RtMaterial {
+    /// Albedo/ORM tile (`.None` = flat grey fallback, `RT_FLAT_ALBEDO`).
+    pub texture: Option<Texture>
+    /// UV source for the hit sample.
+    pub uv: UvMap
+    /// Roughness in `[0, 1]` (reflection cone width in `Reflect` mode).
+    pub roughness: f32
+    /// Flat self-lit addend (`>= 0`, linear) applied to the hit colour.
+    pub emissive: f32
+    /// Overlay the facade window grid on the hit albedo.
+    pub facade_grid: bool
+}
+
+/// Floats per packed material record (`rt_material_records`).
+pub const RT_MATERIAL_FLOATS: u64 = 12
+/// Flat-fallback albedo used when a hit part has no material texture.
+pub const RT_FLAT_ALBEDO: f32 = 0.5
+/// Material-array slice side length in texels (v0.18.0; 256² RGBA8 = 256 KiB
+/// per textured part, ≤ 64 slices = 16 MiB).
+pub const RT_MATERIAL_PX: u64 = 256
+/// Maximum number of material-array slices (textured parts per scene).
+pub const RT_MATERIAL_MAX_SLICES: u64 = 64
+
+/// Flat material: no texture, `UvMap.Flat`, roughness 1, no emissive.
+pub fn RtMaterial.flat() -> RtMaterial {
+    RtMaterial {
+        texture: .None,
+        uv: .Flat,
+        roughness: 1.0,
+        emissive: 0.0,
+        facade_grid: false,
+    }
+}
+
+/// Mesh-UV textured material with `roughness` (v0.18.0).
+pub fn RtMaterial.mesh_uv(texture: Texture, roughness: f32) -> RtMaterial {
+    RtMaterial {
+        texture: .Some(texture),
+        uv: .Mesh,
+        roughness: roughness,
+        emissive: 0.0,
+        facade_grid: false,
+    }
+}
+
+/// Planar-UV textured material (v0.18.0): `axis` 0/1/2, `scale_m` metres per UV
+/// unit (`> 0`), `offset` in UV units.
+pub fn RtMaterial.planar(texture: Texture, axis: u64, scale_m: f32, offset: [f32; 2], roughness: f32) -> RtMaterial {
+    RtMaterial {
+        texture: .Some(texture),
+        uv: .Planar { axis: axis, scale_m: scale_m, offset: offset },
+        roughness: roughness,
+        emissive: 0.0,
+        facade_grid: false,
+    }
+}
+
+/// True when `m` is a valid hit material: finite `roughness` in `[0, 1]`,
+/// finite `emissive >= 0`, and for `UvMap.Planar` a finite `scale_m > 0`, an
+/// `axis <= 2` and finite offsets. `RtMaterial.flat()` is valid.
+pub fn rt_material_valid(m: RtMaterial) -> bool {
+    let ok = m.roughness - m.roughness == 0.0 && m.roughness >= 0.0 && m.roughness <= 1.0
+    let ok = ok && m.emissive - m.emissive == 0.0 && m.emissive >= 0.0
+    match m.uv {
+        .Planar { axis: ax, scale_m: sm, offset: off } => {
+            let uv_ok = sm - sm == 0.0 && sm > 0.0
+            let uv_ok = uv_ok && ax <= 2u64
+            let uv_ok = uv_ok && off[0] - off[0] == 0.0 && off[1] - off[1] == 0.0
+            ok && uv_ok
+        }
+        _ => ok
+    }
+}
+
+/// Planar world-space UV of a hit at `p` for `uv = .Planar { axis, scale_m,
+/// offset }` (pure; CPU mirror of the trace kernel). Returns `(0, 0)` for
+/// `Mesh`/`Flat`. Axis 0 → `(z, y)`, axis 1 → `(x, z)`, axis 2 → `(x, y)`;
+/// `u = proj_u / scale_m + offset[0]`.
+pub fn rt_planar_uv(m: RtMaterial, p: geom.Vec3) -> (f32, f32) {
+    match m.uv {
+        .Planar { axis: ax, scale_m: sm, offset: off } => {
+            let pu = 0.0f32
+            let pv = 0.0f32
+            if ax == 0u64 {
+                pu = p.z.to_f32()
+                pv = p.y.to_f32()
+            } else if ax == 1u64 {
+                pu = p.x.to_f32()
+                pv = p.z.to_f32()
+            } else {
+                pu = p.x.to_f32()
+                pv = p.y.to_f32()
+            }
+            let s = if sm > 0.0 { sm } else { 1.0 }
+            (pu / s + off[0], pv / s + off[1])
+        }
+        _ => (0.0, 0.0)
+    }
+}
+
+/// Barycentric UV interpolation (pure; CPU mirror of the trace kernel):
+/// `uv = uv0 * (1 - bx - by) + uv1 * bx + uv2 * by` with the barycentric
+/// coordinates `(bx, by)` Metal's `triangle_barycentric_coord` reports for the
+/// second and third triangle vertices.
+pub fn rt_bary_uv(uv0: (f32, f32), uv1: (f32, f32), uv2: (f32, f32), bx: f32, by: f32) -> (f32, f32) {
+    let w0 = 1.0 - bx - by
+    (uv0.0 * w0 + uv1.0 * bx + uv2.0 * by, uv0.1 * w0 + uv1.1 * bx + uv2.1 * by)
+}
+
+/// Packs one `RtPart` material into `RT_MATERIAL_FLOATS` (12) floats for the
+/// bridge: `[uv mode (0 mesh, 1 planar, 2 flat), axis, scale_m, roughness,
+/// emissive, facade (0/1), offset_u, offset_v, uv_scale_u, uv_scale_v, 0, 0]`
+/// (`uv_scale` is `1, 1`: the array slice holds the whole tile). Parts with no
+/// texture pack the same record; the bridge marks the slice absent.
+pub fn rt_material_records(parts: [RtPart]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(parts.len() * RT_MATERIAL_FLOATS)
+    for i in 0..parts.len() {
+        let m = parts[i].material
+        let mode = 0u64
+        let axis = 0u64
+        let scale = 0.0f32
+        let off0 = 0.0f32
+        let off1 = 0.0f32
+        match m.uv {
+            .Mesh => {
+                mode = 0u64
+            }
+            .Planar { axis: ax, scale_m: sm, offset: off } => {
+                mode = 1u64
+                axis = ax
+                scale = sm
+                off0 = off[0]
+                off1 = off[1]
+            }
+            .Flat => {
+                mode = 2u64
+            }
+        }
+        let facade = if m.facade_grid { 1.0f32 } else { 0.0f32 }
+        out.push(mode.to_f32())
+        out.push(axis.to_f32())
+        out.push(scale)
+        out.push(m.roughness)
+        out.push(m.emissive)
+        out.push(facade)
+        out.push(off0)
+        out.push(off1)
+        out.push(1.0)
+        out.push(1.0)
+        out.push(0.0)
+        out.push(0.0)
+    }
+    out
+}
+
+/// Builds an identity-model `RtPart` with a flat material (no texture).
 pub fn rt_part(mesh: Mesh) -> RtPart {
-    RtPart { mesh: mesh, model: .None }
+    RtPart { mesh: mesh, model: .None, material: RtMaterial.flat() }
+}
+
+/// Builds an identity-model `RtPart` with an explicit hit material (v0.18.0).
+pub fn rt_part_material(mesh: Mesh, material: RtMaterial) -> RtPart {
+    RtPart { mesh: mesh, model: .None, material: material }
 }
 
 /// A context-owned multi-geometry acceleration structure (v0.16.0).
@@ -63,6 +256,12 @@ pub struct RtScene {
     pub bytes: u64
     /// Wall ms of the last build (commit + wait of the AS build).
     pub build_ms: f64
+    /// Material-array bytes (v0.18.0; 0 for a `rt_scene` capability build or a
+    /// scene with no textured part). 256×256 RGBA8 per textured part.
+    pub material_bytes: u64
+    /// Ray-hit side-buffer bytes (v0.18.0: flat pos+normal+uv copy, flat index
+    /// copy, per-geometry record table; 0 for a `rt_scene` build).
+    pub hit_bytes: u64
 }
 
 /// Stats snapshot of an `RtScene` (v0.16.0): build/refit metrics plus the
@@ -187,7 +386,106 @@ pub fn GpuContext.rt_scene(ctx: GpuContext, parts: [RtPart]) -> RtScene needs { 
         parts: out[4].to_u64(),
         bytes: out[2].to_u64(),
         build_ms: out[3].to_f64(),
+        material_bytes: 0u64,
+        hit_bytes: 0u64,
     }
+}
+
+/// Builds an `RtScene` **with ray-hit material data** (v0.18.0): the same
+/// identity-model multi-geometry BLAS as `rt_scene`, plus per-part hit data —
+/// a flat pos+normal+uv vertex copy, the flat index copy, a per-geometry record
+/// table and one `256×256 RGBA8` material-array slice per textured part.
+///
+/// Validation before any GPU work: non-empty `parts` (max 4096), every model
+/// `.None` or exactly identity, every material passing `rt_material_valid`,
+/// at most `RT_MATERIAL_MAX_SLICES` (64) textured parts, and every material
+/// texture alive and uploaded `srgb = true` (the array is `RGBA8Unorm_sRGB`).
+/// Requires `rt_supports` + a compilable RT MSL library (`.UnsupportedFormat`).
+/// Fails `.BadInput` / `.BadHandle` / `.OutOfMemory` / `.GpuFailure`.
+///
+/// Memory: `material_bytes` = slices × 262,144 B (≤ 16 MiB at 64 slices);
+/// `hit_bytes` ≈ `vertex_count × 32 + index_count × 4 + parts × 48`.
+pub fn GpuContext.rt_scene_hits(ctx: GpuContext, parts: [RtPart]) -> RtScene needs { gpu3d.GpuMetal } fails { GpuError } {
+    if parts.len() == 0u64 || parts.len() > 4096u64 {
+        fail .BadInput
+    }
+    let ident = geom.Mat4.identity()
+    let ids = Vec.with_capacity<u64>(parts.len())
+    let tex_ids = Vec.with_capacity<u64>(parts.len())
+    let textured = 0u64
+    for i in 0..parts.len() {
+        let p = parts[i]
+        match p.model {
+            .Some(m) => {
+                for j in 0..16u64 {
+                    if m.m[j] != ident.m[j] {
+                        fail .BadInput
+                    }
+                }
+            }
+            .None => {}
+        }
+        if !rt_material_valid(p.material) {
+            fail .BadInput
+        }
+        match p.material.texture {
+            .Some(t) => {
+                if !t.srgb {
+                    fail .BadInput
+                }
+                textured += 1u64
+                tex_ids.push(t.id)
+            }
+            .None => {
+                tex_ids.push(0u64)
+            }
+        }
+        ids.push(p.mesh.id)
+    }
+    if textured > RT_MATERIAL_MAX_SLICES {
+        fail .BadInput
+    }
+    if !ctx.rt_supports() {
+        fail .UnsupportedFormat
+    }
+    if !ctx.rt_msl_available() {
+        fail .UnsupportedFormat
+    }
+    let recs = rt_material_records(parts)
+    let rc = GpuMetal.gpu3d_rt_scene_new_hits(ctx.handle, ids.view_of(), recs.view_of(), tex_ids.view_of())
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    let id = rc.to_u64()
+    let out = Vec.with_capacity<f32>(12u64)
+    for _ in 0..12u64 {
+        out.push(0.0)
+    }
+    let irc = GpuMetal.gpu3d_rt_info(ctx.handle, id, mut out)
+    if irc != 1i64 {
+        let _ = GpuMetal.gpu3d_rt_scene_free(ctx.handle, id)
+        fail .BadHandle
+    }
+    RtScene {
+        id: id,
+        tris: out[1].to_u64(),
+        parts: out[4].to_u64(),
+        bytes: out[2].to_u64(),
+        build_ms: out[3].to_f64(),
+        material_bytes: out[8].to_u64(),
+        hit_bytes: out[9].to_u64(),
+    }
+}
+
+/// Bytes of the scene's material-array (0 when no part has a texture).
+pub fn RtScene.material_bytes(s: RtScene) -> u64 {
+    s.material_bytes
+}
+
+/// Bytes of the scene's ray-hit side buffers (vertex/normal/UV copy, index copy
+/// and per-geometry record table; 0 for a `rt_scene` capability build).
+pub fn RtScene.hit_data_bytes(s: RtScene) -> u64 {
+    s.hit_bytes
 }
 
 /// Acceleration-structure allocation size in bytes (same value as the `bytes`
@@ -297,3 +595,200 @@ pub fn GpuContext.rt_scene_info(ctx: GpuContext) -> RtSceneInfo needs { gpu3d.Gp
         device_supports: supp,
     }
 }
+
+// --- v0.18.0: ray-hit trace pass --------------------------------------------------------------
+
+/// What `GpuContext.rt_trace` shades (v0.18.0).
+@derive(Copy, Eq, Show)
+pub enum RtTraceMode {
+    /// Shade the primary hit directly (a ray-cast view of the scene: the
+    /// material hit, its sun shadow, probe fill and emissive). The probe test
+    /// for hit-material sampling: texel lookups, barycentric UVs, planar UVs
+    /// and the flat fallback.
+    Shade
+    /// Shade a **roughness-coned reflection** hit: trace the primary ray, mirror
+    /// the view direction about the hit normal, jitter it inside a cone of
+    /// `RtMaterial.roughness × RtTraceOpts.cone_rough_scale` radians and shade
+    /// the second hit (a miss returns the analytic env gradient along the
+    /// reflected direction). The reflection-content probe for 0R3.
+    Reflect
+}
+
+/// Ray-trace pass options (v0.18.0).
+pub struct RtTraceOpts {
+    /// Shade the primary hit or a reflection hit.
+    pub mode: RtTraceMode
+    /// Light rig packed into the mesh uniform block's first 192 floats (sun
+    /// colour/direction, ambient, hemisphere, env bands, shadow config, probe
+    /// tail). Only `sun_dir`, `sun_color`, `ambient`, `hemi` are used by the hit
+    /// shade; the env bands feed `RtTraceMode.Reflect` misses.
+    pub rig: MeshOpts
+    /// Clear colour (linear RGBA) — written where the primary ray misses.
+    pub clear: [f32; 4]
+    /// Maximum trace distance in metres (`> 0`).
+    pub max_distance_m: f32
+    /// Reflection cone width in radians at `roughness = 1` (0 = mirror, 0.35
+    /// recommended; clamped to 1.2 rad per sample).
+    pub cone_rough_scale: f32
+    /// Optional shadow map for the 1-tap hit sun visibility.
+    pub shadow: Option<ShadowMap>
+    /// Hemisphere ambient for the hit shade (`.None` = ambient only).
+    pub hemi: Option<Hemi>
+}
+
+/// Default trace options: `RtTraceMode.Shade`, default light rig (white sun
+/// straight up, ambient 0.1), black clear, 500 m, cone 0.35, no shadow/hemi.
+pub fn RtTraceOpts.default() -> RtTraceOpts {
+    let rig = MeshOpts.default()
+    rig.sun_dir = geom.Vec3.new(0.0, 1.0, 0.0)
+    rig.sun_color = [1.0, 1.0, 1.0]
+    rig.ambient = [0.1, 0.1, 0.1]
+    RtTraceOpts {
+        mode: .Shade,
+        rig: rig,
+        clear: [0.0, 0.0, 0.0, 1.0],
+        max_distance_m: 500.0,
+        cone_rough_scale: 0.35,
+        shadow: .None,
+        hemi: .None,
+    }
+}
+
+/// Result of one `rt_trace` pass: rays traced, rays that hit, and the pass's
+/// GPU time (`gpu_ms_last` also holds it after a synchronous pass).
+@derive(Copy)
+pub struct RtTraceStats {
+    /// Rays traced (1 per pixel in `Shade`; primary + reflection in `Reflect`).
+    pub rays: u64
+    /// Rays that hit scene geometry.
+    pub hits: u64
+    /// Wall ms of the pass's commit + wait.
+    pub ms: f64
+}
+
+/// One fullscreen ray-trace pass into `out` (v0.18.0).
+///
+/// `out` must be `Srgba8` (readback/display) or `Rgba16f` with no open frame;
+/// `scene` must be a `rt_scene_hits` build (a capability `rt_scene` has no hit
+/// data → `.UnsupportedFormat`) and should be the context's bound scene
+/// (`set_rt_scene`). The camera basis, `tan(fov/2)` and the aspect
+/// (`out.w / out.h`) are computed on the CPU; the ray direction is
+/// `normalize(forward + right * (ndc.x * aspect * tan) + up * (ndc.y * tan))`.
+///
+/// Fails `.BadInput` for a non-finite/`<= 0` `max_distance_m`, a negative cone,
+/// a non-finite clear colour or an invalid rig; `.UnsupportedFormat` for a scene
+/// without hit data or a depth-only `out`; `.FrameState` while `out` has an open
+/// frame; `.BadHandle` for stale handles.
+pub fn GpuContext.rt_trace(
+    ctx: GpuContext,
+    out: RenderTarget,
+    cam: Camera,
+    scene: RtScene,
+    opts: RtTraceOpts,
+) -> RtTraceStats needs { gpu3d.GpuMetal } fails { GpuError } {
+    if out.depth_only {
+        fail .UnsupportedFormat
+    }
+    if !(opts.max_distance_m > 0.0) || opts.max_distance_m - opts.max_distance_m != 0.0 {
+        fail .BadInput
+    }
+    if !(opts.cone_rough_scale >= 0.0) || opts.cone_rough_scale - opts.cone_rough_scale != 0.0 {
+        fail .BadInput
+    }
+    for i in 0..4u64 {
+        if opts.clear[i] - opts.clear[i] != 0.0 {
+            fail .BadInput
+        }
+    }
+    if !mat_params_valid(opts.rig) {
+        fail .BadInput
+    }
+    if scene.hit_bytes == 0u64 {
+        fail .UnsupportedFormat
+    }
+    // 192-float light rig + 6 float4 header.
+    let env = ctx.env()
+    let fwd_raw = cam.target.sub(cam.eye)
+    let fwd = fwd_raw.normalize()
+    let right = fwd.cross(cam.up).normalize()
+    let upv = right.cross(fwd).normalize()
+    let tan_half = std.f64.tan(cam.fov_y_rad.to_f64() * 0.5).to_f32()
+    let aspect = out.w.to_f32() / out.h.to_f32()
+    let shadow_cfg: Option<ShadowConfig> = match opts.shadow {
+        .Some(sm) => .Some(sm.cfg),
+        .None => .None
+    }
+    let model = geom.Mat4.identity()
+    let uniforms = mesh_uniform_floats(
+        model, geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        opts.rig.sun_dir, opts.rig.sun_color, opts.rig.ambient, opts.rig.emissive, opts.rig.tint,
+        .None, opts.hemi, opts.rig.emissive_strength, 1.0, shadow_cfg, env, opts.rig,
+        [cam.eye.x.to_f32(), cam.eye.y.to_f32(), cam.eye.z.to_f32()], false, 0.0,
+    )
+    // Probe tail (floats 168..192) from the context probe state, mirroring the
+    // bridge's lit-mesh stamping.
+    let pi = ctx.probes_info()
+    uniforms[168] = pi.origin[0]
+    uniforms[169] = pi.origin[1]
+    uniforms[170] = pi.origin[2]
+    uniforms[171] = if pi.bound { pi.intensity } else { 0.0 }
+    uniforms[172] = pi.cell[0]
+    uniforms[173] = pi.cell[1]
+    uniforms[174] = pi.cell[2]
+    uniforms[175] = if pi.bound { 1.0 } else { 0.0 }
+    uniforms[176] = pi.dims[0].to_f32()
+    uniforms[177] = pi.dims[1].to_f32()
+    uniforms[178] = pi.dims[2].to_f32()
+    let mode: f32 = match opts.mode {
+        .Shade => 0.0
+        .Reflect => 1.0
+    }
+    uniforms.push(cam.eye.x.to_f32())
+    uniforms.push(cam.eye.y.to_f32())
+    uniforms.push(cam.eye.z.to_f32())
+    uniforms.push(tan_half)
+    uniforms.push(right.x.to_f32())
+    uniforms.push(right.y.to_f32())
+    uniforms.push(right.z.to_f32())
+    uniforms.push(aspect)
+    uniforms.push(upv.x.to_f32())
+    uniforms.push(upv.y.to_f32())
+    uniforms.push(upv.z.to_f32())
+    uniforms.push(mode)
+    uniforms.push(fwd.x.to_f32())
+    uniforms.push(fwd.y.to_f32())
+    uniforms.push(fwd.z.to_f32())
+    uniforms.push(opts.max_distance_m)
+    uniforms.push(opts.cone_rough_scale)
+    uniforms.push(opts.clear[3])
+    uniforms.push(out.w.to_f32())
+    uniforms.push(out.h.to_f32())
+    uniforms.push(opts.clear[0])
+    uniforms.push(opts.clear[1])
+    uniforms.push(opts.clear[2])
+    let shadow_on: f32 = match opts.shadow {
+        .Some(_) => 1.0,
+        .None => 0.0
+    }
+    uniforms.push(shadow_on)
+    let shadow_id: u64 = match opts.shadow {
+        .Some(sm) => sm.id,
+        .None => 0u64
+    }
+    let probe_tex: u64 = pi.texture_id
+    let rc = GpuMetal.gpu3d_rt_trace(ctx.handle, out.id, scene.id, uniforms.view_of(), shadow_id, probe_tex)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    let st = Vec.with_capacity<f32>(3u64)
+    st.push(0.0)
+    st.push(0.0)
+    st.push(0.0)
+    let _ = GpuMetal.gpu3d_rt_stats_read(ctx.handle, mut st)
+    RtTraceStats {
+        rays: st[0].to_u64(),
+        hits: st[1].to_u64(),
+        ms: st[2].to_f64(),
+    }
+}
+

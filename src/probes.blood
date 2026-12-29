@@ -103,6 +103,10 @@ pub struct ProbesInfo {
     pub cell: [f32; 3]
     /// Probe counts per axis.
     pub dims: [u32; 3]
+    /// Context-local texture id of the bound atlas (0 when unbound; v0.18.0 —
+    /// used by `GpuContext.rt_trace` to bind the same atlas to the ray-hit
+    /// shade path). Struct-literal consumers must add this field.
+    pub texture_id: u64
 }
 
 priv fn probes_finite3(v: [f32; 3]) -> bool {
@@ -166,8 +170,8 @@ pub fn GpuContext.clear_probes(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } f
 /// Returns the context's current probe atlas binding (`bound = false`, zero
 /// fields when unbound; also on a stale context).
 pub fn GpuContext.probes_info(ctx: GpuContext) -> ProbesInfo needs { gpu3d.GpuMetal } {
-    let out = Vec.with_capacity<f32>(13u64)
-    for _ in 0..13u64 {
+    let out = Vec.with_capacity<f32>(14u64)
+    for _ in 0..14u64 {
         out.push(0.0)
     }
     let rc = GpuMetal.gpu3d_ctx_probes_info(ctx.handle, mut out)
@@ -178,6 +182,7 @@ pub fn GpuContext.probes_info(ctx: GpuContext) -> ProbesInfo needs { gpu3d.GpuMe
             origin: [0.0, 0.0, 0.0],
             cell: [0.0, 0.0, 0.0],
             dims: [0u32, 0u32, 0u32],
+            texture_id: 0u64,
         }
     }
     ProbesInfo {
@@ -186,5 +191,6 @@ pub fn GpuContext.probes_info(ctx: GpuContext) -> ProbesInfo needs { gpu3d.GpuMe
         origin: [out[2], out[3], out[4]],
         cell: [out[5], out[6], out[7]],
         dims: [out[8].to_u32(), out[9].to_u32(), out[10].to_u32()],
+        texture_id: out[13].to_u64(),
     }
 }

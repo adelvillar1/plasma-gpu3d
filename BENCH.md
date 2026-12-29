@@ -112,6 +112,16 @@ cards mip_aniso_a2c cards=576 tris=1152 tex=256x256 msaa=4 target=1280x880 frame
 gate: PASS (all scenes >= 30 fps wall at 1280x880)
 ```
 
+A second run of the same gate inside the **fresh workspace copy** (verification
+copy, host also running the 150-test suite just before; loaded) read lower for the
+downsample and higher for the trace, which is the load sensitivity recorded above:
+
+```text
+v18_downsample src=1280x880 dst=640x440 box_ms=0.45553340000000003 lanczos2_ms=2.9461834 repeat_diffs=0 gate_30fps=true
+v18_rt_trace target=640x440 parts=3 tris=6 material_bytes=786432 hit_bytes=600 shade_ms=1.2320248 reflect_ms=1.4611 rays=281600 hits=281600 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
 ## v0.10.0 results — cutout + double-sided material (gate bench unchanged; cutout card probe)
 
 v0.10.0 adds `MeshOpts.alpha_test`/`alpha_cutoff`/`double_sided` (per-draw
@@ -854,3 +864,36 @@ already measured the surface. A quiet-host re-measure is owed in the app Phase
   4× MSAA depth, ideal 3.7/2.3 ms); velocity TAA NO-GO (mullion sharpness
   10.41 vs 11.5, ref diff 6.82 vs 1.5 DN, cost +1.67/+3.29 ms). Recorded as
   KI-74 / KI-75; see the plan rev 3 outcome table.
+
+## v0.18.0 (Wave 14B Phase P1; two new scenes in `src/bench_v18.blood`)
+
+Raw lines from a fresh `BLOOD_NO_VERDICT_CACHE=1 blood test . --release -k "release bench" --show-output`
+run on the machine above (host otherwise idle, load1 < 1.5; the bench harness
+prints min-of-blocks, so loaded runs read a little higher):
+
+```text
+v18_downsample src=1280x880 dst=640x440 box_ms=0.5804832 lanczos2_ms=3.2370668 repeat_diffs=0 gate_30fps=true
+v18_rt_trace target=640x440 parts=3 tris=6 material_bytes=786432 hit_bytes=600 shade_ms=0.5824420000000001 reflect_ms=0.6504664 rays=281600 hits=281600 gate_30fps=true
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+- **`v18_downsample`** — linear-HDR `PostChain.process_downsample` (the SSAA
+  path): render 1280×880 `Rgba16f`, downsample to 640×440. **Box2x2 0.58 ms**
+  wall (GPU time inside the pass), **Lanczos2 3.24 ms** (the scaled 8-tap-per-axis
+  kernel: ~4× the box cost), `repeat_diffs=0` (two consecutive runs of the same
+  source are byte-identical through the `Srgba8` readback). For contrast, the
+  0AA spike measured SSAA 2× rendering at **+6.6 ms (1× display) / +11.1 ms (2×)**
+  before the downsample, so a 1×-display SSAA frame costs ≈ +7.2 ms with the box
+  filter.
+- **`v18_rt_trace`** — `rt_scene_hits` + `rt_trace` at 640×440 on a 3-part
+  (6-triangle) ray-hit scene with 3 textured materials (2× 256² + 1× 256²
+  material-array slices = 786,432 B, hit side buffers 600 B):
+  **`RtTraceMode.Shade` 0.58 ms**, **`Reflect` 0.65 ms** for 281,600 rays
+  (1 ray/pixel + 1 reflection ray/pixel), all hits (the quads fill the frame —
+  the ray cost, not the hit rate). Per-ray ≈ 2.1 ns / 2.3 ns on this 6-triangle
+  scene — a throughput floor, not a scene-budget number: 0R2 measured
+  7.9–10.2 ns/ray on a 161–187k-triangle BVH.
+- The **depth-only target** (4.3 MiB at 1280×880) and the **EQUAL depth state**
+  cost nothing measurable beyond the depth-only prepass that already exists
+  (`v0.8.0` pre-pass ≈ 0.07 ms GPU at 1280×880); the retire queue is a CPU-side
+  list (no GPU work).

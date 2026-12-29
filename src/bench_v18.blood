@@ -1,0 +1,236 @@
+/// v0.18.0 bench scenes (Wave 14B Phase P1): linear-HDR downsample cost
+/// (`PostChain.process_downsample`, Box2x2 vs Lanczos2 — the SSAA path) and the
+/// ray-hit trace pass (`rt_scene_hits` + `rt_trace`: material-array sampling,
+/// probe fill, 1-tap hit shadow, roughness-coned reflection). Called from
+/// `bench_run` (src/bench.blood); every scene gates at >= 30 fps wall.
+namespace gpu3d
+
+const B18_W: u64 = 1280
+const B18_H: u64 = 880
+const B18_FRAMES: u64 = 5
+const B18_WARMUP: u64 = 2
+const B18_BLOCKS: u64 = 2
+const B18_GATE_FPS: f64 = 30.0
+
+priv fn b18_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b18_min3(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn b18_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b18_tile(ctx: GpuContext, base: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 64u64 * 64u64 * 4u64
+    let v = Vec.with_capacity<u8>(n)
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            let mullion = (x % 16u64) < 2u64 || (y % 16u64) < 2u64
+            if mullion {
+                v.push(base / 2u8)
+                v.push(base / 2u8)
+                v.push(base / 2u8)
+            } else {
+                v.push(base)
+                v.push(base.saturating_add(20u8))
+                v.push(base.saturating_add(35u8))
+            }
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 64u64, 64u64, true)?
+}
+
+/// Linear-HDR downsample: a 2x HDR source rendered at 1280x880 and downsampled
+/// to 640x440 with Box2x2 and Lanczos2 (the SSAA flow keeps bloom/tonemap at 1x).
+priv fn b18_downsample(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let src = ctx.target_opts(TargetOpts { w: B18_W, h: B18_H, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
+    let dw = B18_W / 2u64
+    let dh = B18_H / 2u64
+    let dst = ctx.target_opts(TargetOpts { w: dw, h: dh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
+    let quad = b18_quad(ctx, 6.0, 0.0)?
+    let tile = b18_tile(ctx, 96u8)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 8.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9f32, 0.1, 100.0)
+    let o = MeshOpts.default()
+    o.albedo = .Some(tile)
+    o.sun_dir = geom.Vec3.new(0.3, 0.5, 0.8)
+    o.sun_color = [1.6, 1.5, 1.4]
+    o.ambient = [0.2, 0.25, 0.3]
+    let chain = ctx.post_chain()?
+    let clear: [f32; 4] = [0.02, 0.03, 0.05, 1.0]
+    // Warm-up: render + downsample once per filter.
+    for _ in 0..B18_WARMUP {
+        src.begin_frame(clear, 1.0)?
+        src.draw_mesh(quad, cam, o)?
+        src.end_frame()?
+        chain.process_downsample(src, dst, .Box2x2)?
+        chain.process_downsample(src, dst, .Lanczos2)?
+    }
+    let box_w: [f64; 3] = [0.0, 0.0, 0.0]
+    let lan_w: [f64; 3] = [0.0, 0.0, 0.0]
+    for bi in 0..B18_BLOCKS {
+        let wb = 0.0
+        let wl = 0.0
+        for _ in 0..B18_FRAMES {
+            src.begin_frame(clear, 1.0)?
+            src.draw_mesh(quad, cam, o)?
+            src.end_frame()?
+            let t0 = std.perf.now_ns()
+            chain.process_downsample(src, dst, .Box2x2)?
+            let t1 = std.perf.now_ns()
+            chain.process_downsample(src, dst, .Lanczos2)?
+            let t2 = std.perf.now_ns()
+            wb += (t1 - t0).to_f64() / 1000000.0
+            wl += (t2 - t1).to_f64() / 1000000.0
+        }
+        box_w[bi] = wb / B18_FRAMES.to_f64()
+        lan_w[bi] = wl / B18_FRAMES.to_f64()
+    }
+    let mb = b18_min3(box_w[0], box_w[1])
+    let ml = b18_min3(lan_w[0], lan_w[1])
+    // Determinism: the same source twice gives byte-identical destination pixels
+    // (checked through a readable Srgba8 destination of the same size).
+    let chk_a = ctx.target(dw, dh)?
+    let chk_b = ctx.target(dw, dh)?
+    chain.process_downsample(src, chk_a, .Box2x2)?
+    chain.process_downsample(src, chk_b, .Box2x2)?
+    let ia = chk_a.readback_rgba8()?
+    let ib = chk_b.readback_rgba8()?
+    let diffs = 0u64
+    for i in 0..ia.rgba.len() {
+        if ia.rgba[i] != ib.rgba[i] { diffs += 1u64 }
+    }
+    let ok = mb <= 1000.0 / B18_GATE_FPS && ml <= 1000.0 / B18_GATE_FPS && diffs == 0u64
+    b18_out("v18_downsample src=${B18_W}x${B18_H} dst=${dw}x${dh} box_ms=${mb} lanczos2_ms=${ml} repeat_diffs=${diffs} gate_30fps=${ok}\n")
+    chk_a.release()?
+    chk_b.release()?
+    chain.release(ctx)?
+    tile.release(ctx)?
+    quad.release(ctx)?
+    dst.release()?
+    src.release()?
+    ok
+}
+
+/// Ray-hit trace: 3 textured facade parts + a ground part, primary shading and a
+/// roughness-coned reflection, at 640x440 (GPU ms from the pass, rays/hits from
+/// the counters, material-array bytes from the scene).
+priv fn b18_rt_trace(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    if !ctx.rt_supports() {
+        b18_out("v18_rt_trace skipped: device has no ray tracing\n")
+        return true
+    }
+    let w = 640u64
+    let h = 440u64
+    let out = ctx.target(w, h)?
+    let m0 = b18_quad(ctx, 6.0, -12.0)?
+    let m1 = b18_quad(ctx, 3.0, -3.0)?
+    let ground = b18_quad(ctx, 30.0, 0.0)?
+    let t0 = b18_tile(ctx, 110u8)?
+    let t1 = b18_tile(ctx, 70u8)?
+    let t2 = b18_tile(ctx, 150u8)?
+    let parts = Vec.with_capacity<RtPart>(3u64)
+    parts.push(rt_part_material(m0, RtMaterial.mesh_uv(t0, 0.35)))
+    parts.push(rt_part_material(m1, RtMaterial.planar(t1, 2u64, 6.0, [0.5, 0.5], 0.6)))
+    parts.push(rt_part_material(ground, RtMaterial.mesh_uv(t2, 0.9)))
+    let scene = ctx.rt_scene_hits(parts.view_of())?
+    let cam = Camera.new(geom.Vec3.new(0.0, 2.0, 10.0), geom.Vec3.new(0.0, 1.0, -6.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7f32, 0.1, 200.0)
+    let rig = MeshOpts.default()
+    rig.sun_dir = geom.Vec3.new(0.4, 0.6, 0.7)
+    rig.sun_color = [2.0, 1.9, 1.7]
+    rig.ambient = [0.2, 0.25, 0.35]
+    let opts = RtTraceOpts.default()
+    opts.rig = rig
+    opts.max_distance_m = 120.0
+    opts.cone_rough_scale = 0.35
+    for _ in 0..B18_WARMUP {
+        let _ = ctx.rt_trace(out, cam, scene, opts)?
+    }
+    let sh_w: [f64; 3] = [0.0, 0.0, 0.0]
+    let rf_w: [f64; 3] = [0.0, 0.0, 0.0]
+    let rays = 0u64
+    let hits = 0u64
+    for bi in 0..B18_BLOCKS {
+        let ws = 0.0
+        let wr = 0.0
+        for _ in 0..B18_FRAMES {
+            let t0 = std.perf.now_ns()
+            let s = ctx.rt_trace(out, cam, scene, opts)?
+            let t1 = std.perf.now_ns()
+            opts.mode = .Reflect
+            let r = ctx.rt_trace(out, cam, scene, opts)?
+            opts.mode = .Shade
+            let t2 = std.perf.now_ns()
+            ws += (t1 - t0).to_f64() / 1000000.0
+            wr += (t2 - t1).to_f64() / 1000000.0
+            rays = s.rays
+            hits = s.hits
+            let _ = r.rays
+        }
+        sh_w[bi] = ws / B18_FRAMES.to_f64()
+        rf_w[bi] = wr / B18_FRAMES.to_f64()
+    }
+    let ms = b18_min3(sh_w[0], sh_w[1])
+    let mr = b18_min3(rf_w[0], rf_w[1])
+    let ok = ms <= 1000.0 / B18_GATE_FPS && mr <= 1000.0 / B18_GATE_FPS && hits > 0u64
+    b18_out("v18_rt_trace target=${w}x${h} parts=${scene.parts} tris=${scene.tris} material_bytes=${scene.material_bytes} hit_bytes=${scene.hit_bytes} shade_ms=${ms} reflect_ms=${mr} rays=${rays} hits=${hits} gate_30fps=${ok}\n")
+    scene.release(ctx)?
+    t0.release(ctx)?
+    t1.release(ctx)?
+    t2.release(ctx)?
+    ground.release(ctx)?
+    m0.release(ctx)?
+    m1.release(ctx)?
+    out.release()?
+    ok
+}
+
+/// v0.18.0 bench entry (`bench_run` calls this): downsample + RT trace scenes.
+pub fn bench_v18(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let okd = b18_downsample(ctx)?
+    let okr = b18_rt_trace(ctx)?
+    okd && okr
+}

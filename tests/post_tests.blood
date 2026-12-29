@@ -164,7 +164,7 @@ test "post ACES output matches the three r160 reference for HDR inputs and expos
         let ctx = GpuContext.new()?
         let w = 160u64
         let h = 16u64
-        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false })?
         let out = ctx.target(w, h)?
         let chain = ctx.post_chain()?
         let mesh = p7_plane_mesh(ctx)?
@@ -587,7 +587,7 @@ test "4x MSAA diagonal edge has intermediate coverage pixels while 1x is binary"
         let w = 320u64
         let h = 220u64
         let hdr1 = ctx.target_with_format(w, h, .Rgba16f)?
-        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
         assert hdr4.samples == 4u64 && hdr4.format is .Rgba16f && !hdr4.depth_readable
         let out1 = ctx.target(w, h)?
         let out4 = ctx.target(w, h)?
@@ -690,8 +690,8 @@ test "4x MSAA depth resolves and readback_depth_f32 reads exact depths" {
         let ctx = GpuContext.new()?
         let w = 64u64
         let h = 64u64
-        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?
-        let hdr1 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_1X, depth_readable: true })?
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: false })?
+        let hdr1 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_1X, depth_readable: true, depth_only: false })?
         let mesh = p7_plane_mesh(ctx)?
         let cam = p7_cam_z(CAM_DIST.to_f32())
         let o_big = MeshOpts.default()
@@ -772,7 +772,7 @@ test "4x MSAA depth resolves and readback_depth_f32 reads exact depths" {
         // Differences are confined to the quad silhouette edges (< 5% of pixels).
         assert n_diff <= 200u64
         // Enable a 4x target with depth_readable=false -> readback rejects.
-        let hdr_nr = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr_nr = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
         hdr_nr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         hdr_nr.end_frame()?
         let nr = try {
@@ -880,7 +880,7 @@ test "custom shader draws into a 4x MSAA Rgba16f target and resolves" {
         let ctx = GpuContext.new()?
         let w = 16u64
         let h = 16u64
-        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
         let hdr1 = ctx.target_with_format(w, h, .Rgba16f)?
         let sh = ctx.custom_shader(msl_solid_u0(), 4u64)?
         let u: [f32] = [0.5, 0.5, 0.5, 1.0]
@@ -1321,7 +1321,7 @@ test "Pcf.Wide widens the shadow penumbra and Pcf.Normal matches the default" {
 priv fn det_frame(ctx: GpuContext, sh: CustomShader, mesh: Mesh) -> u64 needs { gpu3d.GpuMetal } fails { GpuError } {
     let w = 96u64
     let h = 64u64
-    let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true })?
+    let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: false })?
     let out = ctx.target(w, h)?
     let chain = ctx.post_chain()?
     let u: [f32] = [0.9, 0.45, 0.2, 1.0]
@@ -1395,7 +1395,7 @@ test "v0.7 default targets and options leave v0.6 outputs byte-identical" {
         assert same_image(img_a, img_b)
         // (b) target_with_format(w, h, Rgba16f) == target_opts(Rgba16f, 1x).
         let hdr_a = ctx.target_with_format(w, h, .Rgba16f)?
-        let hdr_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_1X, depth_readable: false })?
+        let hdr_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_1X, depth_readable: false, depth_only: false })?
         assert hdr_a.format is .Rgba16f && hdr_b.format is .Rgba16f
         assert hdr_a.samples == 1u64 && hdr_b.samples == 1u64 && !hdr_a.depth_readable && !hdr_b.depth_readable
         for k in 0..2u64 {
@@ -1431,7 +1431,7 @@ test "target_opts and post error cases are typed" {
         let ctx = GpuContext.new()?
         // sample count other than 1/4 -> BadInput.
         let bad_samples = try {
-            let _ = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: 2u64, depth_readable: false })?
+            let _ = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: 2u64, depth_readable: false, depth_only: false })?
             0u64
         } catch {
             GpuError.BadInput { .. } => 1u64
@@ -1440,7 +1440,7 @@ test "target_opts and post error cases are typed" {
         assert bad_samples == 1u64
         // 4x MSAA on Srgba8 -> UnsupportedFormat.
         let msaa_srgb = try {
-            let _ = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Srgba8, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+            let _ = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Srgba8, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
             0u64
         } catch {
             GpuError.UnsupportedFormat { .. } => 1u64
@@ -1639,7 +1639,7 @@ test "4x MSAA pipelines cover textured quads and points" {
         let s = PostSettings.default()
         s.bloom_enabled = false
         // --- textured quads: full coverage -> 4x and 1x post outputs identical.
-        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false })?
+        let hdr4 = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false })?
         let hdr1 = ctx.target_with_format(w, h, .Rgba16f)?
         let quad_tex = ctx.texture([255u8, 255u8, 255u8, 255u8], 1u64, 1u64, true)?
         let xf = QuadTransform.from_rect(0.0, 0.0, 64.0, 64.0)

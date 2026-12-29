@@ -11,7 +11,7 @@ namespace gpu3d
 /// target, `.BadHandle` for a stale target, `.ReadbackFailed` when the GPU blit
 /// fails.
 pub fn RenderTarget.readback_rgba8(rt: RenderTarget) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
-    if rt.format is .Rgba16f {
+    if rt.format is .Rgba16f || rt.depth_only {
         fail .UnsupportedFormat
     }
     let n = rt.w * rt.h * 4u64
