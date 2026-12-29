@@ -1,0 +1,277 @@
+/// Frame batching and per-pass GPU timing for gpu3d v0.16.0 (Wave 13
+/// `FrameBatch` + `PassTimings`).
+///
+/// Without a batch every pass ends with its own `commit` + `waitUntilCompleted`
+/// (the v0.15.0 path, byte-identical). `GpuContext.batch_begin()` opens a
+/// `FrameBatch`: every following pass — shadow, depth pre-pass, AO, main
+/// scene, SSR and post chain — encodes into ONE `MTLCommandBuffer`; nothing
+/// commits or waits until `FrameBatch.end()` (or `GpuContext.batch_end`).
+/// Readbacks (`readback_rgba8` / `readback_depth_f32` / `readback_png`), the
+/// deferred `EnvCapture.step` render+readback and `present_to_window` require
+/// the batch to be closed first and fail `.FrameState` while it is open.
+///
+/// Per-pass GPU milliseconds come from an `MTLCounterSampleBuffer` sampled at
+/// **stage boundaries** (end of fragment processing once per render encoder;
+/// the previous encoder's end sample is reused as the next encoder's start,
+/// so the per-pass deltas are additive by construction and `sum_gpu_ms` sums
+/// to `total_ms`). When a device lacks stage-boundary timestamp counters
+/// (`support_pass_timings()` false) the batch still works but only `total_ms`
+/// (the batched command buffer's `GPUStartTime`..`GPUEndTime`) is filled and
+/// every per-pass field stays 0.0 (`counters_ok = false`, `spans_ok = false`).
+///
+/// Spans are **encoder-level**: a pass tag covers every render encoder encoded
+/// under it (e.g. `PassKind.Ao` covers the AO raw, blur and apply encoders;
+/// `PassKind.Post` covers bright, five blur pairs and composite). The whole
+/// main scene frame (dome, points, ground) is one `PassKind.Scene` encoder —
+/// there is no separate sky span.
+///
+/// `bubble_ms` = `wait_ms - total_ms`: `wait_ms` is the CPU wall time spent
+/// inside the batch's `commit` + `waitUntilCompleted`, `total_ms` is the
+/// command buffer's GPU span; the difference is the per-frame Bubble (CPU
+/// wait overhead not covered by counted GPU work). `RenderTarget.gpu_ms_last`
+/// and `ctx.gpu_ms_last()` stay `0.0` / previous value during an open batch;
+/// `batch_end` publishes the batch total on `ctx.gpu_ms_last()`.
+namespace gpu3d
+
+/// Which frame pass the encoders encoded from now on belong to
+/// (`FrameBatch.tag` / `GpuContext.batch_tag`). Tags index the native span
+/// table; `PassKind.tag()` is the native tag value (1..7; 0 = untagged).
+@derive(Copy, Eq, Show)
+pub enum PassKind {
+    /// Directional shadow depth pass (`ShadowMap` encoders).
+    Shadow
+    /// SSAO depth pre-pass frame (`draw_mesh_depth`).
+    Prepass
+    /// SSAO compute (raw + bilateral blur + full-res apply encoders).
+    Ao
+    /// Main HDR scene frame (dome, points, ground).
+    Scene
+    /// SSR scene-post encoders (raw + upsample/blur).
+    Ssr
+    /// Post chain encoders (bright + 5 mip blur pairs + composite).
+    Post
+    /// Ray-tracing pass slot (no RT render pass exists in v0.16.0; reserved).
+    Rt
+}
+
+/// Native span tag for a pass kind (1..7; 0 means untagged).
+pub fn PassKind.tag(k: PassKind) -> u64 {
+    match k {
+        .Shadow => 1u64
+        .Prepass => 2u64
+        .Ao => 3u64
+        .Scene => 4u64
+        .Ssr => 5u64
+        .Post => 6u64
+        .Rt => 7u64
+    }
+}
+
+/// Per-pass GPU milliseconds of the last closed `FrameBatch` (or of the last
+/// individual pass when no batch was used — see `GpuContext.pass_timings`).
+///
+/// - `counters_ok`: the device created an `MTLCounterSampleBuffer` with the
+///   timestamp counter set and reports stage-boundary sampling support.
+/// - `spans_ok`: samples resolved and were scaled to milliseconds.
+/// - `total_ms`: whole-batch GPU span (`GPUStartTime`..`GPUEndTime`, ms).
+/// - `shadow_ms`..`rt_ms`: additive per-pass GPU ms at encoder boundaries
+///   (boundary sampling: one end-of-fragment sample per encoder, previous end
+///   reused as next start).
+/// - `unnamed_ms`: encoders encoded while the active tag was 0.
+/// - `spans`: number of timed encoder spans recorded (capped at 64; spans
+///   beyond 64 are silently untimed).
+/// - `ns_per_unit`: calibrated nanoseconds per counter unit (0 when unresolved).
+/// - `wait_ms`: CPU wall milliseconds of the batch's `commit` +
+///   `waitUntilCompleted`; `wait_ms - total_ms` is the bubble.
+///
+/// `sum_gpu_ms` is the sum of all per-pass fields (including `unnamed_ms`);
+/// `total_ms - sum_gpu_ms` is untimed inter-span gaps.
+@derive(Copy)
+pub struct PassTimings {
+    /// `MTLCounterSampleBuffer` with the timestamp set was created.
+    pub counters_ok: bool
+    /// Samples resolved and were scaled to milliseconds.
+    pub spans_ok: bool
+    /// Whole-batch GPU span in ms (`GPUStartTime`..`GPUEndTime`).
+    pub total_ms: f64
+    /// Shadow depth pass ms.
+    pub shadow_ms: f64
+    /// SSAO depth pre-pass ms.
+    pub prepass_ms: f64
+    /// SSAO compute ms (all three encoders).
+    pub ao_ms: f64
+    /// Main scene frame ms.
+    pub scene_ms: f64
+    /// SSR pass ms.
+    pub ssr_ms: f64
+    /// Post chain ms (all encoders).
+    pub post_ms: f64
+    /// RT pass ms (always 0 in v0.16.0 — no RT render pass exists yet).
+    pub rt_ms: f64
+    /// Spans encoded without a tag.
+    pub unnamed_ms: f64
+    /// Number of encoder spans recorded.
+    pub spans: u64
+    /// Calibrated nanoseconds per counter unit (0 when unresolved).
+    pub ns_per_unit: f64
+    /// CPU wall ms spent in the batch's `commit` + `waitUntilCompleted`.
+    pub wait_ms: f64
+}
+
+/// Zeroed timings (no batch measured yet).
+pub fn PassTimings.none() -> PassTimings {
+    PassTimings {
+        counters_ok: false,
+        spans_ok: false,
+        total_ms: 0.0,
+        shadow_ms: 0.0,
+        prepass_ms: 0.0,
+        ao_ms: 0.0,
+        scene_ms: 0.0,
+        ssr_ms: 0.0,
+        post_ms: 0.0,
+        rt_ms: 0.0,
+        unnamed_ms: 0.0,
+        spans: 0u64,
+        ns_per_unit: 0.0,
+        wait_ms: 0.0,
+    }
+}
+
+/// Sum of the per-pass GPU ms (shadow + prepass + ao + scene + ssr + post + rt
+/// + untagged). `total_ms - sum_gpu_ms` is the untimed inter-span gap inside
+/// the batch.
+pub fn PassTimings.sum_gpu_ms(t: PassTimings) -> f64 {
+    t.shadow_ms + t.prepass_ms + t.ao_ms + t.scene_ms + t.ssr_ms + t.post_ms + t.rt_ms + t.unnamed_ms
+}
+
+/// Bubble in milliseconds: `wait_ms - total_ms` (CPU wait minus the batch's
+/// GPU span). Negative when the GPU span exceeds the CPU wait (another caller
+/// overlaps the wait).
+pub fn PassTimings.bubble_ms(t: PassTimings) -> f64 {
+    t.wait_ms - t.total_ms
+}
+
+/// An open frame batch. Created by `GpuContext.batch_begin()` (or
+/// `FrameBatch.begin(ctx)`), closed by `FrameBatch.end()` /
+/// `GpuContext.batch_end()` or cancelled by `FrameBatch.abort()` /
+/// `GpuContext.batch_abort()`.
+@derive(Copy)
+pub struct FrameBatch {
+    priv ctx: GpuContext
+}
+
+/// Opens a frame batch: every following pass (target begin/end, shadow,
+/// AO, SSR, post) encodes into ONE command buffer, committed and waited
+/// exactly once by `FrameBatch.end`. Readbacks (`readback_rgba8`,
+/// `readback_depth_f32`, `readback_png`), `EnvCapture.step` and
+/// `present_to_window` fail `.FrameState` until the batch is closed. Without a
+/// batch every call keeps the v0.15 behaviour (one commit + wait per pass).
+/// Fails `.FrameState` when a batch is already open, `.BadHandle` on a stale
+/// context, `.GpuFailure`/`.OutOfMemory` on command-buffer failure.
+pub fn GpuContext.batch_begin(ctx: GpuContext) -> FrameBatch needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_batch_begin(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    FrameBatch { ctx: ctx }
+}
+
+/// Static form of `GpuContext.batch_begin` (`FrameBatch.begin(ctx)`).
+pub fn FrameBatch.begin(ctx: GpuContext) -> FrameBatch needs { gpu3d.GpuMetal } fails { GpuError } {
+    GpuContext.batch_begin(ctx)?
+}
+
+/// Tags the encoders opened from now on with `kind` for `PassTimings`
+/// (encoder-level; call it between pass boundaries, e.g. before
+/// `begin_frame` of each pass). Fails `.FrameState` when no batch is open.
+pub fn FrameBatch.tag(b: FrameBatch, kind: PassKind) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_batch_tag(b.ctx.handle, PassKind.tag(kind))
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Closes the batch: one `commit`, one `waitUntilCompleted`, then resolves the
+/// timestamp samples and folds them per pass. Fails `.FrameState` when no
+/// batch is open and `.GpuFailure` when the batched frame did not complete.
+pub fn FrameBatch.end(b: FrameBatch) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_batch_end(b.ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Cancels the open batch without committing or waiting: any target/shadow
+/// render encoders still open on the batch command buffer are ended, the
+/// command buffer is discarded and the batch state resets (timings are left
+/// zeroed for this cancelled frame). A no-op when no batch is open. Use this
+/// on an error path before closing/releasing targets. Needs no failure result.
+pub fn FrameBatch.abort(b: FrameBatch) -> () needs { gpu3d.GpuMetal } {
+    let _ = GpuMetal.gpu3d_batch_abort(b.ctx.handle)
+}
+
+/// Context-level form of `FrameBatch.end`.
+pub fn GpuContext.batch_end(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_batch_end(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Context-level form of `FrameBatch.abort` (cancels without waiting).
+pub fn GpuContext.batch_abort(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } {
+    let _ = GpuMetal.gpu3d_batch_abort(ctx.handle)
+}
+
+/// True while a frame batch is open (readbacks, `EnvCapture.step` and
+/// `present_to_window` are refused then).
+pub fn GpuContext.batch_open(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_batch_active(ctx.handle) != 0i64
+}
+
+/// Tags the encoders opened from now on with `kind` (context-level form of
+/// `FrameBatch.tag`; fails `.FrameState` when no batch is open).
+pub fn GpuContext.batch_tag(ctx: GpuContext, kind: PassKind) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_batch_tag(ctx.handle, PassKind.tag(kind))
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Per-pass GPU ms of the last closed batch (`PassTimings.none()` when the
+/// handle is stale).
+pub fn GpuContext.pass_timings(ctx: GpuContext) -> PassTimings needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(16u64)
+    for _ in 0..16u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_batch_timings(ctx.handle, mut out)
+    if rc != 1i64 {
+        return PassTimings.none()
+    }
+    PassTimings {
+        counters_ok: out[0] > 0.5,
+        total_ms: out[1].to_f64(),
+        shadow_ms: out[2].to_f64(),
+        prepass_ms: out[3].to_f64(),
+        ao_ms: out[4].to_f64(),
+        scene_ms: out[5].to_f64(),
+        ssr_ms: out[6].to_f64(),
+        post_ms: out[7].to_f64(),
+        rt_ms: out[8].to_f64(),
+        unnamed_ms: out[9].to_f64(),
+        spans_ok: out[10] > 0.5,
+        ns_per_unit: out[11].to_f64(),
+        spans: out[12].to_u64(),
+        wait_ms: out[14].to_f64(),
+    }
+}
+
+/// True when this device supports stage-boundary timestamp counter sampling
+/// (an `MTLCounterSampleBuffer` with the timestamp counter set can be
+/// created); false falls back to the batch command buffer's
+/// `GPUStartTime`/`GPUEndTime` for `total_ms` only.
+pub fn GpuContext.support_pass_timings(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_batch_support(ctx.handle) != 0i64
+}

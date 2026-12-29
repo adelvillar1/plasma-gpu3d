@@ -769,3 +769,49 @@ Reading (v0.15.0):
   via all 125 prior tests still passing); `.Some(Look.wave12())` vs `.None`
   max diff 10 DN, 4045 px > 2 DN; highlight ceiling 252 → **245 DN** (0.96
   shoulder); `Look.identity()` max diff 0 DN.
+
+## v0.16.0 results — FrameBatch/PassTimings, ProbeAtlas, sky-sampled aerial, ORM-alpha discard, RtScene
+
+Date: 2026-12-28. Release build, offscreen headless Metal, Apple M4, 1280×880,
+`src/bench_v16.blood` scenes (10 measured frames per block, 3 warm-up, 3 blocks,
+every frame scene reports the **min** across blocks or median-of-3; host was
+**loaded by peer agents** at measurement time — numbers below are loaded, not
+an idle-host floor). RT scene: 160×160 XZ grid (51,200 tris) + wall (2 tris) =
+51,202 tris, 2 parts; 3 refits, min reported; `msl_ms` is the first-call lazy
+compile of the separate RT MSL library (cached afterwards). The numbers are a
+single loaded run; treat the deltas as upper bounds.
+
+```text
+v16_batch target=1280x880 frames=10 unbatched_wall_ms=3.2719291999999998 batched_wall_ms=1.8497042000000001 total_gpu_ms=1.2509791553020477 sum_passes_ms=1.2509791672229766 wait_ms=1.6275665760040283 bubble_ms=0.45741593837738037 supports_ts=true counters_ok=true spans_ok=true spans=13 fps=540.6269824115661 gate_30fps=true
+v16_probe target=1280x880 frames=10 off_gpu_ms=0.6726249819621444 on_gpu_ms=0.7976416731253266 delta_gpu_ms=0.12501669116318226 on_wall_ms=1.1280041 fps=886.5216004090764 gate_30fps=true
+v16_aerial target=1280x880 frames=10 const_gpu_ms=0.4988166852854192 sky_analytic_gpu_ms=0.4998499993234873 sky_faces_gpu_ms=0.5508958594873548 delta_sky_gpu_ms=0.001033314038068056 sky_analytic_wall_ms=0.8099333 fps=1234.6695709387427 gate_30fps=true
+v16_alpha_orm target=1280x880 frames=10 albedo_alpha_gpu_ms=0.5872041801922023 orm_alpha_gpu_ms=0.5947333527728915 delta_gpu_ms=0.007529172580689192 orm_wall_ms=0.8951708999999999 fps=1117.105124842642 gate_30fps=true
+v16_rt support=true render_support=true msl_ok=true msl_ms=456.51254200935364 tris=51202 parts=2 as_bytes=4798976 build_ms=6.147791862487793 refit_min_ms=1.32375 refits=3 bound_ok=true rays=0 hits=0
+gate: PASS (all scenes >= 30 fps wall at 1280x880)
+```
+
+Reading (v0.16.0, loaded host — annotated):
+
+- **FrameBatch** (scene + post, 1280×880): unbatched (two commit+wait: target
+  end + post end) wall **3.27 ms** → batched (one commit+wait) wall **1.85 ms**
+  (≈ −1.42 ms/frame, 1.77× wall); 13 encoder spans. `total_gpu_ms` 1.2510 ms
+  = `sum_passes_ms` 1.2510 ms (boundary sampling is additive to 1e-8 ms);
+  `wait_ms` 1.628 ms → **bubble = wait − total = 0.457 ms**; supports/counters/
+  spans_ok all true. The unbatched column replaces v0.15 per-pass commit+wait
+  pairs with one batch; pixel output is byte-identical (test `wave13 frame
+  batch…` FNV-1a equal).
+- **ProbeAtlas**: off 0.673 ms → on 0.798 ms GPU (**+0.125 ms**, within the
+  0B ≤ +0.15 ms gate) on one full-screen lit mesh; 886 fps wall. Atlas is
+  32 KiB (`texture_f16` 64×64 RGBA16F).
+- **Aerial.sky_sample**: const 0.499 ms; analytic sky **+0.001 ms** (0.500 ms);
+  env face-set sky 0.551 ms (**+0.052 ms** vs const, 64² captured faces).
+  The face path samples the existing env textures (slots 6/7, sampler 5).
+- **alpha_from_orm**: albedo-alpha 0.587 ms → ORM-alpha 0.595 ms GPU
+  (**+0.0075 ms**, one ORM fetch replacing the albedo-alpha read for the
+  discard test; second sample of the ORM already existed in material v3).
+- **RtScene** (loaded): RT support + render support true; separate RT MSL
+  library compiles once in **456.5 ms** (lazy, cached); 51,202 tris / 2 parts
+  = **4,798,976 B** (93.7 B/tri) BLAS build **6.15 ms**, refit min **1.32 ms**
+  (stick to 0R's larger figures for planning: 12–15.5 MiB / 17–37 ms at
+  134–174k tris; refit 2.2 ms at 400k); rays/hits 0 (no RT render pass).
+  Frame hash before/after RT build is equal (no default-path effect).

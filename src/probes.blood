@@ -1,0 +1,190 @@
+/// Irradiance probe atlas for gpu3d v0.16.0 (Wave 13 `ProbeAtlas`, spike 0B):
+/// a context-wide 64x64 RGBA16F L1 spherical-harmonic atlas sampled by
+/// `MeshOpts.probes = true` lit-mesh draws through texture slot 10 /
+/// sampler 8 and the uniform tail (floats 168..192).
+///
+/// Atlas layout (64x64 RGBA16F = 32,768 bytes; upload with
+/// `GpuContext.texture_f16`): texel x = `band * 16 + ix` (band 0 = L00, 1 =
+/// L1*Y(y), 2 = L1*Z(z), 3 = L1*X(x)), texel y = `level * 16 + iz` (level
+/// 0..3). RGB carries that SH band's RGB coefficient; band 0's alpha carries
+/// probe validity (1 = valid, 0 = invalid, e.g. inside a building footprint).
+/// Hardware bilinear filtering inside a 16x16 band interpolates in xz (UVs are
+/// clamped to the band); the vertical level is nearest (recommended levels
+/// 2 / 16 / 30 / 44 m via `origin.y = 2`, `cell.y = 14`, or any 4-level grid).
+///
+/// The shader evaluates `E(n) = c0 * 0.282095 + (c1*n.y + c2*n.z + c3*n.x) *
+/// 0.325736` (the 0.325736 factor is the up-normal-calibrated L1 weight:
+/// 2/3 * sqrt(3/4pi), which makes a hemisphere-step fit exact for two-
+/// hemisphere irradiance fields) and applies it as **ratio modulation** of
+/// the analytic hemisphere fill: `amb *= mix(1, clamp(probe / max(amb, 1e-4),
+/// 0.30, 1.70), w)` with `w = clamp(c0.a, 0, 1) * edge_fade * clamp(intensity,
+/// 0, 1)`. A probe baked to the same open-sky radiance the lighting rig uses
+/// evaluates to ratio ~1; only occlusion and bounce move pixels. With `w = 0`
+/// (no atlas, `MeshOpts.probes` false, intensity 0, edge fade 0) the
+/// modulation is exactly 1 (default-off byte-identical to v0.15.0).
+///
+/// The atlas is context-wide state (`set_probes` / `clear_probes`) consumed by
+/// every later lit-mesh draw on every target of the context. A draw only
+/// samples it when `MeshOpts.probes = true` (extra-flag bit 1024) AND an atlas
+/// is bound. The texture must stay alive while bound. Baking (SH ray casting
+/// against scene geometry, footprint validity, sun bucketing) is caller-side;
+/// this module owns the atlas contract, upload helper and binding only.
+namespace gpu3d
+
+/// Probe atlas width in texels (4 SH bands x 16 columns).
+pub const PROBE_ATLAS_W: u64 = 64
+/// Probe atlas height in texels (4 vertical probe levels x 16 rows).
+pub const PROBE_ATLAS_H: u64 = 64
+/// Probe atlas bytes (64x64 RGBA16F = 8 bytes/texel).
+pub const PROBE_ATLAS_BYTES: u64 = 32768
+/// Probe grid resolution in X (atlas band columns).
+pub const PROBE_GRID_NX: u64 = 16
+/// Probe grid resolution in Y (vertical levels).
+pub const PROBE_GRID_NY: u64 = 4
+/// Probe grid resolution in Z (atlas level rows).
+pub const PROBE_GRID_NZ: u64 = 16
+
+/// Irradiance probe atlas binding for `GpuContext.set_probes`.
+///
+/// - `texture`: 64x64 RGBA16F atlas uploaded with `GpuContext.texture_f16`
+///   (layout described in the module docs).
+/// - `origin`: world position of probe `(0, 0, 0)`.
+/// - `cell`: probe spacing in metres on each axis (`> 0`); `cell.y` is the
+///   vertical level spacing (0R/0B measure: 14 m -> levels 2/16/30/44 m with
+///   `origin.y = 2`; the plan's 50 m cells put every probe above low-rise
+///   roofs and measured zero effect).
+/// - `dims`: probe counts `(nx, ny, nz)`; `(16, 4, 16)` matches the atlas.
+/// - `intensity`: blend weight in `[0, 1]` (shader clamps; 1 = full probe
+///   ratio modulation).
+@derive(Copy)
+pub struct Probes {
+    /// RGBA16F atlas texture (64x64, `texture_f16`).
+    pub texture: Texture
+    /// World position of probe (0, 0, 0).
+    pub origin: [f32; 3]
+    /// Probe spacing in metres per axis (finite, `> 0`).
+    pub cell: [f32; 3]
+    /// Probe counts (nx, ny, nz >= 1); 16x4x16 for the 64x64 atlas.
+    pub dims: [u32; 3]
+    /// Blend weight in `[0, 1]` (clamped in the shader).
+    pub intensity: f32
+}
+
+/// Builds a `Probes` binding from its fields; `texture` must be a 64x64
+/// RGBA16F atlas from `GpuContext.texture_f16`. Validation happens in
+/// `GpuContext.set_probes` (`.BadInput` on invalid fields).
+pub fn probes_new(
+    texture: Texture,
+    origin: [f32; 3],
+    cell: [f32; 3],
+    dims: [u32; 3],
+    intensity: f32,
+) -> Probes {
+    Probes {
+        texture: texture,
+        origin: origin,
+        cell: cell,
+        dims: dims,
+        intensity: intensity,
+    }
+}
+
+/// Current context probe binding (`probes_info`): defaults to unbound with
+/// zeroed fields.
+@derive(Copy)
+pub struct ProbesInfo {
+    /// True when an atlas is bound.
+    pub bound: bool
+    /// Bound intensity (`0` when unbound).
+    pub intensity: f32
+    /// World position of probe (0, 0, 0).
+    pub origin: [f32; 3]
+    /// Probe spacing in metres per axis.
+    pub cell: [f32; 3]
+    /// Probe counts per axis.
+    pub dims: [u32; 3]
+}
+
+priv fn probes_finite3(v: [f32; 3]) -> bool {
+    let ok = v[0] - v[0] == 0.0
+    let ok = ok && v[1] - v[1] == 0.0
+    ok && v[2] - v[2] == 0.0
+}
+
+/// Binds (`Some`) or clears (`None`) the context irradiance probe atlas.
+/// Validation (fails `.BadInput` before any GPU work): origin/cell finite,
+/// `cell[i] > 0`, `dims[i] >= 1`, intensity finite; `.BadHandle` for a stale
+/// context or an unknown texture id. Context-wide state, applies to every
+/// later lit-mesh draw of this context (including instanced draws) that sets
+/// `MeshOpts.probes = true`; without an atlas bound the probe tail is zero and
+/// v0.15.0 output is byte-identical.
+pub fn GpuContext.set_probes(ctx: GpuContext, p: Option<Probes>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    match p {
+        .Some(pr) => {
+            if !probes_finite3(pr.origin) || !probes_finite3(pr.cell) || pr.intensity - pr.intensity != 0.0 {
+                fail .BadInput
+            }
+            if !(pr.cell[0] > 0.0 && pr.cell[1] > 0.0 && pr.cell[2] > 0.0) {
+                fail .BadInput
+            }
+            if pr.dims[0] < 1u32 || pr.dims[1] < 1u32 || pr.dims[2] < 1u32 {
+                fail .BadInput
+            }
+            let rc = GpuMetal.gpu3d_ctx_set_probes(
+                ctx.handle,
+                pr.texture.id,
+                pr.origin[0], pr.origin[1], pr.origin[2],
+                pr.cell[0], pr.cell[1], pr.cell[2],
+                pr.dims[0].to_f32(), pr.dims[1].to_f32(), pr.dims[2].to_f32(),
+                pr.intensity,
+            )
+            if rc < 0i64 {
+                fail map_error(rc)
+            }
+        }
+        .None => {
+            let rc = GpuMetal.gpu3d_ctx_set_probes(
+                ctx.handle,
+                0u64,
+                0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0,
+                0.0,
+            )
+            if rc < 0i64 {
+                fail map_error(rc)
+            }
+        }
+    }
+}
+
+/// Clears the context probe atlas binding (same as `set_probes(ctx, .None)`).
+pub fn GpuContext.clear_probes(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    ctx.set_probes(.None)?
+}
+
+/// Returns the context's current probe atlas binding (`bound = false`, zero
+/// fields when unbound; also on a stale context).
+pub fn GpuContext.probes_info(ctx: GpuContext) -> ProbesInfo needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(13u64)
+    for _ in 0..13u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_ctx_probes_info(ctx.handle, mut out)
+    if rc != 1i64 {
+        return ProbesInfo {
+            bound: false,
+            intensity: 0.0,
+            origin: [0.0, 0.0, 0.0],
+            cell: [0.0, 0.0, 0.0],
+            dims: [0u32, 0u32, 0u32],
+        }
+    }
+    ProbesInfo {
+        bound: out[0] > 0.5,
+        intensity: out[1],
+        origin: [out[2], out[3], out[4]],
+        cell: [out[5], out[6], out[7]],
+        dims: [out[8].to_u32(), out[9].to_u32(), out[10].to_u32()],
+    }
+}

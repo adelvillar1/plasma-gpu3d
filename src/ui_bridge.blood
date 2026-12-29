@@ -53,6 +53,9 @@ pub fn present_to_window(
     if rt.format is .Rgba16f {
         fail .UnsupportedFormat
     }
+    if ctx.batch_open() {
+        fail .FrameState
+    }
     let ptr = GpuMetal.gpu3d_target_texture_ptr(ctx.handle, rt.id)
     if ptr == 0u64 {
         fail .BadHandle

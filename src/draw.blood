@@ -154,10 +154,19 @@ pub struct Aerial {
     pub base_y: f32
     /// Sun-side in-scatter brightening weight in `[0, 1]`.
     pub sun_hint: f32
+    /// v0.16.0: sample the sky colour along the view direction from the
+    /// context environment (2D env face-set when bound, analytic gradient
+    /// otherwise) instead of the constant `colour` — sky-coloured aerial haze.
+    /// Extra-flag bit **8192**. Default `false` (`Aerial.new`) keeps the
+    /// v0.15 arithmetic byte-identical; `Aerial.new_sky` sets it. Requires a
+    /// context env (`GpuContext.set_env`) or env face-set (`set_env_faces`)
+    /// bound — with neither, the sampled sky is zero (black in-scatter).
+    pub sky_sample: bool
 }
 
 /// Builds an `Aerial` in-scatter from `(colour, strength, density,
-/// height_scale, base_y, sun_hint)`; see `Aerial` for the exact formula.
+/// height_scale, base_y, sun_hint)` with `sky_sample = false`; see `Aerial`
+/// for the exact formula.
 pub fn Aerial.new(
     colour: [f32; 3],
     strength: f32,
@@ -173,6 +182,32 @@ pub fn Aerial.new(
         height_scale: height_scale,
         base_y: base_y,
         sun_hint: sun_hint,
+        sky_sample: false,
+    }
+}
+
+/// Builds an `Aerial` with `sky_sample = true`: the same extinction/height
+/// formula, but the in-scatter colour is the sky radiance along the view
+/// direction sampled from the bound context environment (env face-set at
+/// roughness 1.0, or the analytic `set_env` gradient) instead of the constant
+/// `colour` (which is then unused). Extra-flag bit **8192**. Fails
+/// `.BadInput` on the same invalid values as `Aerial.new`.
+pub fn Aerial.new_sky(
+    colour: [f32; 3],
+    strength: f32,
+    density: f32,
+    height_scale: f32,
+    base_y: f32,
+    sun_hint: f32,
+) -> Aerial {
+    Aerial {
+        colour: colour,
+        strength: strength,
+        density: density,
+        height_scale: height_scale,
+        base_y: base_y,
+        sun_hint: sun_hint,
+        sky_sample: true,
     }
 }
 
@@ -405,6 +440,23 @@ pub struct MeshOpts {
     /// default false). The mesh fragment packs a 5+5-bit Fresnel weight and
     /// roughness into the scene target alpha for `SsrPass.compute`.
     pub ssr: bool
+    /// Samples the context irradiance probe atlas (`GpuContext.set_probes`)
+    /// and modulates the analytic hemisphere fill (`ambient + hemi`) by the
+    /// probe ratio (v0.16.0; default `false` = exact v0.15 arithmetic). Extra
+    /// flag bit **1024**. Only active when an atlas is bound (probes tail
+    /// `probe_cell.w = 1`); with no atlas or `probes = false` the v0.15 path
+    /// is byte-identical. Uses texture slot 10 / sampler 8 and the tail
+    /// floats 168..192 (`Probes` docs).
+    pub probes: bool
+    /// Alpha-test discard reads the ORM texture alpha channel (slot 5) instead
+    /// of the albedo alpha (v0.16.0; default `false` = exact v0.15 discard).
+    /// Extra flag bit **4096**. The cutoff/threshold (`alpha_cutoff`,
+    /// `alpha_test`, A2C suppression) is unchanged; with no ORM texture bound
+    /// the 1×1 white stand-in has alpha 1 so nothing is discarded. Main
+    /// lit-mesh fragment only — shadow and AO depth passes still test the
+    /// albedo alpha (KI-70). Needed for facade window-opening masks whose
+    /// albedo alpha encodes something else.
+    pub alpha_from_orm: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -517,6 +569,8 @@ pub fn MeshOpts.default() -> MeshOpts {
         detail_parallax_steps: 8u64,
         leaf_transmission: false,
         ssr: false,
+        probes: false,
+        alpha_from_orm: false,
     }
 }
 

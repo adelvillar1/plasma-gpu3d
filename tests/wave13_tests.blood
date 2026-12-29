@@ -1,0 +1,1057 @@
+/// Wave 13 verification (gpu3d v0.16.0): FrameBatch + PassTimings (one command
+/// buffer per frame, stage-boundary timestamps), irradiance probe atlas
+/// (slot 10 / tail 168..192 / bit 1024), sky-sampled aerial haze (bit 8192),
+/// `MeshOpts.alpha_from_orm` discard (bit 4096), RtScene BLAS + stats in the
+/// separate RT MSL library. All defaults stay byte-identical to v0.15.0.
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w13_adiff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn w13_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w13_max_diff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let d = w13_adiff(a.rgba[i], b.rgba[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+priv fn w13_cam(eye: [f64; 3], target: [f64; 3], fov: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(target[0], target[1], target[2]),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        fov, 0.05, 300.0,
+    )
+}
+
+/// Vertical wall quad x in [-hw, hw], y in [0, hh], z = 0, normal +Z, UV 0..1.
+priv fn w13_wall(ctx: GpuContext, hw: f32, hh: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(hh)
+    pos.push(0.0)
+    pos.push(-hw)
+    pos.push(hh)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Ground quad y = 0, xz in [-half, half], normal +Y.
+priv fn w13_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w13_lvp(sun_dir: geom.Vec3, focus: geom.Vec3, half: f32, dist: f64, near: f32, far: f32) -> geom.Mat4 {
+    let d = sun_dir.normalize()
+    let eye = focus.add(d.scale(dist))
+    let up = if std.f64.abs(d.y) > 0.99 { geom.Vec3.new(0.0, 0.0, -1.0) } else { geom.Vec3.new(0.0, 1.0, 0.0) }
+    geom.Mat4.mul(ortho_projection(half, half, near, far), geom.Mat4.look_at(eye, focus, up))
+}
+
+/// IEEE 754 binary32 -> binary16 (round-toward-zero on the mantissa; exact for
+/// the values the probe atlas test passes: 0, 1, 0.02, 0.2, 2.0, 20).
+priv fn w13_f16_bits(x: f32) -> u16 {
+    let b = std.f32.to_bits(x)
+    let sign = (b >> 16u32) & 0x8000u32
+    let exp = ((b >> 23u32) & 0xFFu32).to_i64()
+    let mant = b & 0x7FFFFFu32
+    if exp == 0i64 {
+        return sign.to_u16()
+    }
+    if exp == 255i64 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    let e = exp - 127i64
+    if e > 15i64 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if e < -14i64 {
+        let shift = (14i64 - e) + 13i64
+        if shift > 31i64 {
+            return sign.to_u16()
+        }
+        let m = (mant | 0x800000u32) >> shift.to_u32()
+        return (sign | m).to_u16()
+    }
+    let h_exp = (e + 15i64).to_u32() << 10u32
+    let h_mant = mant >> 13u32
+    (sign | h_exp | h_mant).to_u16()
+}
+
+/// 64x64 RGBA16F probe atlas: band 0 = c0 (validity in alpha), bands 1..3 = l1
+/// (constant across x so bilinear filtering never changes a band value), every
+/// vertical level identical.
+priv fn w13_atlas(c0: [f32; 3], l1: [f32; 3], valid: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(PROBE_ATLAS_BYTES)
+    for row in 0..PROBE_ATLAS_H {
+        for col in 0..PROBE_ATLAS_W {
+            let band = col / 16u64
+            let rgb = if band == 0u64 { c0 } else { l1 }
+            let a = if band == 0u64 { valid } else { 0.0 }
+            let vals: [f32; 4] = [rgb[0], rgb[1], rgb[2], a]
+            for ch in 0..4u64 {
+                let bits = w13_f16_bits(vals[ch]).to_u32()
+                out.push((bits & 255u32).to_u8())
+                out.push((bits >> 8u32).to_u8())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure: flags, layout, new constructors (v0.16.0 defaults stay v0.15.0)
+// ---------------------------------------------------------------------------------------------
+
+test "wave13 pure: 192-float tail, extra flags 1024/4096/8192, Aerial.new_sky" {
+    assert MESH_UNIFORM_FLOATS == 192u64
+    let o = MeshOpts.default()
+    assert !o.probes && !o.alpha_from_orm
+    assert o.detail2_texture is .None && !o.leaf_transmission && !o.ssr
+    let env = EnvSky.off()
+    let u0 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u0.len() == 192u64
+    // defaults: no extra flags, zeroed probe tail (byte-identical to v0.15.0)
+    assert u0[155] == 0.0
+    for i in 168..192u64 {
+        assert u0[i] == 0.0
+    }
+    // probes bit 1024
+    let o1 = MeshOpts.default()
+    o1.probes = true
+    let u1 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o1, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u1[155] == 1024.0
+    // alpha_from_orm bit 4096
+    let o2 = MeshOpts.default()
+    o2.alpha_from_orm = true
+    let u2 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o2, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u2[155] == 4096.0
+    // aerial sky_sample bit 8192 (+8 aerial on)
+    assert !Aerial.new([1.0, 0.5, 0.25], 0.5, 0.001, 80.0, 0.0, 0.3).sky_sample
+    let a_sky = Aerial.new_sky([1.0, 0.5, 0.25], 0.5, 0.001, 80.0, 0.0, 0.3)
+    assert a_sky.sky_sample && a_sky.strength == 0.5 && a_sky.density == 0.001
+    let o3 = MeshOpts.default()
+    o3.aerial = .Some(a_sky)
+    let u3 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o3, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u3[155] == 8200.0
+    // combined
+    let o4 = MeshOpts.default()
+    o4.probes = true
+    o4.alpha_from_orm = true
+    o4.aerial = .Some(a_sky)
+    let u4 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o4, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u4[155] == 13320.0
+    // aerial fields keep the v0.13 lanes (colour 156..159, height 87, base 75, hint 95)
+    assert u3[156] == 1.0 && u3[157] == 0.5 && u3[158] == 0.25
+    assert u3[159] == 0.001 * 0.5 && u3[87] == 80.0 && u3[75] == 0.0 && u3[95] == 0.3
+    assert PassKind.tag(.Shadow) == 1u64 && PassKind.tag(.Prepass) == 2u64
+    assert PassKind.tag(.Ao) == 3u64 && PassKind.tag(.Scene) == 4u64
+    assert PassKind.tag(.Ssr) == 5u64 && PassKind.tag(.Post) == 6u64 && PassKind.tag(.Rt) == 7u64
+    let tn = PassTimings.none()
+    assert tn.total_ms == 0.0 && tn.counters_ok == false && tn.spans == 0u64
+    assert PassTimings.sum_gpu_ms(tn) == 0.0 && PassTimings.bubble_ms(tn) == 0.0
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. FrameBatch: one command buffer, byte-identical pixels, timings, refusal
+// ---------------------------------------------------------------------------------------------
+
+test "wave13 frame batch: one command buffer byte-identical, timings, readback refused" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let hdr = ctx.target_opts(TargetOpts { w: 96u64, h: 64u64, format: .Rgba16f, samples: 1u64, depth_readable: true })?
+        let out = ctx.target(96u64, 64u64)?
+        let ground = w13_ground(ctx, 30.0)?
+        let cam = w13_cam([0.0, 8.0, 18.0], [0.0, 0.0, 0.0], 0.9)
+        let chain = ctx.post_chain()?
+        let ps = PostSettings.web_defaults()
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.4, 0.8, 0.3)
+        o.sun_color = [2.0, 1.9, 1.7]
+        o.ambient = [0.2, 0.3, 0.45]
+        let clear: [f32; 4] = [0.05, 0.07, 0.12, 1.0]
+
+        // unbatched (v0.15.0 path)
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, o)?
+        hdr.end_frame()?
+        chain.process(hdr, out, ps)?
+        let a = out.readback_rgba8()?
+        assert hdr.gpu_ms_last() >= 0.0 && out.gpu_ms_last() >= 0.0
+
+        let supp = ctx.support_pass_timings()
+        assert !ctx.batch_open()
+        // tag/end without a batch fail .FrameState
+        let tag_closed = try {
+            ctx.batch_tag(.Scene)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert tag_closed == 1u64
+        let end_closed = try {
+            let _ = ctx.batch_end()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert end_closed == 1u64
+
+        // batched: scene + post in one command buffer
+        let b = ctx.batch_begin()?
+        assert ctx.batch_open()
+        b.tag(.Scene)?
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, o)?
+        hdr.end_frame()?
+        // while batching RenderTarget.gpu_ms_last() of the just-ended frame is 0
+        assert hdr.gpu_ms_last() == 0.0
+        b.tag(.Post)?
+        chain.process(hdr, out, ps)?
+        let dbl = try {
+            let _ = ctx.batch_begin()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert dbl == 1u64
+        b.end()?
+        assert !ctx.batch_open()
+        // double end fails
+        let dbl_end = try {
+            let _ = b.end()?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert dbl_end == 1u64
+        let tm = ctx.pass_timings()
+        let r = out.readback_rgba8()?
+        assert w13_max_diff(a, r) == 0u64
+        assert tm.total_ms > 0.0
+        assert tm.wait_ms > 0.0
+        assert tm.counters_ok == supp
+        assert PassTimings.bubble_ms(tm) == tm.wait_ms - tm.total_ms
+        if supp {
+            assert tm.spans_ok
+            assert tm.spans >= 2u64
+            assert tm.scene_ms > 0.0
+            assert tm.post_ms > 0.0
+            assert tm.shadow_ms == 0.0 && tm.ao_ms == 0.0 && tm.ssr_ms == 0.0 && tm.rt_ms == 0.0
+            assert tm.ns_per_unit > 0.0
+            let sm = PassTimings.sum_gpu_ms(tm)
+            assert sm > 0.0
+            assert tm.total_ms >= sm - 0.05
+        }
+        assert std.f64.abs(ctx.gpu_ms_last() - tm.total_ms) < 0.01
+
+        // Readbacks while a batch is open fail .FrameState (context-level guard)
+        let b2 = FrameBatch.begin(ctx)?
+        b2.tag(.Scene)?
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, o)?
+        hdr.end_frame()?
+        let refused_rb = try {
+            let img = out.readback_rgba8()?
+            let _ = img
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert refused_rb == 1u64
+        let refused_depth = try {
+            let d = hdr.readback_depth_f32()?
+            let _ = d
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert refused_depth == 1u64
+        // abort cancels the open frame and closes the batch
+        b2.abort()
+        assert !ctx.batch_open()
+        // after abort the context renders normally; output identical to a
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, o)?
+        hdr.end_frame()?
+        chain.process(hdr, out, ps)?
+        let r2 = out.readback_rgba8()?
+        assert w13_max_diff(a, r2) == 0u64
+
+        // abort without a batch is a no-op
+        ctx.batch_abort()
+        assert !ctx.batch_open()
+
+        chain.release(ctx)?
+        ground.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. FrameBatch: every pass tag folds into its field (shadow, prepass, ao,
+//    scene, ssr, post) and unnamed_ms stays 0
+// ---------------------------------------------------------------------------------------------
+
+test "wave13 frame batch: pass tags fold shadow, prepass, ao, scene, ssr, post" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let hdr = ctx.target_opts(TargetOpts { w: 64u64, h: 48u64, format: .Rgba16f, samples: 1u64, depth_readable: true })?
+        let out = ctx.target(64u64, 48u64)?
+        let ground = w13_ground(ctx, 30.0)?
+        let cam = w13_cam([0.0, 8.0, 18.0], [0.0, 0.0, 0.0], 0.9)
+        let chain = ctx.post_chain()?
+        let ps = PostSettings.web_defaults()
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.4, 0.8, 0.3)
+        o.sun_color = [2.0, 1.9, 1.7]
+        o.ambient = [0.2, 0.3, 0.45]
+        o.ao = true
+        o.ssr = true
+        let osh = MeshOpts.default()
+        osh.sun_dir = o.sun_dir
+        osh.cast_shadow = true
+        let sm = ctx.shadow_map(ShadowConfig.new(w13_lvp(o.sun_dir, geom.Vec3.new(0.0, 0.0, 0.0), 4.0, 10.0, 1.0, 30.0)))?
+        let ap = ctx.ao_pass()?
+        let sp = ctx.ssr_pass()?
+        let ssr = Ssr.new(12u64, 30.0, 0.8, 0.5)
+        let clear: [f32; 4] = [0.05, 0.07, 0.12, 1.0]
+
+        let b = ctx.batch_begin()?
+        b.tag(.Shadow)?
+        sm.begin(ctx)?
+        sm.draw_mesh(ctx, ground, osh)?
+        sm.end(ctx)?
+        b.tag(.Prepass)?
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh_depth(ground, cam, o)?
+        hdr.end_frame()?
+        b.tag(.Ao)?
+        ap.compute(hdr, cam, Ao.new())?
+        hdr.set_ao(.Some(ap))?
+        b.tag(.Scene)?
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, o)?
+        hdr.end_frame()?
+        b.tag(.Ssr)?
+        sp.compute(hdr, cam, ssr)?
+        b.tag(.Post)?
+        chain.process_ssr(hdr, out, ps, sp)?
+        b.end()?
+
+        let tm = ctx.pass_timings()
+        assert tm.total_ms > 0.0 && tm.wait_ms > 0.0
+        let final_img = out.readback_rgba8()?
+        assert final_img.w == 64u64
+        if tm.counters_ok {
+            assert tm.spans_ok
+            assert tm.spans >= 14u64
+            assert tm.shadow_ms > 0.0
+            assert tm.prepass_ms > 0.0
+            assert tm.ao_ms > 0.0
+            assert tm.scene_ms > 0.0
+            assert tm.ssr_ms > 0.0
+            assert tm.post_ms > 0.0
+            assert tm.rt_ms == 0.0
+            assert tm.unnamed_ms == 0.0
+            let sms = PassTimings.sum_gpu_ms(tm)
+            assert sms > 0.0
+            assert tm.total_ms >= sms - 0.05
+        }
+        // After the batch the output readback works
+        let after_img = out.readback_rgba8()?
+        assert after_img.w == 64u64
+
+        sp.release(ctx)?
+        ap.release(ctx)?
+        sm.release(ctx)?
+        chain.release(ctx)?
+        ground.release(ctx)?
+        out.release()?
+        hdr.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. ProbeAtlas: RGBA16F upload, binding, ratio modulation, default identity
+// ---------------------------------------------------------------------------------------------
+
+test "wave13 probes: atlas upload, ratio modulation, defaults identical" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let out = ctx.target(32u64, 32u64)?
+        let wall = w13_wall(ctx, 10.0, 20.0)?
+        let cam = w13_cam([0.0, 5.0, 10.0], [0.0, 5.0, 0.0], 0.9)
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [0.0, 0.0, 0.0]
+        o.ambient = [0.2, 0.2, 0.2]
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+
+        let o_def = MeshOpts.default()
+        o_def.sun_dir = o.sun_dir
+        o_def.sun_color = o.sun_color
+        o_def.ambient = o.ambient
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, o_def)?
+        out.end_frame()?
+        let base_img = out.readback_rgba8()?
+        let bp = w13_px(base_img, 16u64, 16u64)
+        assert bp[0] >= 118u8 && bp[0] <= 130u8
+
+        // MeshOpts.probes = true with no atlas bound: byte-identical to base
+        let o_probe = MeshOpts.default()
+        o_probe.sun_dir = o.sun_dir
+        o_probe.sun_color = o.sun_color
+        o_probe.ambient = o.ambient
+        o_probe.probes = true
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, o_probe)?
+        out.end_frame()?
+        let no_atlas = out.readback_rgba8()?
+        assert w13_max_diff(base_img, no_atlas) == 0u64
+
+        // texture_f16 validation
+        let bad_len = try {
+            let t = ctx.texture_f16(w13_atlas([0.02, 0.02, 0.02], [0.0, 0.0, 0.0], 1.0).view_of(), 64u64, 63u64)?
+            t.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_len == 1u64
+
+        // low atlas -> ratio clamped to 0.30 -> darker
+        let low_bytes = w13_atlas([0.02, 0.02, 0.02], [0.0, 0.0, 0.0], 1.0)
+        assert low_bytes.len() == PROBE_ATLAS_BYTES
+        let low_tex = ctx.texture_f16(low_bytes.view_of(), PROBE_ATLAS_W, PROBE_ATLAS_H)?
+        assert low_tex.w == 64u64 && low_tex.h == 64u64 && low_tex.srgb == false
+        // probe grid covering the wall interior: g.x=(x+125)/25 ~ 5, g.y=(y+14)/14 ~ 1.36, g.z=1
+        // (edge fade = 1 away from the grid boundary, so w = validity * intensity)
+        let pr_low = probes_new(low_tex, [-125.0, -14.0, -25.0], [25.0, 14.0, 25.0], [16u32, 4u32, 16u32], 1.0)
+        ctx.set_probes(.Some(pr_low))?
+        let info = ctx.probes_info()
+        assert info.bound && info.intensity == 1.0
+        assert info.dims[0] == 16u32 && info.dims[1] == 4u32 && info.dims[2] == 16u32
+        assert info.cell[1] == 14.0 && info.origin[0] == -125.0
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, o_probe)?
+        out.end_frame()?
+        let low_img = out.readback_rgba8()?
+        let lp = w13_px(low_img, 16u64, 16u64)
+        assert lp[0] <= 82u8
+        assert lp[0] + 25u8 <= bp[0]
+
+        // same atlas, MeshOpts.probes = false: byte-identical to base (bit 1024 gates it)
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, o_def)?
+        out.end_frame()?
+        let probe_off = out.readback_rgba8()?
+        assert w13_max_diff(base_img, probe_off) == 0u64
+
+        // high atlas -> ratio clamped to 1.70 -> brighter
+        let high_bytes = w13_atlas([2.0, 2.0, 2.0], [0.0, 0.0, 0.0], 1.0)
+        let high_tex = ctx.texture_f16(high_bytes.view_of(), 64u64, 64u64)?
+        let pr_high = probes_new(high_tex, [-125.0, -14.0, -25.0], [25.0, 14.0, 25.0], [16u32, 4u32, 16u32], 1.0)
+        ctx.set_probes(.Some(pr_high))?
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, o_probe)?
+        out.end_frame()?
+        let high_img = out.readback_rgba8()?
+        let hp = w13_px(high_img, 16u64, 16u64)
+        assert hp[0] >= 146u8
+        assert hp[0] >= bp[0] + 18u8
+
+        // invalid probes (band-0 alpha 0) -> w = 0 -> exactly identity
+        let inv_bytes = w13_atlas([2.0, 2.0, 2.0], [0.0, 0.0, 0.0], 0.0)
+        let inv_tex = ctx.texture_f16(inv_bytes.view_of(), 64u64, 64u64)?
+        let pr_inv = probes_new(inv_tex, [-125.0, -14.0, -25.0], [25.0, 14.0, 25.0], [16u32, 4u32, 16u32], 1.0)
+        ctx.set_probes(.Some(pr_inv))?
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, o_probe)?
+        out.end_frame()?
+        let inv_img = out.readback_rgba8()?
+        assert w13_max_diff(base_img, inv_img) == 0u64
+
+        // intensity 0 -> exactly identity even with a valid high atlas
+        let pr_zero = probes_new(high_tex, [-125.0, -14.0, -25.0], [25.0, 14.0, 25.0], [16u32, 4u32, 16u32], 0.0)
+        ctx.set_probes(.Some(pr_zero))?
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, o_probe)?
+        out.end_frame()?
+        let zero_img = out.readback_rgba8()?
+        assert w13_max_diff(base_img, zero_img) == 0u64
+
+        // validation: bad cell / dims / intensity -> .BadInput
+        let bad_cell = try {
+            let p = probes_new(high_tex, [0.0, 0.0, 0.0], [0.0, 14.0, 25.0], [16u32, 4u32, 16u32], 1.0)
+            ctx.set_probes(.Some(p))?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_cell == 1u64
+        let bad_dims = try {
+            let p = probes_new(high_tex, [0.0, 0.0, 0.0], [25.0, 14.0, 25.0], [0u32, 4u32, 16u32], 1.0)
+            ctx.set_probes(.Some(p))?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_dims == 1u64
+        let bad_nan = try {
+            let p = probes_new(high_tex, [0.0, 0.0, 0.0], [25.0, 14.0, 25.0], [16u32, 4u32, 16u32], 0.0 / 0.0)
+            ctx.set_probes(.Some(p))?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert bad_nan == 1u64
+        // stale texture id -> .BadHandle
+        high_tex.release(ctx)?
+        let stale = try {
+            let p = probes_new(high_tex, [0.0, 0.0, 0.0], [25.0, 14.0, 25.0], [16u32, 4u32, 16u32], 1.0)
+            ctx.set_probes(.Some(p))?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert stale == 1u64
+        ctx.clear_probes()?
+        assert !ctx.probes_info().bound
+        ctx.set_probes(.None)?
+        assert !ctx.probes_info().bound
+
+        inv_tex.release(ctx)?
+        low_tex.release(ctx)?
+        wall.release(ctx)?
+        out.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Aerial.sky_sample: in-scatter follows the view direction (analytic + env faces)
+// ---------------------------------------------------------------------------------------------
+
+test "wave13 aerial: sky_sample samples env along the view, default identical" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let out = ctx.target(64u64, 48u64)?
+        let ground = w13_ground(ctx, 200.0)?
+        let cam = w13_cam([0.0, 2.0, 40.0], [0.0, 0.0, -50.0], 1.2)
+        let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+
+        // blue analytic environment
+        ctx.set_env([0.0, 0.2, 1.0], [0.0, 0.4, 1.0], [0.0, 0.3, 1.0], [0.0, 1.0, 0.0])?
+
+        let const_col: [f32; 3] = [1.0, 0.1, 0.05]
+        let o_const = MeshOpts.default()
+        o_const.sun_dir = geom.Vec3.new(0.0, 1.0, 0.0)
+        o_const.sun_color = [0.0, 0.0, 0.0]
+        o_const.ambient = [0.0, 0.0, 0.0]
+        o_const.aerial = .Some(Aerial.new(const_col, 1.0, 0.02, 0.0, 0.0, 0.0))
+        let sky_flag = match o_const.aerial {
+            .Some(ac) => ac.sky_sample
+            .None => true
+        }
+        assert !sky_flag
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(ground, cam, o_const)?
+        out.end_frame()?
+        let img_const = out.readback_rgba8()?
+        let pc = w13_px(img_const, 32u64, 40u64)
+        assert pc[0] > pc[2] + 20u8
+
+        let o_sky = MeshOpts.default()
+        o_sky.sun_dir = o_const.sun_dir
+        o_sky.sun_color = [0.0, 0.0, 0.0]
+        o_sky.ambient = [0.0, 0.0, 0.0]
+        o_sky.aerial = .Some(Aerial.new_sky(const_col, 1.0, 0.02, 0.0, 0.0, 0.0))
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(ground, cam, o_sky)?
+        out.end_frame()?
+        let img_sky = out.readback_rgba8()?
+        let ps = w13_px(img_sky, 32u64, 40u64)
+        assert ps[2] > ps[0] + 20u8
+        assert w13_max_diff(img_const, img_sky) > 20u64
+        // determinism / default path: re-rendering constant aerial is identical
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(ground, cam, o_const)?
+        out.end_frame()?
+        let img_const2 = out.readback_rgba8()?
+        assert w13_max_diff(img_const, img_const2) == 0u64
+
+        // sky_sample without any env bound -> black in-scatter (documented)
+        ctx.clear_env()?
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(ground, cam, o_sky)?
+        out.end_frame()?
+        let img_dark = out.readback_rgba8()?
+        let pd = w13_px(img_dark, 32u64, 40u64)
+        assert pd[0] < 8u8 && pd[1] < 8u8 && pd[2] < 8u8
+
+        // env face set path: green captured faces -> green in-scatter
+        let cap = ctx.env_capture_begin(8u64)?
+        for _ in 0..6u64 {
+            let st = cap.step(ctx, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0])?
+            let _ = st
+        }
+        let set = cap.upload(ctx)?
+        ctx.set_env_faces(set)?
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(ground, cam, o_sky)?
+        out.end_frame()?
+        let img_faces = out.readback_rgba8()?
+        let pf = w13_px(img_faces, 32u64, 40u64)
+        assert pf[1] > pf[0] + 20u8 && pf[1] > pf[2] + 20u8
+        ctx.clear_env_faces()?
+        set.sharp.release(ctx)?
+        set.rough.release(ctx)?
+
+        ground.release(ctx)?
+        out.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. MeshOpts.alpha_from_orm: discard reads ORM alpha (bit 4096)
+// ---------------------------------------------------------------------------------------------
+
+priv fn w13_solid_tex(ctx: GpuContext, rgba: [u8; 4], w: u64, h: u64) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let data = Vec.with_capacity<u8>(w * h * 4u64)
+    let px = w * h
+    let i = 0u64
+    while i < px {
+        data.push(rgba[0])
+        data.push(rgba[1])
+        data.push(rgba[2])
+        data.push(rgba[3])
+        i += 1u64
+    }
+    ctx.texture(data.view_of(), w, h, false)?
+}
+
+priv fn w13_half_alpha_tex(ctx: GpuContext, rgb: [u8; 3], left_a: u8, right_a: u8, w: u64, h: u64) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let data = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0..h {
+        let _ = y
+        for x in 0..w {
+            data.push(rgb[0])
+            data.push(rgb[1])
+            data.push(rgb[2])
+            data.push(if x < w / 2u64 { left_a } else { right_a })
+        }
+    }
+    ctx.texture(data.view_of(), w, h, false)?
+}
+
+test "wave13 alpha_from_orm: ORM alpha drives discard, defaults unchanged" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let out = ctx.target(32u64, 32u64)?
+        let wall = w13_wall(ctx, 2.0, 2.0)?
+        let cam = w13_cam([0.0, 1.0, 3.0], [0.0, 1.0, 0.0], 0.9)
+        let clear: [f32; 4] = [0.0, 0.0, 0.25, 1.0]
+        // linear ORM textures: RGB = (AO 1, rough 0, metal 0); alpha is the mask
+        let orm_half = w13_half_alpha_tex(ctx, [255u8, 0u8, 0u8], 0u8, 255u8, 4u64, 4u64)?
+        let orm_full = w13_solid_tex(ctx, [255u8, 0u8, 0u8, 255u8], 4u64, 4u64)?
+        let alb_255 = w13_solid_tex(ctx, [200u8, 200u8, 200u8, 255u8], 4u64, 4u64)?
+        let alb_0 = w13_solid_tex(ctx, [200u8, 200u8, 200u8, 0u8], 4u64, 4u64)?
+        // albedo uploaded without sRGB: 200 -> linear 200/255 -> light 1 -> ~200
+        let base_opts = MeshOpts.default()
+        base_opts.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        base_opts.sun_color = [1.0, 1.0, 1.0]
+        base_opts.ambient = [0.0, 0.0, 0.0]
+        base_opts.alpha_test = true
+        base_opts.alpha_cutoff = 0.5
+        base_opts.cull_back = false
+
+        // A: albedo alpha 255; ORM alpha 0 on the left half, 255 on the right
+        let oa = base_opts
+        oa.albedo = .Some(alb_255)
+        oa.orm_texture = .Some(orm_half)
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, oa)?
+        out.end_frame()?
+        let img_a = out.readback_rgba8()?
+        let a_left = w13_px(img_a, 6u64, 16u64)
+        let a_right = w13_px(img_a, 26u64, 16u64)
+        assert a_left[0] > 180u8 && a_right[0] > 180u8
+
+        let ob = base_opts
+        ob.albedo = .Some(alb_255)
+        ob.orm_texture = .Some(orm_half)
+        ob.alpha_from_orm = true
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, ob)?
+        out.end_frame()?
+        let img_b = out.readback_rgba8()?
+        let b_left = w13_px(img_b, 6u64, 16u64)
+        let b_right = w13_px(img_b, 26u64, 16u64)
+        // left discarded -> blue clear; right drawn -> 200 grey
+        assert b_left[0] < 30u8 && b_left[2] > 100u8
+        assert b_right[0] > 180u8 && b_right[1] > 180u8 && b_right[2] > 180u8
+        assert w13_max_diff(img_a, img_b) > 100u64
+
+        // B: albedo alpha 0 everywhere; ORM alpha 255 everywhere
+        let oc = base_opts
+        oc.albedo = .Some(alb_0)
+        oc.orm_texture = .Some(orm_full)
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, oc)?
+        out.end_frame()?
+        let img_c = out.readback_rgba8()?
+        let c_mid = w13_px(img_c, 16u64, 16u64)
+        assert c_mid[0] < 30u8 && c_mid[2] > 100u8 // albedo alpha discards
+
+        let od = base_opts
+        od.albedo = .Some(alb_0)
+        od.orm_texture = .Some(orm_full)
+        od.alpha_from_orm = true
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, od)?
+        out.end_frame()?
+        let img_d = out.readback_rgba8()?
+        let d_mid = w13_px(img_d, 16u64, 16u64)
+        assert d_mid[0] > 180u8 && d_mid[1] > 180u8
+
+        // C: cutoff gate still requires alpha_test (alpha_from_orm alone draws)
+        let oe = base_opts
+        oe.alpha_test = false
+        oe.albedo = .Some(alb_0)
+        oe.orm_texture = .Some(orm_half)
+        oe.alpha_from_orm = true
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, oe)?
+        out.end_frame()?
+        let img_e = out.readback_rgba8()?
+        let e_left = w13_px(img_e, 6u64, 16u64)
+        assert e_left[0] > 180u8
+
+        // D: no ORM bound with alpha_from_orm -> white stand-in alpha 1 draws
+        let of = base_opts
+        of.albedo = .Some(alb_0)
+        of.alpha_from_orm = true
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(wall, cam, of)?
+        out.end_frame()?
+        let img_f = out.readback_rgba8()?
+        let f_mid = w13_px(img_f, 16u64, 16u64)
+        assert f_mid[0] > 180u8
+
+        orm_half.release(ctx)?
+        orm_full.release(ctx)?
+        alb_255.release(ctx)?
+        alb_0.release(ctx)?
+        wall.release(ctx)?
+        out.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. RtScene: separate RT MSL library, multi-geometry BLAS, refit, stats, validation
+// ---------------------------------------------------------------------------------------------
+
+test "wave13 rt scene: multi-geometry BLAS, refit, stats, separate RT MSL, no render effect" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let g = w13_ground(ctx, 10.0)?
+        let w = w13_wall(ctx, 5.0, 5.0)?
+        let out = ctx.target(48u64, 32u64)?
+        let cam = w13_cam([0.0, 6.0, 14.0], [0.0, 0.0, 0.0], 0.9)
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.4, 0.8, 0.3)
+        o.sun_color = [2.0, 1.9, 1.7]
+        o.ambient = [0.2, 0.3, 0.45]
+        let clear: [f32; 4] = [0.05, 0.07, 0.12, 1.0]
+
+        // hash before any RT call
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(g, cam, o)?
+        out.draw_mesh(w, cam, o)?
+        out.end_frame()?
+        let before = out.readback_rgba8()?
+        let h1 = std.hash.fnv1a(before.rgba)
+
+        assert ctx.rt_supports()
+        assert ctx.rt_render_supports()
+        assert ctx.rt_msl_available()
+        let msm = ctx.rt_msl_compile_ms()
+        assert msm >= 0.0
+        // shared library path still renders identically after the RT MSL compile
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(g, cam, o)?
+        out.draw_mesh(w, cam, o)?
+        out.end_frame()?
+        let after_msl = out.readback_rgba8()?
+        assert std.hash.fnv1a(after_msl.rgba) == h1
+
+        // empty parts -> BadInput
+        let empty = Vec.with_capacity<RtPart>(0u64)
+        let e_empty = try {
+            let s = ctx.rt_scene(empty.view_of())?
+            s.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert e_empty == 1u64
+
+        // non-identity model -> BadInput
+        let parts_bad = Vec.with_capacity<RtPart>(1u64)
+        let pbad = RtPart { mesh: g, model: .Some(geom.Mat4.translation(geom.Vec3.new(1.0, 0.0, 0.0))) }
+        parts_bad.push(pbad)
+        let e_model = try {
+            let s = ctx.rt_scene(parts_bad.view_of())?
+            s.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => ?
+        }
+        assert e_model == 1u64
+
+        // stale mesh handle -> BadHandle
+        let g_stale = w13_ground(ctx, 1.0)?
+        let stale_id = g_stale.id
+        g_stale.release(ctx)?
+        let parts_stale = Vec.with_capacity<RtPart>(1u64)
+        let pstale = RtPart { mesh: Mesh { id: stale_id, vertex_count: 4u64, index_count: 6u64 }, model: .None }
+        parts_stale.push(pstale)
+        let e_stale = try {
+            let s = ctx.rt_scene(parts_stale.view_of())?
+            s.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert e_stale == 1u64
+
+        // multi-geometry BLAS: ground (2 tris) + wall (2 tris) = 4 tris, 2 parts
+        let parts = Vec.with_capacity<RtPart>(2u64)
+        parts.push(rt_part(g))
+        parts.push(RtPart { mesh: w, model: .Some(geom.Mat4.identity()) })
+        let scene = ctx.rt_scene(parts.view_of())?
+        assert scene.tris == 4u64 && scene.parts == 2u64
+        assert scene.bytes > 0u64 && scene.bytes() == scene.bytes
+        assert scene.build_ms >= 0.0
+        let st0 = scene.stats(ctx)
+        assert !st0.bound && st0.refits == 0u64 && st0.rays == 0u64 && st0.hits == 0u64
+        assert st0.tris == 4u64 && st0.parts == 2u64 && st0.bytes == scene.bytes
+
+        // bind: context info reports it; stats.bound true
+        assert !ctx.rt_scene_info().bound
+        ctx.set_rt_scene(.Some(scene))?
+        let info = ctx.rt_scene_info()
+        assert info.bound && info.tris == 4u64 && info.parts == 2u64
+        assert info.bytes == scene.bytes && info.device_supports
+        assert scene.stats(ctx).bound
+
+        // refit in place
+        scene.refit(ctx)?
+        let st1 = scene.stats(ctx)
+        assert st1.refits == 1u64 && st1.refit_ms >= 0.0
+        assert st1.rays == 0u64 && st1.hits == 0u64
+        assert st1.bound && st1.tris == 4u64 && st1.bytes == scene.bytes
+
+        // rendering after RT build is byte-identical (no RT render pass in v0.16.0)
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(g, cam, o)?
+        out.draw_mesh(w, cam, o)?
+        out.end_frame()?
+        let after_rt = out.readback_rgba8()?
+        assert std.hash.fnv1a(after_rt.rgba) == h1
+
+        // unbind
+        ctx.set_rt_scene(.None)?
+        assert !ctx.rt_scene_info().bound
+        assert !scene.stats(ctx).bound
+
+        // cached RT MSL compile: second call is free (0 ms reported for the cache)
+        assert ctx.rt_msl_available()
+        assert ctx.rt_msl_compile_ms() == msm
+
+        // release + double release
+        scene.release(ctx)?
+        let dbl = try {
+            scene.release(ctx)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => ?
+        }
+        assert dbl == 1u64
+        assert scene.stats(ctx).refits == 0u64
+
+        w.release(ctx)?
+        g.release(ctx)?
+        out.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. FrameBatch refuses present_to_window and EnvCapture.step while open
+// ---------------------------------------------------------------------------------------------
+
+test "wave13 frame batch: present and env capture step refused inside open batch" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal } {
+        let sh = ui.Window.open(64.0, 64.0, "gpu3d wave13 batch", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        let slot = ui.ExternalSlot.new(3u32) ?? ui.ExternalSlot { raw: 3u32 }
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(64u64, 64u64)?
+        rt.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        rt.end_frame()?
+        let cap = ctx.env_capture_begin(8u64)?
+
+        let b = ctx.batch_begin()?
+        b.tag(.Scene)?
+        rt.begin_frame([0.1, 0.2, 0.3, 1.0], 1.0)?
+        rt.end_frame()?
+        let refused_present = try {
+            let _ = present_to_window(ctx, mut sh, rt, slot, false)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert refused_present == 1u64
+        let refused_step = try {
+            let _ = cap.step(ctx, [0.0, 0.0, 1.0], [0.5, 0.6, 0.8], [0.2, 0.2, 0.15], [0.0, 1.0, 0.0])?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => ?
+        }
+        assert refused_step == 1u64
+        b.abort()
+        assert !ctx.batch_open()
+
+        // after abort both work again
+        let bound = present_to_window(ctx, mut sh, rt, slot, false)?
+        assert bound
+        let st = cap.step(ctx, [0.0, 0.0, 1.0], [0.5, 0.6, 0.8], [0.2, 0.2, 0.15], [0.0, 1.0, 0.0])?
+        let _ = st
+        cap.cancel(ctx)
+
+        unbind_window(mut sh, slot)
+        rt.release()?
+        ctx.drop()
+        sh.close()
+    }
+}

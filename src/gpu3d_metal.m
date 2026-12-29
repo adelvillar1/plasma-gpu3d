@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <math.h>
 
 enum {
@@ -53,6 +54,11 @@ enum {
 #define G3D_MAX_DIM 16384u
 #define G3D_MAX_PIXELS 67108864ull
 #define G3D_MAX_POINTS 20000000ull
+// v0.16.0: FrameBatch pass tags (index into batch_pass_ms) and timestamp
+// sample-buffer capacity (boundary sampling uses 1 sample per span + 1).
+#define G3D_MAX_PASS_TAGS 8u
+#define G3D_MAX_SPANS 64u
+#define G3D_TS_SAMPLES 256u
 
 @interface G3DContextObj : NSObject {
 @public
@@ -96,11 +102,46 @@ enum {
     uint32_t env_cap_done;
     uint32_t env_cap_complete;
     uint32_t ssr_replace;
+    // v0.16.0: FrameBatch (one command buffer per frame) + per-pass timestamps
+    // sampled at encoder boundaries (MTLCounterSampleBuffer, stage boundaries).
+    uint32_t batch_open;
+    id<MTLCommandBuffer> batch_cb;
+    uint32_t batch_tag;          // pass tag applied to spans recorded now
+    uint32_t counters_checked;   // lazy support probe done
+    uint32_t counters_ok;        // timestamp counter sample buffer created
+    id<MTLCounterSampleBuffer> ts_buf;
+    uint32_t ts_used;            // next free sample index
+    uint32_t span_n;
+    uint32_t span_tag[G3D_MAX_SPANS];
+    uint32_t span_start[G3D_MAX_SPANS];
+    uint32_t span_end[G3D_MAX_SPANS];
+    float batch_pass_ms[G3D_MAX_PASS_TAGS];
+    double batch_total_ms;
+    double batch_scale;          // ns per counter unit (0 = unresolved)
+    double batch_wait_ms;        // CPU wall ms of the last batch commit+wait
+    uint32_t batch_spans_ok;
+    // v0.16.0: irradiance probe atlas (texture id 0 = off) + grid tail.
+    uint64_t probes_tex_id;
+    float probes_origin[3];
+    float probes_cell[3];
+    float probes_dims[3];
+    float probes_intensity;
+    // v0.16.0: RtScene capability state. The ray-tracing MSL library is a
+    // SEPARATE module (never linked into the shared library); compiled lazily.
+    uint32_t rt_lib_checked;
+    id<MTLLibrary> rt_library;
+    double rt_msl_ms;
+    uint64_t rt_bound_id;
 }
 @end
 
 @implementation G3DContextObj
 @end
+
+// v0.16.0 helpers defined below the context accessors (forward declarations:
+// the pass encode helpers earlier in the file use them).
+static BOOL g3d_batching(G3DContextObj *c);
+static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
 
 @class G3DShadowObj;
 @class G3DAoObj;
@@ -273,6 +314,25 @@ enum {
 @end
 
 // Registry: context handle -> G3DContextObj. Single process, lazily created.
+// v0.16.0: one multi-geometry primitive acceleration structure (one geometry
+// per mesh part, built from the existing mesh vertex/index buffers).
+@interface G3DRtObj : NSObject {
+@public
+    id<MTLAccelerationStructure> as;
+    MTLPrimitiveAccelerationStructureDescriptor *descriptor;
+    NSArray *geometries;
+    NSArray *meshes;      // retained G3DMeshObj (keeps vertex/index buffers alive)
+    uint32_t tris;
+    uint32_t parts;
+    uint64_t bytes;
+    double build_ms;
+    double refit_ms;
+    uint64_t refits;
+}
+@end
+
+@implementation G3DRtObj
+@end
 static NSMutableDictionary<NSNumber *, G3DContextObj *> *g_ctxs = nil;
 static uint64_t g_next_ctx = 1;
 
@@ -398,6 +458,13 @@ static NSString *const kG3DMslSource =
     "    float4 mat_params6;  // v0.13 aerial_colour.rgb, aerial_density_eff (density*strength)\n"
     "    float4 mat_params7;  // v0.14: detail2_scale, detail2_strength, parallax_scale, parallax_steps\n"
     "    float4 mat_params8;  // v0.14: wind flutter_amp, flutter_freq, spare, spare\n"
+    "    // ---- v0.16.0: irradiance probe atlas tail (6 float4s, floats 168..192) ----\n"
+    "    float4 probe_origin; // xyz = probe grid origin (world), w = intensity 0..1\n"
+    "    float4 probe_cell;   // xyz = cell size (m), w = 1 when a probe atlas is bound\n"
+    "    float4 probe_dims;   // x = nx, y = ny, z = nz, w = spare\n"
+    "    float4 probe_pad0;\n"
+    "    float4 probe_pad1;\n"
+    "    float4 probe_pad2;\n"
     "};\n"
     "// v0.13 reclaimed always-zero .w lanes of the v0.12 prefix:\n"
     "//   ambient.w = aerial_base_y, emissive.w = detail_strength,\n"
@@ -568,6 +635,31 @@ static NSString *const kG3DMslSource =
     "    float3 c1 = rough_tex.sample(s, auv).rgb;\n"
     "    return mix(c0, c1, clamp(roughness, 0.0, 1.0));\n"
     "}\n"
+    "// v0.16.0: 16x16x4 L1 SH probe atlas (64x64 RGBA16F, texture(10)/sampler(8)).\n"
+    "// Texel x = band*16 + ix, texel y = level*16 + iz. Band k holds the RGB\n"
+    "// coefficient c_k (k 0 = L00, 1 = L1 y, 2 = L1 z, 3 = L1 x); band 0 alpha\n"
+    "// carries the probe validity flag. Returns float4(irradiance, weight);\n"
+    "// the 0.282095 / 0.325736 weights are the up-normal-calibrated L1 sampler\n"
+    "// constants (Y00 = 0.282095, L1 = 2/3 * 0.488603 = 0.325736).\n"
+    "static inline float4 g3d_probe_light(float3 wpos, float3 n, constant G3DMeshUniforms &u,\n"
+    "                                     texture2d<float> pt, sampler ps) {\n"
+    "    float3 g = (wpos - u.probe_origin.xyz) / u.probe_cell.xyz;\n"
+    "    float2 fc = clamp(g.xz, float2(0.0), u.probe_dims.xz - 1.001);\n"
+    "    float lv = clamp(g.y, 0.0, u.probe_dims.y - 1.001);\n"
+    "    float lev = floor(lv + 0.5);\n"
+    "    float tx = fc.x + 0.5;\n"
+    "    float ty = lev * 16.0 + fc.y + 0.5;\n"
+    "    float4 c0 = pt.sample(ps, float2((tx) / 64.0, ty / 64.0));\n"
+    "    float4 c1 = pt.sample(ps, float2((16.0 + tx) / 64.0, ty / 64.0));\n"
+    "    float4 c2 = pt.sample(ps, float2((32.0 + tx) / 64.0, ty / 64.0));\n"
+    "    float4 c3 = pt.sample(ps, float2((48.0 + tx) / 64.0, ty / 64.0));\n"
+    "    float3 e = c0.rgb * 0.282095\n"
+    "             + (c1.rgb * n.y + c2.rgb * n.z + c3.rgb * n.x) * 0.325736;\n"
+    "    float2 edge = min(fc, (u.probe_dims.xz - 1.0) - fc);\n"
+    "    float fade = clamp(min(edge.x, edge.y), 0.0, 1.0);\n"
+    "    float w = clamp(c0.a, 0.0, 1.0) * fade * clamp(u.probe_origin.w, 0.0, 1.0);\n"
+    "    return float4(max(e, float3(0.0)), w);\n"
+    "}\n"
     "float g3d_shadow_visibility(float3 wpos, float3 n, constant G3DMeshUniforms &u,\n"
     "                            texture2d<float> shadow_tex, sampler shadow_samp) {\n"
     "    float3 p = wpos + n * u.shadow_params.z;\n"
@@ -631,6 +723,7 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> env_rough_tex [[texture(7)]],\n"
     "                            texture2d<float> detail2_tex [[texture(8)]],\n"
     "                            texture2d<float> detail_tex [[texture(9)]],\n"
+    "                            texture2d<float> probe_tex [[texture(10)]],\n"
     "                            sampler samp [[sampler(0)]],\n"
     "                            sampler shadow_samp [[sampler(1)]],\n"
     "                            sampler ao_samp [[sampler(2)]],\n"
@@ -638,9 +731,13 @@ static NSString *const kG3DMslSource =
     "                            sampler orm_samp [[sampler(4)]],\n"
     "                            sampler env_samp [[sampler(5)]],\n"
     "                            sampler detail2_samp [[sampler(6)]],\n"
-    "                            sampler detail_samp [[sampler(7)]]) {\n"
+    "                            sampler detail_samp [[sampler(7)]],\n"
+    "                            sampler probe_samp [[sampler(8)]]) {\n"
+    "    int xflags = int(u.mat_params5.w + 0.5);\n"
     "    float4 albedo = albedo_tex.sample(samp, in.uv);\n"
-    "    if (mf.w < 0.5 && mf.x > 0.5 && albedo.a < mf.y) { discard_fragment(); }\n"
+    "    float cut_a = albedo.a;\n"
+    "    if ((xflags & 4096) != 0) { cut_a = orm_tex.sample(orm_samp, in.uv).a; }\n"
+    "    if (mf.w < 0.5 && mf.x > 0.5 && cut_a < mf.y) { discard_fragment(); }\n"
     "    float3 em = u.emissive.rgb + emissive_tex.sample(samp, in.uv).rgb * u.params.x;\n"
     "    bool has_fog = u.fog_params.y > 0.5;\n"
     "    bool pre_light = u.fog_params.z > 0.5;\n"
@@ -658,7 +755,6 @@ static NSString *const kG3DMslSource =
     "    }\n"
     "    albedo.rgb *= u.tint.rgb;\n"
     "    if (u.mat_params2.w > 0.5) { albedo.rgb *= in.inst_tint; }\n"
-    "    int xflags = int(u.mat_params5.w + 0.5);\n"
     "    bool detail_on = (xflags & 2) != 0;\n"
     "    bool detail_nrm = detail_on && ((xflags & 32) != 0);\n"
     "    bool detail2_on = detail_on && ((xflags & 256) != 0);\n"
@@ -752,6 +848,14 @@ static NSString *const kG3DMslSource =
     "        if (u.hemi_sky.a > 0.5) {\n"
     "            light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
     "        }\n"
+    "        bool probe_on = (u.probe_cell.w > 0.5) && ((xflags & 1024) != 0);\n"
+    "        if (probe_on) {\n"
+    "            float3 amb_p = u.ambient.rgb;\n"
+    "            if (u.hemi_sky.a > 0.5) { amb_p += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5); }\n"
+    "            float4 pl = g3d_probe_light(in.wpos, n, u, probe_tex, probe_samp);\n"
+    "            float3 mod = clamp(pl.rgb / max(amb_p, float3(1e-4)), 0.30, 1.70);\n"
+    "            light += amb_p * (mix(float3(1.0), mod, pl.w) - 1.0);\n"
+    "        }\n"
     "        if (u.params.z > 0.0) {\n"
     "            float2 full = float2(ao_tex.get_width(), ao_tex.get_height());\n"
     "            float2 uv_ao = in.pos.xy / full;\n"
@@ -760,6 +864,11 @@ static NSString *const kG3DMslSource =
     "            float3 amb_light = u.ambient.rgb;\n"
     "            if (u.hemi_sky.a > 0.5) {\n"
     "                amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    "            }\n"
+    "            if (probe_on) {\n"
+    "                float4 pl2 = g3d_probe_light(in.wpos, n, u, probe_tex, probe_samp);\n"
+    "                float3 mod2 = clamp(pl2.rgb / max(amb_light, float3(1e-4)), 0.30, 1.70);\n"
+    "                amb_light *= mix(float3(1.0), mod2, pl2.w);\n"
     "            }\n"
     "            float3 sun_light = u.sun_color.rgb * ndl * sun_vis;\n"
     "            if (ao_contact) { sun_light *= aof; }\n"
@@ -812,6 +921,11 @@ static NSString *const kG3DMslSource =
     "        float3 amb_light = u.ambient.rgb;\n"
     "        if (u.hemi_sky.a > 0.5) {\n"
     "            amb_light += mix(u.hemi_ground.rgb, u.hemi_sky.rgb, n_shade.y * 0.5 + 0.5);\n"
+    "        }\n"
+    "        if (u.probe_cell.w > 0.5 && ((xflags & 1024) != 0)) {\n"
+    "            float4 pl = g3d_probe_light(in.wpos, n_shade, u, probe_tex, probe_samp);\n"
+    "            float3 mod = clamp(pl.rgb / max(amb_light, float3(1e-4)), 0.30, 1.70);\n"
+    "            amb_light *= mix(float3(1.0), mod, pl.w);\n"
     "        }\n"
     "        float aof = 1.0;\n"
     "        if (u.params.z > 0.0) {\n"
@@ -913,6 +1027,15 @@ static NSString *const kG3DMslSource =
     "        float3 vd = normalize(in.wpos - eye);\n"
     "        float sun_side = pow(max(dot(vd, l), 0.0), 4.0);\n"
     "        float3 inscatter = u.mat_params6.rgb * (1.0 + clamp(u.fog_params.w, 0.0, 1.0) * sun_side);\n"
+    "        if ((xflags & 8192) != 0) {\n"
+    "            // v0.16.0 sky-sampled aerial: in-scatter colour follows the view\n"
+    "            // direction (env face-set when bound, analytic gradient else).\n"
+    "            if (env_faces) {\n"
+    "                inscatter = g3d_env_face_sample(vd, 1.0, env_sharp_tex, env_rough_tex, env_samp);\n"
+    "            } else {\n"
+    "                inscatter = g3d_env_gradient(vd, u);\n"
+    "            }\n"
+    "        }\n"
     "        outc = mix(outc, inscatter, af);\n"
     "    }\n"
     "    float out_a = alpha;\n"
@@ -1541,6 +1664,61 @@ static id<MTLLibrary> g3d_library(G3DContextObj *c) {
     return c->library;
 }
 
+// v0.16.0: ray tracing lives in a SEPARATE MSL library (base source +
+// <metal_raytracing> + this probe kernel), compiled lazily only when RT is
+// requested. It is never linked into the shared module above, so the default
+// render path stays byte-identical (spike 0R measured 1-4 DN drift when RT was
+// added to the shared module). The probe kernel is compile-only in v0.16.0:
+// no pipeline is built and no pass traces a ray yet.
+static NSString *const kG3DRtProbeSource =
+    @"\nkernel void g3d_rt_probe_kernel(device float *out [[buffer(0)]],\n"
+    @"                               acceleration_structure<> accel [[buffer(1)]]) {\n"
+    @"    ray r;\n"
+    @"    r.origin = float3(0.0f, 0.0f, 0.0f);\n"
+    @"    r.direction = float3(0.0f, 0.0f, 1.0f);\n"
+    @"    r.min_distance = 0.0f;\n"
+    @"    r.max_distance = 100.0f;\n"
+    @"    intersector<triangle_data> isect;\n"
+    @"    intersection_result<triangle_data> res = isect.intersect(r, accel);\n"
+    @"    float2 bc = res.triangle_barycentric_coord;\n"
+    @"    out[0] = res.distance;\n"
+    @"    out[1] = (res.type == intersection_type::triangle) ? 1.0f : 0.0f;\n"
+    @"    out[2] = bc.x;\n"
+    @"}\n";
+
+static id<MTLLibrary> g3d_rt_library(G3DContextObj *c) {
+    if (c->rt_lib_checked != 0u) return c->rt_library;
+    c->rt_lib_checked = 1u;
+    c->rt_library = nil;
+    c->rt_msl_ms = 0.0;
+    if (@available(macOS 13.0, *)) {
+        if (!c->device.supportsRaytracing) {
+            fprintf(stderr, "gpu3d: RT MSL skipped: device has no ray tracing\n");
+            return nil;
+        }
+        NSString *base = kG3DMslSource;
+        NSString *src = [base stringByReplacingOccurrencesOfString:@"#include <metal_stdlib>\n"
+                           withString:@"#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal::raytracing;\n"];
+        if ([src isEqualToString:base]) {
+            fprintf(stderr, "gpu3d: RT MSL: base source include not found\n");
+            return nil;
+        }
+        src = [src stringByAppendingString:kG3DRtProbeSource];
+        NSError *err = nil;
+        double t0 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6;
+        c->rt_library = [c->device newLibraryWithSource:src options:nil error:&err];
+        c->rt_msl_ms = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6 - t0;
+        if (!c->rt_library) {
+            fprintf(stderr, "gpu3d: RT MSL compile failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown error");
+            return nil;
+        }
+    } else {
+        fprintf(stderr, "gpu3d: RT MSL skipped: requires macOS 13+\n");
+    }
+    return c->rt_library;
+}
+
 static id<MTLRenderPipelineState> g3d_finish_pso(G3DContextObj *c, NSString *key,
                                                  MTLRenderPipelineDescriptor *pd) {
     NSError *err = nil;
@@ -1925,6 +2103,7 @@ static void g3d_encode_post_pass(G3DContextObj *c, id<MTLCommandBuffer> cb, id<M
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    g3d_ts_attach_rp(c, rp);
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     [enc setRenderPipelineState:pso];
     if (params && plen > 0) [enc setFragmentBytes:params length:plen atIndex:0];
@@ -2038,6 +2217,113 @@ static id<MTLTexture> g3d_depth_unit_tex(G3DContextObj *c) {
     return c->depth_unit_tex;
 }
 
+// --- v0.16.0: FrameBatch + PassTimings ------------------------------------------------------
+
+// True while a batch is open: every pass encodes into c->batch_cb and nothing
+// commits or waits until gpu3d_batch_end.
+static BOOL g3d_batching(G3DContextObj *c) {
+    return c->batch_open != 0u && c->batch_cb != nil;
+}
+
+// Command buffer for a pass: the open batch, else a fresh one (v0.15.0 path).
+static id<MTLCommandBuffer> g3d_cb_new(G3DContextObj *c) {
+    if (g3d_batching(c)) return c->batch_cb;
+    return [c->queue commandBuffer];
+}
+
+// Commits + waits a pass command buffer unless it is the open batch. Fills
+// *out_ms from GPUStartTime/GPUEndTime (0.0 while batching — the batch's
+// PassTimings owns per-pass ms).
+static int64_t g3d_cb_finish(G3DContextObj *c, id<MTLCommandBuffer> cb, const char *label, double *out_ms) {
+    if (out_ms) *out_ms = 0.0;
+    if (!cb) return G3D_E_GPU;
+    if (g3d_batching(c) && cb == c->batch_cb) return G3D_OK;
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "gpu3d: %s failed: %s\n", label,
+                cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
+        return G3D_E_GPU;
+    }
+    if (out_ms) {
+        if (@available(macOS 10.15, *)) {
+            double start = cb.GPUStartTime;
+            double end = cb.GPUEndTime;
+            if (end > start && start > 0.0) *out_ms = (end - start) * 1000.0;
+        }
+    }
+    return G3D_OK;
+}
+
+// Attaches the boundary timestamp sample to a render pass descriptor and tags
+// the span with the current pass tag. Boundary sampling: one end-of-fragment
+// sample per pass, and the previous pass's end sample doubles as this pass's
+// start, so the per-pass deltas are additive by construction.
+static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp) {
+    if (!rp || !g3d_batching(c) || c->counters_ok == 0u || c->ts_buf == nil) return;
+    if (c->span_n >= G3D_MAX_SPANS) return;
+    uint32_t s = 0u;
+    uint32_t e = 0u;
+    if (c->span_n == 0u) {
+        if (c->ts_used + 2u > G3D_TS_SAMPLES) return;
+        s = c->ts_used;
+        e = s + 1u;
+        c->ts_used += 2u;
+    } else {
+        if (c->ts_used + 1u > G3D_TS_SAMPLES) return;
+        s = c->span_end[c->span_n - 1u];
+        e = c->ts_used;
+        c->ts_used += 1u;
+    }
+    if (@available(macOS 11.0, *)) {
+        rp.sampleBufferAttachments[0].sampleBuffer = c->ts_buf;
+        rp.sampleBufferAttachments[0].startOfVertexSampleIndex = (c->span_n == 0u) ? s : MTLCounterDontSample;
+        rp.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+        rp.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+        rp.sampleBufferAttachments[0].endOfFragmentSampleIndex = e;
+    }
+    c->span_tag[c->span_n] = c->batch_tag;
+    c->span_start[c->span_n] = s;
+    c->span_end[c->span_n] = e;
+    c->span_n += 1u;
+}
+
+// Lazily probes counter-sample support (timestamp set, stage-boundary sampling)
+// and creates the shared sample buffer. Called from gpu3d_batch_begin /
+// gpu3d_batch_support.
+static void g3d_counters_ensure(G3DContextObj *c) {
+    if (c->counters_checked != 0u) return;
+    c->counters_checked = 1u;
+    c->counters_ok = 0u;
+    if (@available(macOS 10.15, *)) {
+        if (![c->device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            fprintf(stderr, "gpu3d: timestamps: stage-boundary counter sampling unsupported\n");
+            return;
+        }
+        id<MTLCounterSet> ts_set = nil;
+        for (id<MTLCounterSet> set in c->device.counterSets) {
+            if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) { ts_set = set; break; }
+        }
+        if (!ts_set) {
+            fprintf(stderr, "gpu3d: timestamps: no MTLCommonCounterSetTimestamp counter set\n");
+            return;
+        }
+        MTLCounterSampleBufferDescriptor *d = [[MTLCounterSampleBufferDescriptor alloc] init];
+        d.counterSet = ts_set;
+        d.storageMode = MTLStorageModeShared;
+        d.sampleCount = G3D_TS_SAMPLES;
+        d.label = @"g3d_pass_timings";
+        NSError *err = nil;
+        c->ts_buf = [c->device newCounterSampleBufferWithDescriptor:d error:&err];
+        if (!c->ts_buf) {
+            fprintf(stderr, "gpu3d: timestamps: sample buffer creation failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown");
+            return;
+        }
+        c->counters_ok = 1u;
+    }
+}
+
 // Active (open) target lookup: nil when the handle is wrong or no frame is open.
 static G3DTargetObj *g3d_open_target(G3DContextObj *c, uint64_t tid, int64_t *err) {
     id o = g3d_obj_get(c, tid);
@@ -2082,6 +2368,206 @@ uint64_t gpu3d_ctx_new(void) {
         (void)g3d_depth_unit_tex(c);
         return h;
     }
+}
+
+// --- v0.16.0: RtScene capability (separate RT MSL library; no render pass) --------------------
+
+int64_t gpu3d_rt_supports(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 13.0, *)) {
+        if ([c->device respondsToSelector:@selector(supportsRaytracing)] && c->device.supportsRaytracing) return 1;
+    }
+    return 0;
+}
+
+int64_t gpu3d_rt_render_supports(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 13.0, *)) {
+        if ([c->device respondsToSelector:@selector(supportsRaytracingFromRender)] && c->device.supportsRaytracingFromRender) return 1;
+    }
+    return 0;
+}
+
+int64_t gpu3d_rt_msl_compile(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    return g3d_rt_library(c) != nil ? 1 : 0;
+}
+
+double gpu3d_rt_msl_ms(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0.0;
+    return c->rt_msl_ms;
+}
+
+// Builds ONE multi-geometry primitive acceleration structure from the existing
+// mesh vertex/index buffers (one geometry per part). Returns a handle >= 1.
+int64_t gpu3d_rt_scene_new(uint64_t ch, const uint64_t *mesh_ids, size_t n_meshes) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!mesh_ids || n_meshes == 0 || n_meshes > 4096) return G3D_E_INPUT;
+    if (gpu3d_rt_supports(ch) == 0) return G3D_E_FORMAT;
+    if (g3d_rt_library(c) == nil) return G3D_E_FORMAT;
+    @autoreleasepool {
+        NSMutableArray *geoms = [NSMutableArray array];
+        NSMutableArray *meshes = [NSMutableArray array];
+        uint32_t tris = 0;
+        for (size_t i = 0; i < n_meshes; i++) {
+            id mo = g3d_obj_get(c, mesh_ids[i]);
+            if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
+            G3DMeshObj *m = (G3DMeshObj *)mo;
+            if (m->icount == 0 || m->vcount == 0) continue;
+            MTLAccelerationStructureTriangleGeometryDescriptor *g =
+                [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+            g.vertexBuffer = m->vbuf;
+            g.vertexBufferOffset = 0;
+            g.vertexStride = 32;
+            g.vertexFormat = MTLAttributeFormatFloat3;
+            g.indexBuffer = m->ibuf;
+            g.indexBufferOffset = 0;
+            g.indexType = MTLIndexTypeUInt32;
+            g.triangleCount = m->icount / 3u;
+            [geoms addObject:g];
+            [meshes addObject:m];
+            uint32_t t_add = m->icount / 3u;
+            if (tris > UINT32_MAX - t_add) return G3D_E_INPUT;
+            tris += t_add;
+        }
+        if (geoms.count == 0) return G3D_E_INPUT;
+        MTLPrimitiveAccelerationStructureDescriptor *d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        d.geometryDescriptors = geoms;
+        d.usage = MTLAccelerationStructureUsageRefit;
+        MTLAccelerationStructureSizes sz = [c->device accelerationStructureSizesWithDescriptor:d];
+        id<MTLBuffer> scratch = [c->device newBufferWithLength:sz.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+        if (!scratch) return G3D_E_ALLOC;
+        id<MTLAccelerationStructure> as = [c->device newAccelerationStructureWithSize:sz.accelerationStructureSize];
+        if (!as) return G3D_E_ALLOC;
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        if (!cb) return G3D_E_GPU;
+        id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+        if (!enc) return G3D_E_GPU;
+        [enc buildAccelerationStructure:as descriptor:d scratchBuffer:scratch scratchBufferOffset:0];
+        [enc endEncoding];
+        double t0 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6;
+        [cb commit];
+        [cb waitUntilCompleted];
+        double ms = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6 - t0;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gpu3d: RT AS build failed: %s\n",
+                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
+            return G3D_E_GPU;
+        }
+        G3DRtObj *rt = [G3DRtObj new];
+        rt->as = as;
+        rt->descriptor = d;
+        rt->geometries = geoms;
+        rt->meshes = meshes;
+        rt->tris = tris;
+        rt->parts = (uint32_t)geoms.count;
+        rt->bytes = (uint64_t)sz.accelerationStructureSize;
+        rt->build_ms = ms;
+        rt->refit_ms = 0.0;
+        rt->refits = 0;
+        return (int64_t)g3d_obj_put(c, rt);
+    }
+}
+
+// Re-fits the acceleration structure in place (same topology / geometry
+// descriptors). One command buffer, commit + wait; records refit_ms/refits.
+int64_t gpu3d_rt_scene_refit(uint64_t ch, uint64_t rid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DRtObj class]]) return G3D_E_HANDLE;
+    G3DRtObj *rt = (G3DRtObj *)o;
+    if (!rt->as || !rt->descriptor) return G3D_E_HANDLE;
+    if (@available(macOS 11.0, *)) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+            if (!cb) return G3D_E_GPU;
+            id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            if (!enc) return G3D_E_GPU;
+            if (![enc respondsToSelector:@selector(refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:)]) {
+                return G3D_E_FORMAT;
+            }
+            [enc refitAccelerationStructure:rt->as descriptor:rt->descriptor destination:nil scratchBuffer:nil scratchBufferOffset:0];
+            [enc endEncoding];
+            double t0 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6;
+            [cb commit];
+            [cb waitUntilCompleted];
+            double ms = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6 - t0;
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "gpu3d: RT refit failed: %s\n",
+                        cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
+                return G3D_E_GPU;
+            }
+            rt->refit_ms = ms;
+            rt->refits += 1u;
+            return G3D_OK;
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_rt_scene_free(uint64_t ch, uint64_t rid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DRtObj class]]) return G3D_E_HANDLE;
+    if (c->rt_bound_id == rid) c->rt_bound_id = 0u;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:rid]];
+    return G3D_OK;
+}
+
+int64_t gpu3d_ctx_set_rt_scene(uint64_t ch, uint64_t rid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (rid == 0u) { c->rt_bound_id = 0u; return G3D_OK; }
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DRtObj class]]) return G3D_E_HANDLE;
+    c->rt_bound_id = rid;
+    return G3D_OK;
+}
+
+uint64_t gpu3d_ctx_rt_scene_bound(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0u;
+    return c->rt_bound_id;
+}
+
+// out[0] exists, out[1] tris, out[2] bytes, out[3] build_ms, out[4] parts,
+// out[5] refits, out[6] refit_ms, out[7] bound on the context.
+int64_t gpu3d_rt_info(uint64_t ch, uint64_t rid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 8u) return G3D_E_INPUT;
+    for (size_t i = 0; i < 8u; i++) out[i] = 0.0f;
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DRtObj class]]) return G3D_E_HANDLE;
+    G3DRtObj *rt = (G3DRtObj *)o;
+    out[0] = 1.0f;
+    out[1] = (float)rt->tris;
+    out[2] = (float)rt->bytes;
+    out[3] = (float)rt->build_ms;
+    out[4] = (float)rt->parts;
+    out[5] = (float)rt->refits;
+    out[6] = (float)rt->refit_ms;
+    out[7] = (c->rt_bound_id == rid) ? 1.0f : 0.0f;
+    return G3D_OK;
+}
+
+// out[0] = rays traced, out[1] = hits (placeholders: 0 in v0.16.0, no RT pass).
+int64_t gpu3d_rt_stats(uint64_t ch, uint64_t rid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 2u) return G3D_E_INPUT;
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DRtObj class]]) return G3D_E_HANDLE;
+    out[0] = 0.0f;
+    out[1] = 0.0f;
+    return G3D_OK;
 }
 
 int64_t gpu3d_ctx_free(uint64_t ch) {
@@ -2204,6 +2690,230 @@ int64_t gpu3d_ctx_env_capture_state(uint64_t ch, uint64_t active, uint64_t faces
     c->env_cap_active = active != 0u ? 1u : 0u;
     c->env_cap_done = (uint32_t)faces_done;
     c->env_cap_complete = complete != 0u ? 1u : 0u;
+    return G3D_OK;
+}
+
+// --- v0.16.0: FrameBatch + PassTimings public surface ---------------------------------------
+
+// Opens a frame batch: every following pass (target begin/end, shadow, AO,
+// SSR, post) encodes into ONE command buffer. Readbacks, env-capture steps
+// and presents are refused (G3D_E_FRAME) until gpu3d_batch_end.
+int64_t gpu3d_batch_begin(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
+    @autoreleasepool {
+        g3d_counters_ensure(c);
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        if (!cb) return G3D_E_GPU;
+        c->batch_cb = cb;
+        c->batch_open = 1u;
+        c->batch_tag = 0u;
+        c->ts_used = 0u;
+        c->span_n = 0u;
+        c->batch_spans_ok = 0u;
+        c->batch_total_ms = 0.0;
+        c->batch_wait_ms = 0.0;
+        c->batch_scale = 0.0;
+        for (uint32_t i = 0; i < G3D_MAX_PASS_TAGS; i++) c->batch_pass_ms[i] = 0.0f;
+        return G3D_OK;
+    }
+}
+
+// Tags the passes encoded from now on: 0 none, 1 shadow, 2 prepass, 3 ao,
+// 4 scene, 5 ssr, 6 post, 7 rt (reserved).
+int64_t gpu3d_batch_tag(uint64_t ch, uint64_t tag) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->batch_open == 0u) return G3D_E_FRAME;
+    if (tag >= G3D_MAX_PASS_TAGS) return G3D_E_INPUT;
+    c->batch_tag = (uint32_t)tag;
+    return G3D_OK;
+}
+
+// Closes the batch: one commit + one wait, then resolves the timestamp samples
+// and folds each span into its pass tag (scaled by the batch's own
+// GPUStartTime/GPUEndTime span so the numbers are milliseconds on any driver).
+int64_t gpu3d_batch_end(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->batch_open == 0u || c->batch_cb == nil) return G3D_E_FRAME;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = c->batch_cb;
+        c->batch_cb = nil;
+        c->batch_open = 0u;
+        c->batch_tag = 0u;
+        double tw0 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6;
+        [cb commit];
+        [cb waitUntilCompleted];
+        double tw1 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6;
+        c->batch_wait_ms = tw1 - tw0;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gpu3d: batched frame failed: %s\n",
+                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
+            c->batch_total_ms = 0.0;
+            c->batch_spans_ok = 0u;
+            for (uint32_t i = 0; i < G3D_MAX_PASS_TAGS; i++) c->batch_pass_ms[i] = 0.0f;
+            return G3D_E_GPU;
+        }
+        double total = 0.0;
+        if (@available(macOS 10.15, *)) {
+            double start = cb.GPUStartTime;
+            double end = cb.GPUEndTime;
+            if (end > start && start > 0.0) total = (end - start) * 1000.0;
+        }
+        c->batch_total_ms = total;
+        c->gpu_ms_last = total;
+        c->batch_scale = 0.0;
+        c->batch_spans_ok = 0u;
+        for (uint32_t i = 0; i < G3D_MAX_PASS_TAGS; i++) c->batch_pass_ms[i] = 0.0f;
+        if (c->counters_ok != 0u && c->ts_buf != nil && c->span_n > 0u && c->ts_used > 0u) {
+            NSData *data = [c->ts_buf resolveCounterRange:NSMakeRange(0, c->ts_used)];
+            if (data != nil && data.length >= (NSUInteger)(c->ts_used * sizeof(uint64_t))) {
+                const uint64_t *ts = (const uint64_t *)data.bytes;
+                uint64_t first = ts[c->span_start[0]];
+                uint64_t last = ts[c->span_end[c->span_n - 1u]];
+                if (last > first) {
+                    double scale = (total > 0.0) ? (total * 1.0e6) / (double)(last - first) : 1.0;
+                    c->batch_scale = scale;
+                    for (uint32_t i = 0; i < c->span_n; i++) {
+                        uint64_t a = ts[c->span_start[i]];
+                        uint64_t b = ts[c->span_end[i]];
+                        if (b <= a) continue;
+                        double ms = ((double)(b - a) * scale) / 1.0e6;
+                        uint32_t tg = c->span_tag[i] < G3D_MAX_PASS_TAGS ? c->span_tag[i] : 0u;
+                        c->batch_pass_ms[tg] += (float)ms;
+                    }
+                    c->batch_spans_ok = 1u;
+                }
+            }
+        }
+        return G3D_OK;
+    }
+}
+
+// Cancels an open batch without committing or waiting: ends any render
+// encoders still open on the batch command buffer and discards it. No-op when
+// no batch is open.
+int64_t gpu3d_batch_abort(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->batch_open == 0u) return G3D_OK;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = c->batch_cb;
+        for (NSNumber *key in c->objects) {
+            id o = c->objects[key];
+            if ([o isKindOfClass:[G3DTargetObj class]]) {
+                G3DTargetObj *t = (G3DTargetObj *)o;
+                if (t->open && t->cb == cb) {
+                    if (t->enc) [t->enc endEncoding];
+                    t->enc = nil;
+                    t->cb = nil;
+                    t->open = NO;
+                }
+            } else if ([o isKindOfClass:[G3DShadowObj class]]) {
+                G3DShadowObj *s = (G3DShadowObj *)o;
+                if (s->open && s->cb == cb) {
+                    if (s->enc) [s->enc endEncoding];
+                    s->enc = nil;
+                    s->cb = nil;
+                    s->open = NO;
+                }
+            }
+        }
+        c->batch_cb = nil;
+        c->batch_open = 0u;
+        c->batch_tag = 0u;
+        c->ts_used = 0u;
+        c->span_n = 0u;
+        c->batch_spans_ok = 0u;
+        c->batch_total_ms = 0.0;
+        c->batch_wait_ms = 0.0;
+        c->batch_scale = 0.0;
+        for (uint32_t i = 0; i < G3D_MAX_PASS_TAGS; i++) c->batch_pass_ms[i] = 0.0f;
+        return G3D_OK;
+    }
+}
+
+int64_t gpu3d_batch_active(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    return g3d_batching(c) ? 1 : 0;
+}
+
+int64_t gpu3d_batch_support(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    g3d_counters_ensure(c);
+    return c->counters_ok != 0u ? 1 : 0;
+}
+
+// out[0] counters_ok, out[1] total_ms, out[2..8] pass ms tags 1..7
+// (shadow, prepass, ao, scene, ssr, post, rt), out[9] unnamed, out[10]
+// spans_ok, out[11] ns_per_unit, out[12] spans, out[13] counters_checked,
+// out[14] wait_ms, out[15] spare.
+int64_t gpu3d_batch_timings(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 16u) return G3D_E_INPUT;
+    for (size_t i = 0; i < 16u; i++) out[i] = 0.0f;
+    out[0] = c->counters_ok != 0u ? 1.0f : 0.0f;
+    out[1] = (float)c->batch_total_ms;
+    for (uint32_t t = 1u; t < G3D_MAX_PASS_TAGS; t++) out[1u + t] = c->batch_pass_ms[t];
+    out[9] = c->batch_pass_ms[0];
+    out[10] = c->batch_spans_ok != 0u ? 1.0f : 0.0f;
+    out[11] = (float)c->batch_scale;
+    out[12] = (float)c->span_n;
+    out[13] = c->counters_checked != 0u ? 1.0f : 0.0f;
+    out[14] = (float)c->batch_wait_ms;
+    return G3D_OK;
+}
+
+// --- v0.16.0: irradiance probe atlas binding -------------------------------------------------
+
+// Bind / clear the context irradiance probe atlas (tex_id 0 clears). Grid:
+// origin = world position of probe (0,0,0), cell = spacing (m), dims = probe
+// counts, intensity = 0..1 blend over the analytic hemisphere fill.
+int64_t gpu3d_ctx_set_probes(uint64_t ch, uint64_t tex_id,
+                             float ox, float oy, float oz,
+                             float cx, float cy, float cz,
+                             float nx, float ny, float nz,
+                             float intensity) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (tex_id == 0u) {
+        c->probes_tex_id = 0u;
+        c->probes_intensity = 0.0f;
+        return G3D_OK;
+    }
+    id o = g3d_obj_get(c, tex_id);
+    if (![o isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+    if (!isfinite(ox) || !isfinite(oy) || !isfinite(oz) ||
+        !isfinite(cx) || !isfinite(cy) || !isfinite(cz) ||
+        !isfinite(nx) || !isfinite(ny) || !isfinite(nz) ||
+        !isfinite(intensity)) return G3D_E_INPUT;
+    if (!(cx > 0.0f) || !(cy > 0.0f) || !(cz > 0.0f)) return G3D_E_INPUT;
+    if (nx < 1.0f || ny < 1.0f || nz < 1.0f) return G3D_E_INPUT;
+    c->probes_tex_id = tex_id;
+    c->probes_origin[0] = ox; c->probes_origin[1] = oy; c->probes_origin[2] = oz;
+    c->probes_cell[0] = cx; c->probes_cell[1] = cy; c->probes_cell[2] = cz;
+    c->probes_dims[0] = nx; c->probes_dims[1] = ny; c->probes_dims[2] = nz;
+    c->probes_intensity = intensity;
+    return G3D_OK;
+}
+
+// out[0] bound, out[1] intensity, out[2..5] origin xyz, [5..8] cell xyz,
+// [8..11] dims xyz, [11..13] spare.
+int64_t gpu3d_ctx_probes_info(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 13u) return G3D_E_INPUT;
+    for (size_t i = 0; i < 13u; i++) out[i] = 0.0f;
+    out[0] = c->probes_tex_id != 0u ? 1.0f : 0.0f;
+    out[1] = c->probes_intensity;
+    memcpy(out + 2, c->probes_origin, 3u * sizeof(float));
+    memcpy(out + 5, c->probes_cell, 3u * sizeof(float));
+    memcpy(out + 8, c->probes_dims, 3u * sizeof(float));
     return G3D_OK;
 }
 
@@ -2386,8 +3096,9 @@ int64_t gpu3d_target_begin(uint64_t ch, uint64_t tid, float r, float g, float b,
             rp.depthAttachment.storeAction = t->depth_readable ? MTLStoreActionStore : MTLStoreActionDontCare;
             rp.depthAttachment.clearDepth = depth;
         }
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
         if (!cb) return G3D_E_GPU;
+        g3d_ts_attach_rp(c, rp);
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (!enc) {
             fprintf(stderr, "gpu3d: render command encoder creation failed\n");
@@ -2414,22 +3125,12 @@ int64_t gpu3d_target_end(uint64_t ch, uint64_t tid) {
         t->cb = nil;
         t->open = NO;
         if (!cb) return G3D_E_GPU;
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "gpu3d: GPU frame failed: %s\n",
-                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
-            return G3D_E_GPU;
-        }
         double ms = 0.0;
-        if (@available(macOS 10.15, *)) {
-            double start = cb.GPUStartTime;
-            double end = cb.GPUEndTime;
-            if (end > start && start > 0.0) ms = (end - start) * 1000.0;
-        }
+        int64_t fin = g3d_cb_finish(c, cb, "GPU frame", &ms);
+        if (fin != G3D_OK) return fin;
         t->gpu_ms = ms;
         t->has_frame = YES;
-        c->gpu_ms_last = ms;
+        if (!g3d_batching(c)) c->gpu_ms_last = ms;
         return G3D_OK;
     }
 }
@@ -2450,6 +3151,7 @@ int64_t gpu3d_target_readback(uint64_t ch, uint64_t tid, uint8_t *out, size_t ca
     id o = g3d_obj_get(c, tid);
     if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
     G3DTargetObj *t = (G3DTargetObj *)o;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
     if (t->open) return G3D_E_FRAME;
     if (!t->has_frame) return G3D_E_FRAME;
     if (t->fmt_kind != 0u) return G3D_E_FORMAT;
@@ -2644,6 +3346,32 @@ int64_t gpu3d_tex_new_mip(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint
     }
 }
 
+int64_t gpu3d_tex_new_f16(uint64_t ch, const uint8_t *rgba, size_t n_bytes, uint64_t w, uint64_t h) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!rgba || w == 0 || h == 0 || w > G3D_MAX_DIM || h > G3D_MAX_DIM || w * h > G3D_MAX_PIXELS) return G3D_E_INPUT;
+    if ((uint64_t)n_bytes != w * h * 8u) return G3D_E_INPUT;
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                     width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [c->device newTextureWithDescriptor:td];
+        if (!tex) return G3D_E_ALLOC;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h) mipmapLevel:0
+                 withBytes:rgba bytesPerRow:(NSUInteger)(w * 8u)];
+        G3DTextureObj *t = [[G3DTextureObj alloc] init];
+        t->tex = tex;
+        t->w = (uint32_t)w;
+        t->h = (uint32_t)h;
+        t->srgb = 0u;
+        t->wrap = 0u;
+        t->mip_mode = 0u;
+        t->mip_levels = 1u;
+        return (int64_t)g3d_obj_put(c, t);
+    }
+}
+
 int64_t gpu3d_tex_free(uint64_t ch, uint64_t texid) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
@@ -2720,7 +3448,7 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 168u) return G3D_E_INPUT;
+    if (!u || u_n < 192u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     G3DInstObj *inst = nil;
     if (inst_id != 0u) {
@@ -2901,9 +3629,10 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
         && t->ao->w == t->w && t->ao->h == t->h && t->ao->strength > 0.0f;
     // v0.8.0: fill the reserved mesh uniform slot params.z (index 82) with the
     // bound AO strength when enabled; 0.0 keeps the AO-off path exact.
-    // v0.13.0: the block is 160 floats / 640 bytes (152-float v0.12 prefix + 2 float4s).
-    float uu[168];
-    memcpy(uu, u, 168u * sizeof(float));
+    // v0.16.0: the block is 192 floats / 768 bytes (v0.15 168-float prefix +
+    // 24-float probe-atlas tail).
+    float uu[192];
+    memcpy(uu, u, 192u * sizeof(float));
     uu[82] = use_ao ? t->ao->strength : 0.0f;
     // v0.13.0: a bound context face set selects face-set env reflection (env mode 2).
     if (env_mode > 1.5f) uu[142] = 2.0f;
@@ -2915,6 +3644,23 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     if (use_ao && t->ao->full_res) xflags |= 16;
     if (detail2_id != 0u) xflags |= 256;
     uu[155] = (float)xflags;
+    // v0.16.0: stamp the probe-atlas tail (floats 168..192) from the context
+    // probe state. probe_cell.w = 1 enables the shader branch.
+    uu[168] = c->probes_origin[0];
+    uu[169] = c->probes_origin[1];
+    uu[170] = c->probes_origin[2];
+    uu[171] = c->probes_tex_id != 0u ? c->probes_intensity : 0.0f;
+    uu[172] = c->probes_cell[0];
+    uu[173] = c->probes_cell[1];
+    uu[174] = c->probes_cell[2];
+    uu[175] = c->probes_tex_id != 0u ? 1.0f : 0.0f;
+    uu[176] = c->probes_dims[0];
+    uu[177] = c->probes_dims[1];
+    uu[178] = c->probes_dims[2];
+    uu[179] = 0.0f;
+    uu[180] = 0.0f; uu[181] = 0.0f; uu[182] = 0.0f; uu[183] = 0.0f;
+    uu[184] = 0.0f; uu[185] = 0.0f; uu[186] = 0.0f; uu[187] = 0.0f;
+    uu[188] = 0.0f; uu[189] = 0.0f; uu[190] = 0.0f; uu[191] = 0.0f;
     id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples,
                                                   alpha_test, double_sided, a2c, inst != nil);
     if (!pso) return G3D_E_PIPELINE;
@@ -2925,8 +3671,8 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
     [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [t->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [t->enc setVertexBytes:uu length:672 atIndex:1];
-    [t->enc setFragmentBytes:uu length:672 atIndex:1];
+    [t->enc setVertexBytes:uu length:768 atIndex:1];
+    [t->enc setFragmentBytes:uu length:768 atIndex:1];
     if (inst) [t->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, a2c ? 1.0f : 0.0f };
     [t->enc setFragmentBytes:mf length:16 atIndex:2];
@@ -2953,6 +3699,19 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     [t->enc setFragmentTexture:env_rough_tex atIndex:7];
     [t->enc setFragmentTexture:detail2_tex atIndex:8];
     [t->enc setFragmentTexture:detail_tex atIndex:9];
+    // v0.16.0: probe atlas at texture(10) + linear clamp sampler(8).
+    id<MTLTexture> probe_tex = g3d_white_tex(c);
+    if (c->probes_tex_id != 0u) {
+        id po = g3d_obj_get(c, c->probes_tex_id);
+        if ([po isKindOfClass:[G3DTextureObj class]]) {
+            G3DTextureObj *pt = (G3DTextureObj *)po;
+            if (pt->tex) probe_tex = pt->tex;
+        }
+    }
+    if (!probe_tex) return G3D_E_ALLOC;
+    id<MTLSamplerState> probe_samp = g3d_sampler(c);
+    if (!probe_samp) return G3D_E_ALLOC;
+    [t->enc setFragmentTexture:probe_tex atIndex:10];
     [t->enc setFragmentSamplerState:samp atIndex:0];
     [t->enc setFragmentSamplerState:ssamp atIndex:1];
     [t->enc setFragmentSamplerState:aosamp atIndex:2];
@@ -2961,6 +3720,7 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     [t->enc setFragmentSamplerState:esamp atIndex:5];
     [t->enc setFragmentSamplerState:d2samp atIndex:6];
     [t->enc setFragmentSamplerState:dsamp atIndex:7];
+    [t->enc setFragmentSamplerState:probe_samp atIndex:8];
     if (inst) {
         [t->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
                             indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0
@@ -3139,8 +3899,9 @@ int64_t gpu3d_shadow_begin(uint64_t ch, uint64_t sid) {
         rp.depthAttachment.loadAction = MTLLoadActionClear;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
         rp.depthAttachment.clearDepth = 1.0;
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
         if (!cb) return G3D_E_GPU;
+        g3d_ts_attach_rp(c, rp);
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (!enc) return G3D_E_GPU;
         s->cb = cb;
@@ -3162,7 +3923,7 @@ static int64_t g3d_shadow_draw_common(uint64_t ch, uint64_t sid, uint64_t mid, u
     id mo = g3d_obj_get(c, mid);
     if (![mo isKindOfClass:[G3DMeshObj class]]) return G3D_E_HANDLE;
     G3DMeshObj *m = (G3DMeshObj *)mo;
-    if (!u || u_n < 168u) return G3D_E_INPUT;
+    if (!u || u_n < 192u) return G3D_E_INPUT;
     if (!(alpha_cutoff >= 0.0f && alpha_cutoff <= 1.0f)) return G3D_E_INPUT;
     G3DInstObj *inst = nil;
     if (inst_id != 0u) {
@@ -3204,7 +3965,7 @@ static int64_t g3d_shadow_draw_common(uint64_t ch, uint64_t sid, uint64_t mid, u
     [s->enc setCullMode:(double_sided || !cull) ? MTLCullModeNone : MTLCullModeBack];
     [s->enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [s->enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
-    [s->enc setVertexBytes:u length:672 atIndex:1];
+    [s->enc setVertexBytes:u length:768 atIndex:1];
     if (inst) [s->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, 0.0f };
     [s->enc setFragmentBytes:mf length:16 atIndex:2];
@@ -3246,19 +4007,9 @@ int64_t gpu3d_shadow_end(uint64_t ch, uint64_t sid) {
         s->cb = nil;
         s->open = NO;
         if (!cb) return G3D_E_GPU;
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "gpu3d: shadow pass failed: %s\n",
-                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
-            return G3D_E_GPU;
-        }
         double ms = 0.0;
-        if (@available(macOS 10.15, *)) {
-            double start = cb.GPUStartTime;
-            double end = cb.GPUEndTime;
-            if (end > start && start > 0.0) ms = (end - start) * 1000.0;
-        }
+        int64_t fin = g3d_cb_finish(c, cb, "shadow pass", &ms);
+        if (fin != G3D_OK) return fin;
         s->gpu_ms = ms;
         return G3D_OK;
     }
@@ -3322,6 +4073,7 @@ int64_t gpu3d_target_readback_depth(uint64_t ch, uint64_t tid, float *out, size_
     id o = g3d_obj_get(c, tid);
     if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
     G3DTargetObj *t = (G3DTargetObj *)o;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
     if (t->open) return G3D_E_FRAME;
     if (!t->has_frame) return G3D_E_FRAME;
     if (!t->depth_readable) return G3D_E_FORMAT;
@@ -3605,7 +4357,7 @@ static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid
             if (sp->blur == nil || sp->w != hdr->w || sp->h != hdr->h) return G3D_E_INPUT;
             ssr_tex = sp->blur;
         }
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
         if (!cb) return G3D_E_GPU;
         BOOL bloom = bloom_enabled != 0u;
         if (bloom) {
@@ -3645,23 +4397,13 @@ static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid
         g3d_encode_post_pass(c, cb, out->tex, p_comp, cu, sizeof(cu),
                              hdr->tex, p->vtex[0], p->vtex[1], p->vtex[2], p->vtex[3], p->vtex[4],
                              ssr_tex != nil ? ssr_tex : g3d_white_tex(c), 7);
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "gpu3d: post chain failed: %s\n",
-                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
-            return G3D_E_GPU;
-        }
         double ms = 0.0;
-        if (@available(macOS 10.15, *)) {
-            double start = cb.GPUStartTime;
-            double end = cb.GPUEndTime;
-            if (end > start && start > 0.0) ms = (end - start) * 1000.0;
-        }
+        int64_t fin = g3d_cb_finish(c, cb, "post chain", &ms);
+        if (fin != G3D_OK) return fin;
         out->gpu_ms = ms;
         out->has_frame = YES;
         p->gpu_ms = ms;
-        c->gpu_ms_last = ms;
+        if (!g3d_batching(c)) c->gpu_ms_last = ms;
         return G3D_OK;
     }
 }
@@ -3816,7 +4558,7 @@ int64_t gpu3d_target_set_ao(uint64_t ch, uint64_t tid, uint64_t aid) {
     return G3D_OK;
 }
 
-static void g3d_encode_ao_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<MTLRenderPipelineState> pso,
+static void g3d_encode_ao_pass(G3DContextObj *c, id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<MTLRenderPipelineState> pso,
                                const void *params, size_t plen,
                                id<MTLTexture> t0, id<MTLTexture> t1, int ntex,
                                id<MTLSamplerState> s0, id<MTLSamplerState> s1, int nsamp) {
@@ -3824,6 +4566,7 @@ static void g3d_encode_ao_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<M
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    g3d_ts_attach_rp(c, rp);
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     [enc setRenderPipelineState:pso];
     if (params && plen > 0) [enc setFragmentBytes:params length:plen atIndex:0];
@@ -3913,24 +4656,14 @@ int64_t gpu3d_ao_compute(uint64_t ch, uint64_t aid, uint64_t tid,
         bu[20] = 0.05f;
         // ApplyU: p = (full_w, full_h, 0, 0) — 16 bytes.
         float fu[4] = { (float)t->w, (float)t->h, 0.0f, 0.0f };
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
         if (!cb) return G3D_E_GPU;
-        g3d_encode_ao_pass(cb, p->ao_raw, p_ao, au, sizeof(au), depth_tex, nil, 1, near_s, nil, 1);
-        g3d_encode_ao_pass(cb, p->ao_blur, p_blur, bu, sizeof(bu), p->ao_raw, depth_tex, 2, near_s, lin_s, 2);
-        g3d_encode_ao_pass(cb, p->ao_full, p_apply, fu, sizeof(fu), p->ao_blur, depth_tex, 2, lin_s, near_s, 2);
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "gpu3d: AO pass failed: %s\n",
-                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
-            return G3D_E_GPU;
-        }
+        g3d_encode_ao_pass(c, cb, p->ao_raw, p_ao, au, sizeof(au), depth_tex, nil, 1, near_s, nil, 1);
+        g3d_encode_ao_pass(c, cb, p->ao_blur, p_blur, bu, sizeof(bu), p->ao_raw, depth_tex, 2, near_s, lin_s, 2);
+        g3d_encode_ao_pass(c, cb, p->ao_full, p_apply, fu, sizeof(fu), p->ao_blur, depth_tex, 2, lin_s, near_s, 2);
         double ms = 0.0;
-        if (@available(macOS 10.15, *)) {
-            double start = cb.GPUStartTime;
-            double end = cb.GPUEndTime;
-            if (end > start && start > 0.0) ms = (end - start) * 1000.0;
-        }
+        int64_t fin = g3d_cb_finish(c, cb, "AO pass", &ms);
+        if (fin != G3D_OK) return fin;
         p->gpu_ms = ms;
         p->strength = strength;
         t->ao = p;
@@ -3974,7 +4707,7 @@ static id<MTLRenderPipelineState> g3d_ssr_blur_v14_pso(G3DContextObj *c) {
     return g3d_post_pso(c, @"ssr_blur_v14", @"g3d_ssr_blur_v14_fs", MTLPixelFormatRGBA16Float);
 }
 
-static void g3d_encode_ssr_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<MTLRenderPipelineState> pso,
+static void g3d_encode_ssr_pass(G3DContextObj *c, id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<MTLRenderPipelineState> pso,
                                 const void *params, size_t plen,
                                 id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2, id<MTLTexture> t3, int ntex,
                                 id<MTLSamplerState> s0, id<MTLSamplerState> s1, id<MTLSamplerState> s2, int nsamp) {
@@ -3982,6 +4715,7 @@ static void g3d_encode_ssr_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    g3d_ts_attach_rp(c, rp);
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     [enc setRenderPipelineState:pso];
     [enc setFragmentBytes:params length:plen atIndex:0];
@@ -4106,36 +4840,26 @@ int64_t gpu3d_ssr_compute(uint64_t ch, uint64_t sid, uint64_t tid,
         id<MTLSamplerState> near_s = g3d_sampler_shadow(c);
         id<MTLSamplerState> lin_s = g3d_sampler(c);
         if (!near_s || !lin_s) return G3D_E_ALLOC;
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
         if (!cb) return G3D_E_GPU;
-        g3d_encode_ssr_pass(cb, p->raw, p_raw, su, sizeof(su),
+        g3d_encode_ssr_pass(c, cb, p->raw, p_raw, su, sizeof(su),
                             depth_tex, t->tex, env_sharp, env_rough, 4,
                             near_s, lin_s, lin_s, 3);
         if (bf) {
-            g3d_encode_ssr_pass(cb, p->blur, p_blur, bu, sizeof(bu),
+            g3d_encode_ssr_pass(c, cb, p->blur, p_blur, bu, sizeof(bu),
                                 p->raw, t->tex, depth_tex, nil, 3,
                                 lin_s, near_s, nil, 2);
         } else {
             float bv[8];
             bv[0] = strength; bv[1] = 0.0f; bv[2] = 0.0f; bv[3] = 0.0f;
             bv[4] = (float)t->w; bv[5] = (float)t->h; bv[6] = (float)p->aw; bv[7] = (float)p->ah;
-            g3d_encode_ssr_pass(cb, p->blur, p_blur, bv, sizeof(bv),
+            g3d_encode_ssr_pass(c, cb, p->blur, p_blur, bv, sizeof(bv),
                                 p->raw, t->tex, nil, nil, 2,
                                 lin_s, nil, nil, 1);
         }
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "gpu3d: SSR pass failed: %s\n",
-                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
-            return G3D_E_GPU;
-        }
         double ms = 0.0;
-        if (@available(macOS 10.15, *)) {
-            double start = cb.GPUStartTime;
-            double end = cb.GPUEndTime;
-            if (end > start && start > 0.0) ms = (end - start) * 1000.0;
-        }
+        int64_t fin = g3d_cb_finish(c, cb, "SSR pass", &ms);
+        if (fin != G3D_OK) return fin;
         p->gpu_ms = ms;
         return G3D_OK;
     }

@@ -1,0 +1,299 @@
+/// Ray-tracing scene support for gpu3d v0.16.0 (Wave 13 `RtScene`, spike 0R).
+///
+/// **Capability only in v0.16.0 — no rendering effect.** `GpuContext.rt_scene`
+/// builds ONE primitive `MTLAccelerationStructure` with one triangle geometry
+/// per `RtPart`, directly over the existing gpu3d mesh vertex buffers (32-byte
+/// stride, `MTLAttributeFormatFloat3` at offset 0) and uint32 index buffers —
+/// no vertex copies. The structure is created with
+/// `MTLAccelerationStructureUsageRefit`, so `RtScene.refit` re-fits the same
+/// topology in place (measured 2.2 ms at 400k tris vs 22 ms full rebuild in
+/// 0R; 0R build bytes ≈ 95.2 B/tri: chicago 134.6k tris = 12.0 MiB / 17–32 ms,
+/// chicago_res 173.5k tris = 15.5 MiB / 36.6 ms under load, golden 154.9k =
+/// 13.8 MiB / 20.9 ms). Reflections / AO / GI passes (`rt_reflect`, `RtPass`)
+/// are deferred to Wave 14 per the Wave 13 plan rev 3 — nothing in the
+/// default or RT path traces a ray yet, `RtStats.rays`/`hits` are 0.
+///
+/// The ray-tracing MSL is compiled as a **separate** library
+/// (`kG3DRtMslSource` = the shared base source + `<metal_raytracing>` + a
+/// probe kernel) lazily, only when `rt_msl_available` / `rt_scene` is called;
+/// the default shared MSL module stays ray-tracing-free so the v0.15.0 render
+/// path stays byte-identical (0R measured 1–4 DN drift when RT was added to
+/// the shared module). On devices without `supportsRaytracing` the calls fail
+/// `.UnsupportedFormat` / return false. Callers must keep the part meshes
+/// alive while the scene exists (the scene retains the mesh objects).
+///
+/// Limits (v0.16.0): one multi-geometry BLAS only — every `RtPart.model` must
+/// be `.None` or the identity matrix (non-identity models fail `.BadInput`;
+/// a TLAS/instances cost 3.4x build in 0R and is deferred). Leaf/foliage
+/// exclusion and the static-opaque triangle budget are caller policy (the
+/// library builds whatever parts it is given; 0R measured the full 1.2M-tri
+/// scene at 109 MiB, over the 100 MiB budget — keep parts ≤ ~200k tris).
+namespace gpu3d
+
+/// One mesh part of an `RtScene`: the mesh whose existing vertex/index buffers
+/// become one triangle geometry (identity model only in v0.16.0).
+@derive(Copy)
+pub struct RtPart {
+    /// Mesh whose GPU buffers back this geometry.
+    pub mesh: Mesh
+    /// Optional model matrix: must be `.None` or exactly the identity matrix
+    /// (non-identity parts fail `.BadInput`; TLAS instances are deferred).
+    pub model: Option<geom.Mat4>
+}
+
+/// Builds an identity-model `RtPart` (no model matrix).
+pub fn rt_part(mesh: Mesh) -> RtPart {
+    RtPart { mesh: mesh, model: .None }
+}
+
+/// A context-owned multi-geometry acceleration structure (v0.16.0).
+///
+/// `tris`, `parts`, `bytes` and `build_ms` snapshot the build; `bytes` counts
+/// the Metal acceleration-structure allocation only (build scratch is freed
+/// after the build). Release with `RtScene.release`; a context keeps the
+/// structure alive until released or the context drops.
+@derive(Copy)
+pub struct RtScene {
+    priv id: u64
+    /// Total triangles across all part geometries.
+    pub tris: u64
+    /// Number of geometry parts.
+    pub parts: u64
+    /// Acceleration-structure allocation size in bytes (0 when unsupported).
+    pub bytes: u64
+    /// Wall ms of the last build (commit + wait of the AS build).
+    pub build_ms: f64
+}
+
+/// Stats snapshot of an `RtScene` (v0.16.0): build/refit metrics plus the
+/// placeholder ray/hit counters (always 0 in v0.16.0 — no pass traces yet).
+@derive(Copy)
+pub struct RtStats {
+    /// True when this scene is the context's bound RT scene (`set_rt_scene`).
+    pub bound: bool
+    /// Total triangles.
+    pub tris: u64
+    /// Number of geometry parts.
+    pub parts: u64
+    /// Acceleration-structure bytes.
+    pub bytes: u64
+    /// Wall ms of the last build.
+    pub build_ms: f64
+    /// Wall ms of the last refit.
+    pub refit_ms: f64
+    /// Number of refits performed on this scene.
+    pub refits: u64
+    /// Ray count placeholder (0 in v0.16.0; no RT pass exists yet).
+    pub rays: u64
+    /// Hit count placeholder (0 in v0.16.0; no RT pass exists yet).
+    pub hits: u64
+}
+
+/// Info about the context's currently bound RT scene (`rt_scene_info`).
+@derive(Copy)
+pub struct RtSceneInfo {
+    /// True when a scene is bound via `set_rt_scene`.
+    pub bound: bool
+    /// Total triangles of the bound scene (0 when unbound).
+    pub tris: u64
+    /// Number of geometry parts of the bound scene.
+    pub parts: u64
+    /// Acceleration-structure bytes of the bound scene.
+    pub bytes: u64
+    /// Build ms of the bound scene.
+    pub build_ms: f64
+    /// True when the device reports ray tracing support (`rt_supports`).
+    pub device_supports: bool
+}
+
+/// True when the Metal device supports ray tracing (`supportsRaytracing`,
+/// checked via `respondsToSelector` for older macOS). Reads the device only —
+/// compiles nothing and changes no render state.
+pub fn GpuContext.rt_supports(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_rt_supports(ctx.handle) != 0i64
+}
+
+/// True when the device supports ray tracing from render pipelines
+/// (`supportsRaytracingFromRender`; required for inline fragment tracing in a
+/// later wave).
+pub fn GpuContext.rt_render_supports(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_rt_render_supports(ctx.handle) != 0i64
+}
+
+/// Compiles (lazily, cached per context) the separate ray-tracing MSL library
+/// and returns true when it compiled. The shared MSL module is untouched; RT
+/// off never compiles this library.
+pub fn GpuContext.rt_msl_available(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_rt_msl_compile(ctx.handle) > 0i64
+}
+
+/// Millisecond cost of the separate RT MSL library compile (0 before the
+/// first `rt_msl_available` / `rt_scene` call or when it failed).
+pub fn GpuContext.rt_msl_compile_ms(ctx: GpuContext) -> f64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_rt_msl_ms(ctx.handle)
+}
+
+/// Builds an `RtScene`: one multi-geometry primitive BLAS over `parts`
+/// (existing mesh vertex/index buffers; one geometry per part). Requires
+/// `rt_supports(ctx)` and a compilable separate RT MSL library (both fail
+/// `.UnsupportedFormat` otherwise). Validation before any GPU work: non-empty
+/// parts (max 4096), every part model `.None` or exactly identity, every mesh
+/// id valid (`.BadHandle` for a stale mesh). Retains the part meshes until
+/// `RtScene.release`. Returns `bytes`/`build_ms` from the build; fails
+/// `.BadInput`/`.BadHandle`/`.UnsupportedFormat`/`.OutOfMemory`/`.GpuFailure`.
+pub fn GpuContext.rt_scene(ctx: GpuContext, parts: [RtPart]) -> RtScene needs { gpu3d.GpuMetal } fails { GpuError } {
+    if parts.len() == 0u64 || parts.len() > 4096u64 {
+        fail .BadInput
+    }
+    let ident = geom.Mat4.identity()
+    let ids = Vec.with_capacity<u64>(parts.len())
+    for i in 0..parts.len() {
+        let p = parts[i]
+        match p.model {
+            .Some(m) => {
+                for j in 0..16u64 {
+                    if m.m[j] != ident.m[j] {
+                        fail .BadInput
+                    }
+                }
+            }
+            .None => {}
+        }
+        ids.push(p.mesh.id)
+    }
+    if !ctx.rt_supports() {
+        fail .UnsupportedFormat
+    }
+    if !ctx.rt_msl_available() {
+        fail .UnsupportedFormat
+    }
+    let rc = GpuMetal.gpu3d_rt_scene_new(ctx.handle, ids.view_of())
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    let id = rc.to_u64()
+    let out = Vec.with_capacity<f32>(8u64)
+    for _ in 0..8u64 {
+        out.push(0.0)
+    }
+    let irc = GpuMetal.gpu3d_rt_info(ctx.handle, id, mut out)
+    if irc != 1i64 {
+        let _ = GpuMetal.gpu3d_rt_scene_free(ctx.handle, id)
+        fail .BadHandle
+    }
+    RtScene {
+        id: id,
+        tris: out[1].to_u64(),
+        parts: out[4].to_u64(),
+        bytes: out[2].to_u64(),
+        build_ms: out[3].to_f64(),
+    }
+}
+
+/// Acceleration-structure allocation size in bytes (same value as the `bytes`
+/// field; convenience accessor).
+pub fn RtScene.bytes(s: RtScene) -> u64 {
+    s.bytes
+}
+
+/// Re-fits the scene in place (`refitAccelerationStructure`, same topology)
+/// — for edits that move vertices without changing triangle count/indexing.
+/// One command buffer, commit + wait; updates the scene's refit metrics.
+/// Fails `.BadHandle` for a stale scene/context, `.UnsupportedFormat` when
+/// the device cannot refit, `.GpuFailure` when the refit command buffer
+/// fails.
+pub fn RtScene.refit(s: RtScene, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rt_scene_refit(ctx.handle, s.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Reads the scene's stats snapshot (build/refit metrics and the 0 ray/hit
+/// placeholders; `bound` reflects `set_rt_scene`). A stale handle returns an
+/// all-zero snapshot.
+pub fn RtScene.stats(s: RtScene, ctx: GpuContext) -> RtStats needs { gpu3d.GpuMetal } {
+    let info = Vec.with_capacity<f32>(8u64)
+    for _ in 0..8u64 {
+        info.push(0.0)
+    }
+    let irc = GpuMetal.gpu3d_rt_info(ctx.handle, s.id, mut info)
+    if irc != 1i64 {
+        return RtStats {
+            bound: false, tris: 0u64, parts: 0u64, bytes: 0u64,
+            build_ms: 0.0, refit_ms: 0.0, refits: 0u64, rays: 0u64, hits: 0u64,
+        }
+    }
+    let st = Vec.with_capacity<f32>(2u64)
+    st.push(0.0)
+    st.push(0.0)
+    let _ = GpuMetal.gpu3d_rt_stats(ctx.handle, s.id, mut st)
+    RtStats {
+        bound: info[7] > 0.5,
+        tris: info[1].to_u64(),
+        parts: info[4].to_u64(),
+        bytes: info[2].to_u64(),
+        build_ms: info[3].to_f64(),
+        refit_ms: info[6].to_f64(),
+        refits: info[5].to_u64(),
+        rays: st[0].to_u64(),
+        hits: st[1].to_u64(),
+    }
+}
+
+/// Releases the scene's acceleration structure (and its retained mesh
+/// references). Releasing the bound scene clears the context binding. Fails
+/// `.BadHandle` on a stale handle.
+pub fn RtScene.release(s: RtScene, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rt_scene_free(ctx.handle, s.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Binds (`Some`) or clears (`None`) the context RT scene. No rendering pass
+/// consumes it in v0.16.0 — `rt_scene_info` / `RtScene.stats().bound` report
+/// it for QA wiring (`rt_bvh_ms`, `rt_bvh_bytes`). Fails `.BadHandle` for a
+/// stale scene or context.
+pub fn GpuContext.set_rt_scene(ctx: GpuContext, scene: Option<RtScene>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rid = match scene {
+        .Some(s) => s.id
+        .None => 0u64
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_rt_scene(ctx.handle, rid)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Info about the context's bound RT scene (`bound = false`, zero fields when
+/// none). `device_supports` reports the device capability.
+pub fn GpuContext.rt_scene_info(ctx: GpuContext) -> RtSceneInfo needs { gpu3d.GpuMetal } {
+    let id = GpuMetal.gpu3d_ctx_rt_scene_bound(ctx.handle)
+    let supp = ctx.rt_supports()
+    if id == 0u64 {
+        return RtSceneInfo {
+            bound: false, tris: 0u64, parts: 0u64, bytes: 0u64, build_ms: 0.0,
+            device_supports: supp,
+        }
+    }
+    let out = Vec.with_capacity<f32>(8u64)
+    for _ in 0..8u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_rt_info(ctx.handle, id, mut out)
+    if rc != 1i64 {
+        return RtSceneInfo {
+            bound: false, tris: 0u64, parts: 0u64, bytes: 0u64, build_ms: 0.0,
+            device_supports: supp,
+        }
+    }
+    RtSceneInfo {
+        bound: out[0] > 0.5 && out[7] > 0.5,
+        tris: out[1].to_u64(),
+        parts: out[4].to_u64(),
+        bytes: out[2].to_u64(),
+        build_ms: out[3].to_f64(),
+        device_supports: supp,
+    }
+}

@@ -279,6 +279,35 @@ pub fn GpuContext.texture(
     Texture { id: rc.to_u64(), w: w, h: h, srgb: srgb, mip_levels: 1u64, mip_mode: .None }
 }
 
+/// Uploads RGBA16F pixels as a 2D texture (v0.16.0): `data` is `w * h * 8`
+/// bytes of little-endian IEEE half floats (row-major, top to bottom),
+/// `MTLPixelFormatRGBA16Float`, shared storage, linear clamp sampler (no
+/// mips). Used for the irradiance probe atlas (`PROBE_ATLAS_W x
+/// PROBE_ATLAS_H` = 64x64 = 32,768 bytes). Fails `.BadInput` on zero
+/// dimensions or a wrong byte count, `.TooLarge { w, h }` past
+/// `MAX_TARGET_DIM`/`MAX_TARGET_PIXELS`.
+pub fn GpuContext.texture_f16(
+    ctx: GpuContext,
+    data: [u8],
+    w: u64,
+    h: u64,
+) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 {
+        fail .BadInput
+    }
+    if w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .TooLarge { w: w, h: h }
+    }
+    if data.len() != w * h * 8u64 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_tex_new_f16(ctx.handle, data, w, h)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Texture { id: rc.to_u64(), w: w, h: h, srgb: false, mip_levels: 1u64, mip_mode: .None }
+}
+
 /// Uploads RGBA8 pixels as a 2D texture with **repeat** addressing (v0.4.0):
 /// the sampler wraps on both axes instead of clamping to the edge, so UVs
 /// beyond `[0, 1]` tile the texture (ground/tile patterns, facade grids).

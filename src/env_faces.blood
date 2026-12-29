@@ -562,6 +562,11 @@ pub fn EnvCapture.step(
     if done_now {
         return .Complete
     }
+    // v0.16.0: the face step renders + reads back, so it cannot run inside an
+    // open FrameBatch (readbacks are refused until batch_end).
+    if ctx.batch_open() {
+        fail .FrameState
+    }
     let face = cap.faces_done
     let (n, u, v) = env_face_basis(face)
     let fp: f32 = cap.face_px.to_f32()

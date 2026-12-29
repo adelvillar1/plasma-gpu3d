@@ -15,7 +15,11 @@ clamp; v0.15.0: 256² env face-set default + deferred capture state + O(1)
 per-face box blur, depth-aware bilateral full-res SSR upsample + normalised
 Fresnel weight + `Ssr.mode` (`Add` / `ReplaceEnv`), `ShadowConfig.softness`,
 post-ACES `PostSettings.look` grade (`Look`), `CustomShader` texture bindings
-+ appended uniform block), instanced
++ appended uniform block; v0.16.0: one-command-buffer `FrameBatch` +
+`PassTimings` stage-boundary timestamps, irradiance probe atlas (`ProbeAtlas`,
+texture slot 10, 192-float uniform tail), sky-sampled `Aerial`, `RtScene`
+multi-geometry BLAS capability in a separate RT MSL library,
+`MeshOpts.alpha_from_orm` discard), instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -25,7 +29,7 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.15.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.16.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
@@ -89,6 +93,81 @@ v0.11–v0.14 hashes unchanged; `PostSettings.look = .None` and
 - 4 new bench scenes (`src/bench_v15.blood`): SSR bilateral-vs-half-res and
   custom-shader 0/1/2 texture slots — see [BENCH.md](BENCH.md) and the full
   contract in `### v0.15.0` below.
+
+v0.16.0 adds the **Wave 13 Phase 1a engine surface**; every default path is
+byte-identical to v0.15.0 (all 132 pinned/behavioural tests unchanged apart
+from the 168 → 192 uniform-length assertions, and all pinned hashes pass;
+`MeshOpts.probes`, `alpha_from_orm`, `Aerial.sky_sample` and `FrameBatch` are
+default off/unused):
+- **FrameBatch + PassTimings** (`src/batch.blood`): `ctx.batch_begin() ->
+  FrameBatch` (or `FrameBatch.begin(ctx)`) opens ONE `MTLCommandBuffer` for
+  the frame; every pass (shadow, depth pre-pass, AO, SSR, scene, post)
+  encodes into it and nothing commits/waits until `FrameBatch.end()` (or
+  `ctx.batch_end()`; `FrameBatch.abort()` cancels without committing).
+  `FrameBatch.tag(kind: PassKind)` (`.Shadow`, `.Prepass`, `.Ao`, `.Scene`,
+  `.Ssr`, `.Post`, `.Rt`) tags encoder boundaries; `ctx.pass_timings()` returns
+  `PassTimings { counters_ok, spans_ok, total_ms, shadow_ms, prepass_ms,
+  ao_ms, scene_ms, ssr_ms, post_ms, rt_ms, unnamed_ms, spans, ns_per_unit,
+  wait_ms }` with `sum_gpu_ms` and `bubble_ms = wait_ms - total_ms`.
+  Timestamps come from an `MTLCounterSampleBuffer` sampled at **stage
+  boundaries** — one end-of-fragment sample per pass, previous pass's end
+  reused as the next pass's start (additive by construction); fallback
+  `GPUStartTime`/`GPUEndTime` for `total_ms` only when the device lacks
+  stage-boundary counter sampling. `G3D_MAX_SPANS = 64`. Readbacks,
+  `EnvCapture.step` and `present_to_window` fail `.FrameState` while a batch
+  is open. `RenderTarget.gpu_ms_last()` stays 0.0 for a frame ended inside a
+  batch until `batch_end` publishes the batch total on `ctx.gpu_ms_last()`.
+  Measured loaded: 1280×880 scene+post wall 3.27 → 1.85 ms (one commit+wait
+  vs two), total = sum of passes = 1.251 ms, wait 1.628 ms, bubble 0.457 ms,
+  13 spans (BENCH.md).
+- **ProbeAtlas** (`src/probes.blood`): 64×64 RGBA16F L1 SH atlas uploaded
+  with `ctx.texture_f16(bytes, w, h)`; `Probes { texture, origin, cell, dims,
+  intensity }`, `probes_new(...)`, `ctx.set_probes(Option<Probes>)`,
+  `ctx.clear_probes()`, `ctx.probes_info() -> ProbesInfo`. Uniform tail grows
+  **168 → 192 floats (768 B)**: lanes 168..192 carry origin/intensity, cell/
+  bound, dims (`probe_origin`, `probe_cell`, `probe_dims`, 3 pads). The atlas
+  is bound at fragment **texture slot 10 / sampler slot 8** (slot 11 reserved
+  unused); `MeshOpts.probes: bool` (extra-flag bit **1024**) opt-in per draw
+  applies ratio modulation `amb *= mix(1, clamp(probe/max(amb,1e-4), 0.30,
+  1.70), w)` with `w = validity * edge_fade * clamp(intensity,0,1)`, so w = 0
+  (no atlas, flag off, invalid probe, intensity 0) is exactly identity. 4-tap
+  L1 evaluation (`0.282095` + up-normal-calibrated `0.325736`); measured
+  +0.125 ms GPU at 1280×880 one full-screen mesh (`v16_probe`).
+- **Aerial.sky_sample** (`src/draw.blood`, flag **8192**): `Aerial.new_sky(...)`
+  sets `sky_sample = true`; the in-scatter colour is sampled along the view
+  direction from the bound env face-set (`set_env_faces`) or the analytic
+  `set_env` gradient instead of the constant `colour`. `Aerial.new` (default)
+  is unchanged. Reuses existing slots/samplers (6/7/5) and lanes — no uniform
+  growth beyond the probe tail. Measured GPU on the full-screen ground bench
+  (`v16_aerial`): const 0.499 ms, analytic sky +0.001 ms, env face-set
+  0.551 ms.
+- **RtScene** (`src/rt.blood`): `ctx.rt_supports()`,
+  `ctx.rt_render_supports()`, `ctx.rt_msl_available()`,
+  `ctx.rt_msl_compile_ms()`, `ctx.rt_scene(parts: [RtPart]) -> RtScene { tris,
+  parts, bytes, build_ms }` (one multi-geometry primitive BLAS over existing
+  mesh vertex/index buffers; identity model only — non-identity `.BadInput`),
+  `RtScene.refit(ctx)`, `RtScene.stats(ctx) -> RtStats` (`refit_ms/refits/
+  rays/hits` — rays/hits are 0 placeholders), `RtScene.release(ctx)`,
+  `ctx.set_rt_scene(Option<RtScene>)`, `ctx.rt_scene_info()`. The RT MSL is a
+  **separate library** compiled lazily on first RT use (never linked into
+  the shared module; default renders byte-identical before/after compile).
+  No rendering effect in v0.16.0 (reflections/AO deferred to Wave 14).
+  Measured 51,202 tris / 2 parts: 4,798,976 B (≈ 93.7 B/tri), build 6.15 ms,
+  refit min 1.32 ms, separate MSL compile 456.5 ms once.
+- **MeshOpts.alpha_from_orm** (`src/draw.blood`, flag **4096**): the
+  alpha-test discard threshold reads ORM alpha instead of albedo alpha
+  (albedo alpha untouched; shadow/AO depth passes still test albedo alpha).
+  Default `false` keeps v0.15 output exact; measured +0.0075 ms GPU
+  (`v16_alpha_orm`).
+- **Tests**: 8 new tests in `tests/wave13_tests.blood` (**140 total**); 5 new
+  bench scenes (`src/bench_v16.blood`).
+- **Known issues**: KI-65..KI-70 in [docs/known-issues.md](docs/known-issues.md).
+- **Migration (struct literals):** `MeshOpts` +2 fields (`probes`,
+  `alpha_from_orm`), `Aerial` +1 field (`sky_sample`; `Aerial.new` fills it
+  `false`, new `Aerial.new_sky` sets it `true`); `MESH_UNIFORM_FLOATS` 168 →
+  192 (tail zero unless probes bound); FFI `gpu3d_draw_mesh`/`_inst` and
+  `gpu3d_draw_mesh_depth` unchanged (u_n now 192); new `gpu3d_batch_*`,
+  `gpu3d_ctx_set_probes`/`_probes_info`, `gpu3d_tex_new_f16`, `gpu3d_rt_*`.
 
 v0.14.0 adds the **Wave 11 engine surface**, with every default path
 byte-identical to v0.13.1 (all pinned v0.11/v0.12/v0.13 hashes unchanged; the
@@ -1174,6 +1253,112 @@ sh.release(ctx)?;
 | Consumer-visible (KI-51) | `MeshOpts` +8 fields (struct literals must add them), `Ao` +`full_res` (struct literals must add it), `MESH_UNIFORM_FLOATS` 152 → 160, `mesh_uniform_floats` +`time_s`, new public types/functions above (plus `bench_v13`). Defaults are byte-identical to v0.12.0 (all existing pinned hashes unchanged; tail and reclaimed lanes are 0). |
 | Consumer-visible (KI-53, v0.13.1) | `MeshOpts` +1 field `detail_normal: bool` (struct literals must add it; `MeshOpts.default()` updated with `false`); `extra_flags` bit 5 (32) now means detail-normal mode. No uniform size, FFI, function-signature or type changes; defaults byte-identical to v0.13.0 (all pinned hashes unchanged). |
 
+### v0.16.0: FrameBatch + PassTimings, ProbeAtlas, Aerial.sky_sample, RtScene, alpha_from_orm (`src/batch.blood`, `src/probes.blood`, `src/rt.blood`, `src/draw.blood`, `src/pack.blood`, `src/buffers.blood`, `src/ui_bridge.blood`, `src/env_faces.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v16.blood`)
+
+**v0.16.0 API**
+
+| Signature | Meaning |
+| --- | --- |
+| `PassKind { Shadow, Prepass, Ao, Scene, Ssr, Post, Rt }`, `PassKind.tag(k) -> u64` | Pass tag (1..7; 0 untagged). Tagged at encoder boundaries via `FrameBatch.tag`; each tag owns one additive field of `PassTimings` (`Rt` reserved — no RT render pass in v0.16.0, always 0). |
+| `GpuContext.batch_begin(ctx) -> FrameBatch fails { GpuError }`, `FrameBatch.begin(ctx)`, `GpuContext.batch_end(ctx)`, `GpuContext.batch_abort(ctx)`, `GpuContext.batch_open(ctx) -> bool` | Opens/closes/cancels a frame batch. `batch_begin` fails `.FrameState` when already open; `batch_end` fails `.FrameState` when none open and `.GpuFailure` if the batched command buffer fails; `batch_abort` is a no-op when closed. `batch_open` is true between begin and end/abort. |
+| `FrameBatch.tag(b, kind: PassKind)`, `GpuContext.batch_tag(ctx, kind)` | Sets the tag for encoders opened from now on; fails `.FrameState` outside a batch. |
+| `FrameBatch.end(b)`, `FrameBatch.abort(b)` | Closes (one `commit`, one `waitUntilCompleted`, resolves timestamps) or cancels without committing (ends any still-open target/shadow encoders and discards the command buffer). |
+| `PassTimings { counters_ok, spans_ok, total_ms, shadow_ms, prepass_ms, ao_ms, scene_ms, ssr_ms, post_ms, rt_ms, unnamed_ms, spans, ns_per_unit, wait_ms }`, `PassTimings.none()`, `PassTimings.sum_gpu_ms(t)`, `PassTimings.bubble_ms(t)` | Additive per-pass GPU ms of the last closed batch; `sum_gpu_ms` sums the 7 pass fields + `unnamed_ms`; `bubble_ms = wait_ms - total_ms`; `counters_ok` = timestamp counter sample buffer created; `spans_ok` = samples resolved/scaled; `spans` = encoder spans recorded (≤ `G3D_MAX_SPANS` 64); `ns_per_unit` = calibrated ns/counter unit. `GpuContext.pass_timings(ctx)` reads it; `GpuContext.support_pass_timings(ctx) -> bool` probes stage-boundary counter sampling. |
+| `GLOBAL G3D_MAX_SPANS = 64`, `G3D_MAX_PASS_TAGS = 8`, `G3D_TS_SAMPLES = 256` | C-side batch capacities (spans per frame; tag table; timestamp sample buffer). Spans past 64 are silently untimed. |
+| `GpuContext.texture_f16(ctx, data: [u8], w: u64, h: u64) -> Texture fails { GpuError }` | Uploads `w*h*8` bytes of little-endian half floats as `RGBA16Float` (shared, linear clamp, 1 level). `.BadInput` on zero dims/wrong length, `.TooLarge { w, h }` past limits. |
+| `Probes { texture: Texture, origin: [f32;3], cell: [f32;3], dims: [u32;3], intensity: f32 }`, `probes_new(texture, origin, cell, dims, intensity)`, `GpuContext.set_probes(ctx, Option<Probes>)`, `GpuContext.clear_probes(ctx)`, `GpuContext.probes_info(ctx) -> ProbesInfo { bound, intensity, origin, cell, dims }` | Context-wide 64×64 RGBA16F L1 SH probe atlas; layout: texel x = `band*16+ix` (0 = L00 c0, 1 = L1 y, 2 = L1 z, 3 = L1 x), texel y = `level*16+iz` (4 vertical levels); band-0 alpha = probe validity; hardware bilinear within a band (vertical level nearest). `set_probes` fails `.BadInput` for non-finite fields, `cell <= 0`, `dims < 1`; `.BadHandle` for stale context/texture. Shader: 4-tap `E(n) = c0*0.282095 + (c1*n.y + c2*n.z + c3*n.x)*0.325736`; ratio modulation `amb *= mix(1, clamp(E/max(amb,1e-4), 0.30, 1.70), w)`, `w = clamp(c0.a,0,1) * edge_fade(xz) * clamp(intensity,0,1)`; w = 0 is exactly identity. Constants `PROBE_ATLAS_W/H = 64`, `PROBE_ATLAS_BYTES = 32768`, `PROBE_GRID_NX/NY/NZ = 16/4/16`. |
+| `Aerial.new_sky(colour, strength, density, height_scale, base_y, sun_hint) -> Aerial`, `Aerial.sky_sample: bool` | `sky_sample = true` (flag **8192**) samples in-scatter colour from the bound env face-set (roughness 1.0) or analytic `set_env` gradient along the view direction; with no env bound the in-scatter is black. `Aerial.new` sets `sky_sample = false` (exact v0.15 formula). Same validation as `Aerial.new`. |
+| `RtPart { mesh: Mesh, model: Option<geom.Mat4> }`, `rt_part(mesh)`, `RtScene { tris, parts, bytes, build_ms }`, `RtScene.bytes(s)`, `GpuContext.rt_supports(ctx) -> bool`, `rt_render_supports(ctx) -> bool`, `rt_msl_available(ctx) -> bool`, `rt_msl_compile_ms(ctx) -> f64` | RT capability queries. `rt_scene(ctx, parts: [RtPart]) -> RtScene` builds one multi-geometry primitive BLAS over existing mesh vertex/index buffers (1 geometry per part, 32-byte vertex stride at offset 0, uint32 indices, `MTLAccelerationStructureUsageRefit`); parts 1..=4096, model `.None` or exactly identity else `.BadInput`, stale mesh `.BadHandle`, no device/RT MSL `.UnsupportedFormat`. Retains the meshes until release. |
+| `RtScene.refit(s, ctx)`, `RtScene.stats(s, ctx) -> RtStats { bound, tris, parts, bytes, build_ms, refit_ms, refits, rays, hits }`, `RtScene.release(s, ctx)`, `GpuContext.set_rt_scene(ctx, Option<RtScene>)`, `GpuContext.rt_scene_info(ctx) -> RtSceneInfo { bound, tris, parts, bytes, build_ms, device_supports }` | Refit in place (same topology; commit+wait, records `refit_ms`/`refits`); stats snapshot (`rays`/`hits` are 0 placeholders — no RT render pass in v0.16.0); bind/clear the context scene for QA wiring; release clears the binding if bound. |
+
+**FrameBatch contract (v0.16.0)**
+
+- One `MTLCommandBuffer` per frame while a batch is open: `ShadowMap.begin/end`,
+  `RenderTarget.begin_frame/end_frame`, `AoPass.compute`, `SsrPass.compute`,
+  `PostChain.process/process_ssr` all encode into the same command buffer; no
+  pass commits or waits. `FrameBatch.end` is the single `commit` +
+  `waitUntilCompleted`.
+- Boundary sampling: one pass descriptor gets one `endOfFragment` timestamp
+  sample; the previous pass's end sample index is reused as the next pass's
+  start (no start-of-vertex sample after the first), so per-pass deltas are
+  additive by construction: `sum_gpu_ms == total_ms` up to measurement noise
+  and untimed gaps. The first span reserves two samples (start/end).
+  Timestamps are scaled by the batch's own `GPUStartTime..GPUEndTime` span so
+  they are milliseconds on any driver (`ns_per_unit = scale`).
+- `RenderTarget.gpu_ms_last()` and `ctx.gpu_ms_last()` stay 0.0 / the previous
+  value for frames ended inside a batch; `batch_end` publishes the batch total
+  on `ctx.gpu_ms_last()`. `PassTimings.wait_ms` is CPU wall ms inside
+  `batch_end`'s commit+wait; **bubble = `wait_ms - total_ms`**
+  (`PassTimings.bubble_ms`) — CPU wait overhead not covered by counted GPU
+  work.
+- While a batch is open, `readback_rgba8`, `readback_depth_f32`,
+  `readback_png`, `EnvCapture.step` (renders + reads back) and
+  `present_to_window` fail `.FrameState` (typed; the context-level guard runs
+  before target-state checks). Close (`end`) or cancel (`abort`) first.
+- Unbatched path is untouched: every pass still creates its own command
+  buffer, commits and waits (byte-identical v0.15.0 timing/pixels).
+- Fallback: on a device without stage-boundary counter sampling
+  `support_pass_timings()` is false, `batch_begin/end` still works and fills
+  only `total_ms`/`wait_ms`; per-pass fields stay 0 and `spans_ok = false`.
+  `G3D_MAX_SPANS = 64` spans per frame (AO 3 + SSR 2 + post up to 11 + shadow
+  + prepass + scene = 19 encoders typical; spans beyond 64 are untimed).
+
+**Lit-mesh slot / sampler map (v0.16.0)**
+
+| Resource | Slot | Notes |
+| --- | --- | --- |
+| Texture 0..9 | albedo, emissive, shadow, AO, normal, ORM, env sharp, env rough, detail2, detail | Unchanged from v0.15.0 |
+| **Texture 10** | **probe atlas** (RGBA16F, 64×64) | Bound when `ctx.set_probes` bound one; 1×1 white otherwise (unused unless flag 1024 + bound) |
+| Texture 11 | reserved | Not bound/read in v0.16.0 |
+| **Sampler 8** | probe sampler | Linear clamp (`g3d_sampler`) |
+
+**Lit-mesh uniform layout (v0.16.0, 192 floats / 768 B)**
+
+Lanes 0..168 are the v0.15.0 layout unchanged (see the v0.13/v0.14 tables
+above). New tail (zero unless a probe atlas is bound; stamping happens in
+`g3d_draw_mesh_common` from context state, not by `mesh_uniform_floats`):
+
+| Lanes | MSL field | Contents |
+| --- | --- | --- |
+| 168..172 | `float4 probe_origin` | `xyz` = probe grid origin (world), `w` = intensity `0..1` (0 when unbound) |
+| 172..176 | `float4 probe_cell` | `xyz` = probe spacing (m), `w` = 1.0 when an atlas is bound else 0 |
+| 176..180 | `float4 probe_dims` | `x/y/z` = probe counts (16/4/16), `w` = 0 |
+| 180..192 | `float4 probe_pad0..2` | zero (reclaimed headroom for later waves) |
+
+`MESH_UNIFORM_FLOATS = 192`; `mesh_uniform_floats` appends 24 zeros so pure
+callers see the full block. `extra_flags` (lane 155) new bits: **1024** probes,
+**4096** `alpha_from_orm`, **8192** `Aerial.sky_sample` (512 SSR ReplaceEnv
+unchanged).
+
+**RtScene notes (v0.16.0)**
+
+- Ray tracing MSL is a separate library: base `kG3DMslSource` + 
+  `<metal_raytracing>` + a compile-only probe kernel, built lazily by
+  `g3d_rt_library` only when `rt_msl_available` / `rt_scene` is called. Never
+  in the shared module (0R measured 1–4 DN off-path drift when RT was added to
+  the shared module); tests hash the frame before/after RT build to prove it.
+- No rendering effect in v0.16.0: no `rt_reflect`, no `RtPass` AO/GI, no ray
+  traced in any pass; `RtStats.rays/hits` stay 0. Deferred to Wave 14.
+- Static topology only: `RtScene.refit` updates vertex positions in place for
+  unchanged index/triangle counts; rebuild via `rt_scene` for topology edits.
+- Bytes ≈ 93.7 B/tri measured (`v16_rt`, 51,202 tris = 4,798,976 B; 0R:
+  95.2 B/tri, 12–15.5 MiB at 134–174k tris). Keep parts ≤ ~200k tris
+  (0R budget/memory); a TLAS/instanced scene is not built in v0.16.0.
+- Device without `supportsRaytracing` (or macOS < 13): `rt_supports()` false,
+  `rt_scene` fails `.UnsupportedFormat`; the rest of gpu3d is unaffected.
+
+**Tests / bench v0.16.0**
+
+- `tests/wave13_tests.blood` (8 tests, 140 total): pure 192/flag layout +
+  `Aerial.new_sky`; batch byte-identical pixels + timings + readback/end/tag
+  `.FrameState` + abort; all-tag fold (shadow/prepass/ao/scene/ssr/post);
+  probe atlas upload/modulation/default identity/validation; sky-sample
+  analytic + env-face + no-env black; alpha_from_orm channel swap; RtScene
+  BLAS/refit/stats/bound/validation/byte-neutral render; present + env step
+  refused inside a batch.
+- `src/bench_v16.blood` (`v16_batch`, `v16_probe`, `v16_aerial`,
+  `v16_alpha_orm`, `v16_rt`) — loaded host numbers in [BENCH.md](BENCH.md).
+
 ### v0.15.0: env face-set 256² + capture state + O(1) blur, SSR bilateral upsample + ReplaceEnv, ShadowConfig.softness, PostSettings.look, CustomShader textures (`src/env_faces.blood`, `src/ssr.blood`, `src/post.blood`, `src/shadow.blood`, `src/custom_shader.blood`, `src/draw.blood`, `src/pack.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`)
 
 **Env face-set defaults and helpers (`src/env_faces.blood`)**
@@ -1637,6 +1822,37 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **FrameBatch (v0.16.0):** while a batch is open all passes of a frame share
+  ONE `MTLCommandBuffer` (one commit + one `waitUntilCompleted` in
+  `FrameBatch.end`); per-pass GPU ms come from up to `G3D_MAX_SPANS = 64`
+  encoder spans sampled at stage boundaries (one end-of-fragment sample per
+  pass, previous end reused as start; additive); spans beyond 64 are untimed,
+  and without stage-boundary counter sampling only `total_ms`/`wait_ms` are
+  filled. Readbacks (`readback_rgba8`/`readback_depth_f32`/`readback_png`),
+  `EnvCapture.step` and `present_to_window` fail `.FrameState` while a batch is
+  open (close or `abort` first); `RenderTarget.gpu_ms_last()` is 0.0 for a
+  frame ended inside a batch. `PassTimings` is per encoder, not per draw
+  (AO = 3 encoders, SSR = 2, post = up to 11). No async multi-buffered frames
+  (one batch is committed and waited before the next begins).
+- **Probes (v0.16.0):** one context-wide 64×64 RGBA16F L1 SH atlas
+  (`PROBE_ATLAS_BYTES` 32 KiB) sampled by the lit-mesh fragment shader only
+  (not shadows/AO depth/points/quads/custom shaders); 16×16×4 grid, hardware
+  bilinear in xz inside a 16×16 band, nearest vertical level; band-0 alpha is
+  the only validity channel; ratio modulation clamps to `0.30..1.70` and is a
+  no-op for `w = 0`; the atlas must stay alive while bound; baking and
+  footprint invalidation are caller-side; default off (`MeshOpts.probes`).
+- **RT (v0.16.0):** `RtScene` is capability only — one static multi-geometry
+  primitive BLAS over existing mesh buffers (identity models only, no TLAS /
+  instances), refit for unchanged topology only, no `rt_reflect` / `RtPass`
+  AO / GI / soft shadows / inline ray tracing in any shader in v0.16.0
+  (deferred to Wave 14); rays/hits stats are 0 placeholders. The RT MSL is a
+  separate lazily compiled library (not in the shared module); devices without
+  `supportsRaytracing` get `.UnsupportedFormat`; keep parts ≤ ~200k tris
+  (~95 B/tri, 0R budget).
+- **Alpha-from-ORM (v0.16.0):** `MeshOpts.alpha_from_orm` changes only the
+  main lit-mesh fragment discard channel (ORM alpha instead of albedo alpha);
+  shadow and AO depth passes still test albedo alpha; cutoff/A2C rules
+  unchanged.
 - Targets: each side ≤ `MAX_TARGET_DIM` (16,384) and `w*h` ≤
   `MAX_TARGET_PIXELS` (67,108,864 ≈ 256 MiB RGBA8). Textures share the same
   limits. Point clouds ≤ `MAX_POINTS` (20,000,000). Mesh indices are `u32`.
@@ -1928,13 +2144,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 132 tests: 132 passed (dev)
+blood test .                                                # 140 tests: 140 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-132 tests, all headless (no window except the bridge tests' headless pkg/ui
+140 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -2177,6 +2393,35 @@ window):
   non-readable UnsupportedFormat, no frame FrameState, 5 bad `Ssr` settings
   BadInput; `process_ssr` size mismatch / different-size hdr BadInput, Rgba16f
   out UnsupportedFormat, valid round trip, double release BadHandle).
+- `tests/wave13_tests.blood` (8, v0.16.0; 1 pure + 7 headless Metal):
+  `wave13 pure: 192-float tail, extra flags 1024/4096/8192, Aerial.new_sky`
+  (192-float block, tail zero on defaults, flag bits 1024/4096/8192/8200/
+  13320, `Aerial.new` vs `new_sky`, `PassKind.tag`, `PassTimings.none`);
+  `wave13 frame batch: one command buffer byte-identical, timings, readback
+  refused` (unbatched vs batched FNV-1a equal, one commit+wait, `total_ms`/
+  `wait_ms`/`sum_gpu_ms`/`ns_per_unit`, `hdr.gpu_ms_last()==0` inside batch,
+  `ctx.gpu_ms_last()` ≈ total, tag/end/double-begin `.FrameState`, readback
+  rgba/depth refused `.FrameState`, `abort()` closes + normal render equal,
+  `FrameBatch.begin`/`ctx.batch_end` static forms); `wave13 frame batch: pass
+  tags fold shadow, prepass, ao, scene, ssr, post` (all six pass fields > 0,
+  `rt_ms`/`unnamed_ms` 0, spans ≥ 14); `wave13 probes: atlas upload, ratio
+  modulation, defaults identical` (64×64 `texture_f16`, `probes_info`,
+  probes=true without atlas byte-identical, low/high atlas clamp 0.30/1.70
+  pixel ranges, flag off with atlas bound byte-identical, invalid validity /
+  intensity 0 byte-identical, BadInput cell/dims/NaN, BadHandle stale texture,
+  clear); `wave13 aerial: sky_sample samples env along the view, default
+  identical` (const red-dominant vs analytic blue-dominant, deterministic,
+  no-env black in-scatter, env-face capture green-dominant); `wave13
+  alpha_from_orm: ORM alpha drives discard, defaults unchanged` (albedo 255 +
+  ORM half 0/255 draws left / discards right with flag; albedo 0 + ORM 255
+  discards without flag / draws with flag; alpha_test gate; no ORM = white
+  draws); `wave13 rt scene: multi-geometry BLAS, refit, stats, separate RT
+  MSL, no render effect` (supports/msl compile/compile_ms, empty/non-identity/
+  stale BadInput/BadInput/BadHandle, 2 parts 4 tris, bytes/build_ms, bind
+  info + stats, refit refits=1, frame hash equal before/after RT build,
+  unbind, double release BadHandle); `wave13 frame batch: present and env
+  capture step refused inside open batch` (headless ui window: both
+  `.FrameState` while open, work after abort).
 - `tests/bridge_tests.blood` (2, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
@@ -2252,7 +2497,7 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.14.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.16.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -2268,11 +2513,14 @@ gpu3d/
                            buffers, textures, draws, depth readback, custom
                            shader compile, post chain, AO pass, readback
     metal_ffi.blood        extern service GpuMetal (gpu3d_* C entry points)
+    batch.blood            FrameBatch, PassKind, PassTimings, batch_begin/end/abort/tag/open, pass_timings, support_pass_timings (v0.16.0)
+    probes.blood           Probes, ProbesInfo, PROBE_ATLAS_*/PROBE_GRID_*, probes_new, set_probes/clear_probes/probes_info (v0.16.0)
+    rt.blood               RtPart, RtScene, RtStats, RtSceneInfo, rt_part, rt_scene/refit/stats/release, set_rt_scene, rt_supports/msl (v0.16.0)
     context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, EnvSky/set_env, ShaderStage, GpuError, frame lifecycle
     buffers.blood          PointCloud, Mesh, Texture, InstanceBatch, MipMode, TextureOpts upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
-    pack.blood             pack_points/mesh, mesh_uniform_floats (168), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_*, ortho_projection, QuadTransform, sRGB helpers (pure)
-    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2/v3: ORM, detail, aerial, wind, backlight_floor; v0.14.0: detail2/parallax, leaf_transmission, ssr), QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
+    pack.blood             pack_points/mesh, mesh_uniform_floats (192), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_*, ortho_projection, QuadTransform, sRGB helpers (pure)
+    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2/v3: ORM, detail, aerial, wind, backlight_floor; v0.14.0: detail2/parallax, leaf_transmission, ssr; v0.16.0: probes, alpha_from_orm), Aerial.new/new_sky, QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
     ssr.blood              Ssr, SsrPass, ssr_pass/compute/release/gpu_ms_last, SSR defaults (v0.14.0 scene-post SSR)
     env_faces.blood        EnvFaceSet, EnvAtlas, env_atlas_new/add/blur/blur_face, env_faces_upload, set_env_faces/clear_env_faces/env_faces_enabled/info, EnvFacesInfo, env_capture_active/env_captured, capture_env_atlas/capture_env_faces, EnvCapture (deferred one-face-per-step capture), env_face_basis, ENV_FACE_PX_DEFAULT/FALLBACK (v0.13 / v0.15)
     shadow.blood           ShadowConfig (cutout_lod_max v0.14), Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7; wind/flutter in shadow depth)
@@ -2286,6 +2534,7 @@ gpu3d/
     bench_v13.blood        v0.13.0 ORM+env/detail, v0.13.1 detail-normal, wind, full-res AO, Pcf.Wide bench scenes (called by bench())
     bench_v14.blood        v0.14.0 SSR 12/24/48-step, detail layer B + parallax 8/16, wind flutter bench scenes (called by bench())
     bench_v15.blood        v0.15.0 SSR bilateral full-res vs half-res upsample, CustomShader 0/1/2 texture-slot cost bench scenes (called by bench())
+    bench_v16.blood        v0.16.0 FrameBatch one-command-buffer vs unbatched, probe atlas, sky-sampled aerial, ORM-alpha discard, RtScene BLAS build/refit bench scenes (called by bench())
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
@@ -2299,7 +2548,9 @@ gpu3d/
     material_tests.blood   10 material v2 tests (1 pure + 9 headless Metal, v0.12)
     instancing_tests.blood 4 instanced draw/shadow/AO parity tests (headless Metal, v0.12)
     material3_tests.blood  10 material v3 tests (1 pure + 9 headless Metal, v0.13: ORM, env faces, wind, backlight, aerial, detail, detail-normal v0.13.1, Ao.full_res, validation)
-    wave11_tests.blood     6 v0.14.0 tests (SSR A/B + timing, detail2/parallax, foliage transmission + flutter, cutout clamp dapple, uniform 168 + validation)
+    wave11_tests.blood     6 v0.14.0 tests (SSR A/B + timing, detail2/parallax, foliage transmission + flutter, cutout clamp dapple, uniform layout + validation)
+    wave12_tests.blood     7 v0.15.0 tests (env capture/blur, SSR upsample/ReplaceEnv, Look, CustomShader textures, uniform layout)
+    wave13_tests.blood     8 v0.16.0 tests (FrameBatch/PassTimings, probes, Aerial sky, alpha_from_orm, RtScene, batch refusals)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

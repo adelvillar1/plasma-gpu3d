@@ -1,0 +1,576 @@
+/// v0.16.0 bench scenes (Wave 13): FrameBatch one-command-buffer frame cost +
+/// PassTimings, probe atlas modulation cost, sky-sampled aerial cost,
+/// alpha-from-ORM discard cost and RtScene BLAS build/refit (capability only;
+/// no RT render pass). Called from `bench_run` (src/bench.blood); every frame
+/// scene gates at >= 30 fps wall at 1280x880 and reports the min of blocks.
+namespace gpu3d
+
+const B6_W: u64 = 1280
+const B6_H: u64 = 880
+const B6_FRAMES: u64 = 10
+const B6_WARMUP: u64 = 3
+const B6_BLOCKS: u64 = 3
+const B6_GATE_FPS: f64 = 30.0
+
+priv fn b6_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b6_cam(eye: [f64; 3], target: [f64; 3], fov: f32) -> Camera {
+    Camera.new(
+        geom.Vec3.new(eye[0], eye[1], eye[2]),
+        geom.Vec3.new(target[0], target[1], target[2]),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        fov, 0.05, 400.0,
+    )
+}
+
+priv fn b6_ground(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b6_wall(ctx: GpuContext, hw: f32, hh: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    pos.push(-hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(hw)
+    pos.push(hh)
+    pos.push(0.0)
+    pos.push(-hw)
+    pos.push(hh)
+    pos.push(0.0)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// n x n quad grid in the XZ plane (2*n*n triangles).
+priv fn b6_grid(ctx: GpuContext, n: u64, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let side = n + 1u64
+    let nv = side * side
+    let pos = Vec.with_capacity<f32>(nv * 3u64)
+    let nrm = Vec.with_capacity<f32>(nv * 3u64)
+    let uv = Vec.with_capacity<f32>(nv * 2u64)
+    let idx = Vec.with_capacity<u32>(n * n * 6u64)
+    let step = half * 2.0 / n.to_f32()
+    for iz in 0..side {
+        for ix in 0..side {
+            let x = -half + ix.to_f32() * step
+            let z = -half + iz.to_f32() * step
+            pos.push(x)
+            pos.push(0.0)
+            pos.push(z)
+            nrm.push(0.0)
+            nrm.push(1.0)
+            nrm.push(0.0)
+            uv.push(ix.to_f32() / n.to_f32())
+            uv.push(iz.to_f32() / n.to_f32())
+        }
+    }
+    for iz in 0..n {
+        for ix in 0..n {
+            let a = iz * side + ix
+            let b = a + 1u64
+            let c = a + side
+            let d = c + 1u64
+            idx.push(a.to_u32())
+            idx.push(c.to_u32())
+            idx.push(b.to_u32())
+            idx.push(b.to_u32())
+            idx.push(c.to_u32())
+            idx.push(d.to_u32())
+        }
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b6_f16_bits(x: f32) -> u16 {
+    let b = std.f32.to_bits(x)
+    let sign = (b >> 16u32) & 0x8000u32
+    let exp = ((b >> 23u32) & 0xFFu32).to_i64()
+    let mant = b & 0x7FFFFFu32
+    if exp == 0i64 {
+        return sign.to_u16()
+    }
+    if exp == 255i64 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    let e = exp - 127i64
+    if e > 15i64 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if e < -14i64 {
+        let shift = (14i64 - e) + 13i64
+        if shift > 31i64 {
+            return sign.to_u16()
+        }
+        let m = (mant | 0x800000u32) >> shift.to_u32()
+        return (sign | m).to_u16()
+    }
+    let h_exp = (e + 15i64).to_u32() << 10u32
+    let h_mant = mant >> 13u32
+    (sign | h_exp | h_mant).to_u16()
+}
+
+/// 64x64 RGBA16F atlas: band 0 = c0 (alpha 1 valid), bands 1..3 = l1.
+priv fn b6_atlas(c0: [f32; 3], l1: [f32; 3]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(PROBE_ATLAS_BYTES)
+    for _ in 0..PROBE_ATLAS_H {
+        for col in 0..PROBE_ATLAS_W {
+            let band = col / 16u64
+            let rgb = if band == 0u64 { c0 } else { l1 }
+            let a = if band == 0u64 { 1.0 } else { 0.0 }
+            let vals: [f32; 4] = [rgb[0], rgb[1], rgb[2], a]
+            for ch in 0..4u64 {
+                let bits = b6_f16_bits(vals[ch]).to_u32()
+                out.push((bits & 255u32).to_u8())
+                out.push((bits >> 8u32).to_u8())
+            }
+        }
+    }
+    out
+}
+
+priv fn b6_solid(ctx: GpuContext, rgba: [u8; 4], w: u64) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let data = Vec.with_capacity<u8>(w * w * 4u64)
+    for _ in 0..w * w {
+        data.push(rgba[0])
+        data.push(rgba[1])
+        data.push(rgba[2])
+        data.push(rgba[3])
+    }
+    ctx.texture(data.view_of(), w, w, false)?
+}
+
+priv fn b6_median3(a: f64, b: f64, c: f64) -> f64 {
+    if a > b {
+        if b > c { b } else if a > c { c } else { a }
+    } else {
+        if a > c { a } else if b > c { c } else { b }
+    }
+}
+
+// 1. FrameBatch: unbatched (2 commits/waits: scene + post) vs batched (1 commit/wait)
+priv fn b6_batch(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let hdr = ctx.target_opts(TargetOpts { w: B6_W, h: B6_H, format: .Rgba16f, samples: 1u64, depth_readable: true })?
+    let out = ctx.target(B6_W, B6_H)?
+    let ground = b6_ground(ctx, 30.0)?
+    let cam = b6_cam([0.0, 8.0, 18.0], [0.0, 0.0, 0.0], 0.9)
+    let chain = ctx.post_chain()?
+    let ps = PostSettings.web_defaults()
+    let o = MeshOpts.default()
+    o.sun_dir = geom.Vec3.new(0.4, 0.8, 0.3)
+    o.sun_color = [2.0, 1.9, 1.7]
+    o.ambient = [0.2, 0.3, 0.45]
+    let clear: [f32; 4] = [0.05, 0.07, 0.12, 1.0]
+
+    for _ in 0..B6_WARMUP {
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, o)?
+        hdr.end_frame()?
+        chain.process(hdr, out, ps)?
+    }
+    let ub_w: [f64; 3] = [0.0, 0.0, 0.0]
+    for bi in 0..B6_BLOCKS {
+        let w = 0.0
+        for _ in 0..B6_FRAMES {
+            let t0 = std.perf.now_ns()
+            hdr.begin_frame(clear, 1.0)?
+            hdr.draw_mesh(ground, cam, o)?
+            hdr.end_frame()?
+            chain.process(hdr, out, ps)?
+            let t1 = std.perf.now_ns()
+            w += (t1 - t0).to_f64() / 1000000.0
+        }
+        ub_w[bi] = w / B6_FRAMES.to_f64()
+    }
+    let ub_min = if ub_w[0] < ub_w[1] && ub_w[0] < ub_w[2] { ub_w[0] } else if ub_w[1] < ub_w[2] { ub_w[1] } else { ub_w[2] }
+
+    for _ in 0..B6_WARMUP {
+        let b = ctx.batch_begin()?
+        b.tag(.Scene)?
+        hdr.begin_frame(clear, 1.0)?
+        hdr.draw_mesh(ground, cam, o)?
+        hdr.end_frame()?
+        b.tag(.Post)?
+        chain.process(hdr, out, ps)?
+        b.end()?
+    }
+    let b_wall: [f64; 3] = [0.0, 0.0, 0.0]
+    let b_tot: [f64; 3] = [0.0, 0.0, 0.0]
+    let b_sum: [f64; 3] = [0.0, 0.0, 0.0]
+    let b_wait: [f64; 3] = [0.0, 0.0, 0.0]
+    for bi in 0..B6_BLOCKS {
+        let w = 0.0
+        let tt = 0.0
+        let ssum = 0.0
+        let wt = 0.0
+        for _ in 0..B6_FRAMES {
+            let t0 = std.perf.now_ns()
+            let b = ctx.batch_begin()?
+            b.tag(.Scene)?
+            hdr.begin_frame(clear, 1.0)?
+            hdr.draw_mesh(ground, cam, o)?
+            hdr.end_frame()?
+            b.tag(.Post)?
+            chain.process(hdr, out, ps)?
+            b.end()?
+            let t1 = std.perf.now_ns()
+            let tm = ctx.pass_timings()
+            w += (t1 - t0).to_f64() / 1000000.0
+            tt += tm.total_ms
+            ssum += PassTimings.sum_gpu_ms(tm)
+            wt += tm.wait_ms
+        }
+        b_wall[bi] = w / B6_FRAMES.to_f64()
+        b_tot[bi] = tt / B6_FRAMES.to_f64()
+        b_sum[bi] = ssum / B6_FRAMES.to_f64()
+        b_wait[bi] = wt / B6_FRAMES.to_f64()
+    }
+    // min of 3 blocks (host may be loaded)
+    let mw = b_wall[0]
+    let mt = b_tot[0]
+    let ms = b_sum[0]
+    let mwait = b_wait[0]
+    for bi in 1..3u64 {
+        if b_wall[bi] < mw { mw = b_wall[bi] }
+        if b_tot[bi] < mt { mt = b_tot[bi] }
+        if b_sum[bi] < ms { ms = b_sum[bi] }
+        if b_wait[bi] < mwait { mwait = b_wait[bi] }
+    }
+    let support = ctx.support_pass_timings()
+    let tm_last = ctx.pass_timings()
+    let bubble = PassTimings.bubble_ms(tm_last)
+    let fps = 1000.0 / mw
+    let ok = fps >= B6_GATE_FPS
+    b6_out("v16_batch target=${B6_W}x${B6_H} frames=${B6_FRAMES} unbatched_wall_ms=${ub_min} batched_wall_ms=${mw} total_gpu_ms=${mt} sum_passes_ms=${ms} wait_ms=${mwait} bubble_ms=${bubble} supports_ts=${support} counters_ok=${tm_last.counters_ok} spans_ok=${tm_last.spans_ok} spans=${tm_last.spans} fps=${fps} gate_30fps=${ok}\n")
+    chain.release(ctx)?
+    ground.release(ctx)?
+    out.release()?
+    hdr.release()?
+    ok
+}
+
+// 2. ProbeAtlas: MeshOpts.probes off vs on (slot 10 sampled, tail stamped)
+priv fn b6_probe(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let out = ctx.target(B6_W, B6_H)?
+    let wall = b6_wall(ctx, 40.0, 80.0)?
+    let cam = b6_cam([0.0, 5.0, 10.0], [0.0, 5.0, 0.0], 0.9)
+    let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    let base = MeshOpts.default()
+    base.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    base.sun_color = [0.0, 0.0, 0.0]
+    base.ambient = [0.25, 0.25, 0.25]
+
+    let bytes = b6_atlas([0.6, 0.6, 0.6], [0.0, 0.0, 0.0])
+    let tex = ctx.texture_f16(bytes.view_of(), PROBE_ATLAS_W, PROBE_ATLAS_H)?
+    let pr = probes_new(tex, [-125.0, -14.0, -25.0], [25.0, 14.0, 25.0], [16u32, 4u32, 16u32], 1.0)
+    ctx.set_probes(.Some(pr))?
+    let on = MeshOpts.default()
+    on.sun_dir = base.sun_dir
+    on.sun_color = base.sun_color
+    on.ambient = base.ambient
+    on.probes = true
+
+    let gpu: [f64; 2] = [1.0e9, 1.0e9]
+    let wallms: [f64; 2] = [1.0e9, 1.0e9]
+    for vi in 0..2u64 {
+        let opt = if vi == 0u64 { base } else { on }
+        for _ in 0..B6_WARMUP {
+            out.begin_frame(clear, 1.0)?
+            out.draw_mesh(wall, cam, opt)?
+            out.end_frame()?
+        }
+        let gw: [f64; 3] = [0.0, 0.0, 0.0]
+        let ww: [f64; 3] = [0.0, 0.0, 0.0]
+        for bi in 0..B6_BLOCKS {
+            let g = 0.0
+            let w = 0.0
+            for _ in 0..B6_FRAMES {
+                let t0 = std.perf.now_ns()
+                out.begin_frame(clear, 1.0)?
+                out.draw_mesh(wall, cam, opt)?
+                out.end_frame()?
+                let t1 = std.perf.now_ns()
+                g += out.gpu_ms_last()
+                w += (t1 - t0).to_f64() / 1000000.0
+            }
+            gw[bi] = g / B6_FRAMES.to_f64()
+            ww[bi] = w / B6_FRAMES.to_f64()
+        }
+        gpu[vi] = b6_median3(gw[0], gw[1], gw[2])
+        wallms[vi] = b6_median3(ww[0], ww[1], ww[2])
+    }
+    ctx.clear_probes()?
+    let fps = 1000.0 / wallms[1]
+    let ok = fps >= B6_GATE_FPS
+    b6_out("v16_probe target=${B6_W}x${B6_H} frames=${B6_FRAMES} off_gpu_ms=${gpu[0]} on_gpu_ms=${gpu[1]} delta_gpu_ms=${gpu[1] - gpu[0]} on_wall_ms=${wallms[1]} fps=${fps} gate_30fps=${ok}\n")
+    tex.release(ctx)?
+    wall.release(ctx)?
+    out.release()?
+    ok
+}
+
+// 3. Aerial.sky_sample: constant inset vs analytic sky vs face-set sky
+priv fn b6_aerial(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let out = ctx.target(B6_W, B6_H)?
+    let ground = b6_ground(ctx, 200.0)?
+    let cam = b6_cam([0.0, 2.0, 40.0], [0.0, 0.0, -50.0], 1.2)
+    let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    ctx.set_env([0.0, 0.2, 1.0], [0.0, 0.4, 1.0], [0.0, 0.3, 1.0], [0.0, 1.0, 0.0])?
+    let col: [f32; 3] = [1.0, 0.1, 0.05]
+    let o0 = MeshOpts.default()
+    o0.sun_dir = geom.Vec3.new(0.0, 1.0, 0.0)
+    o0.sun_color = [0.0, 0.0, 0.0]
+    o0.ambient = [0.0, 0.0, 0.0]
+    o0.aerial = .Some(Aerial.new(col, 1.0, 0.02, 0.0, 0.0, 0.0))
+    let o1 = MeshOpts.default()
+    o1.sun_dir = o0.sun_dir
+    o1.sun_color = [0.0, 0.0, 0.0]
+    o1.ambient = [0.0, 0.0, 0.0]
+    o1.aerial = .Some(Aerial.new_sky(col, 1.0, 0.02, 0.0, 0.0, 0.0))
+
+    let gpu: [f64; 3] = [1.0e9, 1.0e9, 1.0e9]
+    let wallms: [f64; 3] = [1.0e9, 1.0e9, 1.0e9]
+    for vi in 0..2u64 {
+        let opt = if vi == 0u64 { o0 } else { o1 }
+        for _ in 0..B6_WARMUP {
+            out.begin_frame(clear, 1.0)?
+            out.draw_mesh(ground, cam, opt)?
+            out.end_frame()?
+        }
+        let gw: [f64; 3] = [0.0, 0.0, 0.0]
+        let ww: [f64; 3] = [0.0, 0.0, 0.0]
+        for bi in 0..B6_BLOCKS {
+            let g = 0.0
+            let w = 0.0
+            for _ in 0..B6_FRAMES {
+                let t0 = std.perf.now_ns()
+                out.begin_frame(clear, 1.0)?
+                out.draw_mesh(ground, cam, opt)?
+                out.end_frame()?
+                let t1 = std.perf.now_ns()
+                g += out.gpu_ms_last()
+                w += (t1 - t0).to_f64() / 1000000.0
+            }
+            gw[bi] = g / B6_FRAMES.to_f64()
+            ww[bi] = w / B6_FRAMES.to_f64()
+        }
+        gpu[vi] = b6_median3(gw[0], gw[1], gw[2])
+        wallms[vi] = b6_median3(ww[0], ww[1], ww[2])
+    }
+    // 64px captured faces (green-ish analytic dome), sky_sample face path
+    let cap = ctx.env_capture_begin(64u64)?
+    for _ in 0..6u64 {
+        let _ = cap.step(ctx, [0.0, 0.5, 0.1], [0.2, 0.6, 0.2], [0.1, 0.2, 0.1], [0.0, 1.0, 0.0])?
+    }
+    let set = cap.upload(ctx)?
+    ctx.set_env_faces(set)?
+    for _ in 0..B6_WARMUP {
+        out.begin_frame(clear, 1.0)?
+        out.draw_mesh(ground, cam, o1)?
+        out.end_frame()?
+    }
+    let gw3: [f64; 3] = [0.0, 0.0, 0.0]
+    let ww3: [f64; 3] = [0.0, 0.0, 0.0]
+    for bi in 0..B6_BLOCKS {
+        let g = 0.0
+        let w = 0.0
+        for _ in 0..B6_FRAMES {
+            let t0 = std.perf.now_ns()
+            out.begin_frame(clear, 1.0)?
+            out.draw_mesh(ground, cam, o1)?
+            out.end_frame()?
+            let t1 = std.perf.now_ns()
+            g += out.gpu_ms_last()
+            w += (t1 - t0).to_f64() / 1000000.0
+        }
+        gw3[bi] = g / B6_FRAMES.to_f64()
+        ww3[bi] = w / B6_FRAMES.to_f64()
+    }
+    gpu[2] = b6_median3(gw3[0], gw3[1], gw3[2])
+    wallms[2] = b6_median3(ww3[0], ww3[1], ww3[2])
+    ctx.clear_env_faces()?
+    set.sharp.release(ctx)?
+    set.rough.release(ctx)?
+    ctx.clear_env()?
+    let fps = 1000.0 / wallms[1]
+    let ok = fps >= B6_GATE_FPS
+    b6_out("v16_aerial target=${B6_W}x${B6_H} frames=${B6_FRAMES} const_gpu_ms=${gpu[0]} sky_analytic_gpu_ms=${gpu[1]} sky_faces_gpu_ms=${gpu[2]} delta_sky_gpu_ms=${gpu[1] - gpu[0]} sky_analytic_wall_ms=${wallms[1]} fps=${fps} gate_30fps=${ok}\n")
+    ground.release(ctx)?
+    out.release()?
+    ok
+}
+
+// 4. MeshOpts.alpha_from_orm: discard sampling ORM alpha vs albedo alpha
+priv fn b6_alpha(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let out = ctx.target(B6_W, B6_H)?
+    let wall = b6_wall(ctx, 2.0, 2.0)?
+    let cam = b6_cam([0.0, 1.0, 3.0], [0.0, 1.0, 0.0], 0.9)
+    let clear: [f32; 4] = [0.0, 0.0, 0.25, 1.0]
+    let alb = b6_solid(ctx, [200u8, 200u8, 200u8, 255u8], 256u64)?
+    let orm = b6_solid(ctx, [255u8, 0u8, 0u8, 255u8], 256u64)?
+    let o = MeshOpts.default()
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.alpha_test = true
+    o.alpha_cutoff = 0.5
+    o.cull_back = false
+    o.albedo = .Some(alb)
+    o.orm_texture = .Some(orm)
+    let on = MeshOpts.default()
+    on.sun_dir = o.sun_dir
+    on.sun_color = o.sun_color
+    on.ambient = o.ambient
+    on.alpha_test = true
+    on.alpha_cutoff = 0.5
+    on.cull_back = false
+    on.albedo = .Some(alb)
+    on.orm_texture = .Some(orm)
+    on.alpha_from_orm = true
+
+    let gpu: [f64; 2] = [1.0e9, 1.0e9]
+    let wallms: [f64; 2] = [1.0e9, 1.0e9]
+    for vi in 0..2u64 {
+        let opt = if vi == 0u64 { o } else { on }
+        for _ in 0..B6_WARMUP {
+            out.begin_frame(clear, 1.0)?
+            out.draw_mesh(wall, cam, opt)?
+            out.end_frame()?
+        }
+        let gw: [f64; 3] = [0.0, 0.0, 0.0]
+        let ww: [f64; 3] = [0.0, 0.0, 0.0]
+        for bi in 0..B6_BLOCKS {
+            let g = 0.0
+            let w = 0.0
+            for _ in 0..B6_FRAMES {
+                let t0 = std.perf.now_ns()
+                out.begin_frame(clear, 1.0)?
+                out.draw_mesh(wall, cam, opt)?
+                out.end_frame()?
+                let t1 = std.perf.now_ns()
+                g += out.gpu_ms_last()
+                w += (t1 - t0).to_f64() / 1000000.0
+            }
+            gw[bi] = g / B6_FRAMES.to_f64()
+            ww[bi] = w / B6_FRAMES.to_f64()
+        }
+        gpu[vi] = b6_median3(gw[0], gw[1], gw[2])
+        wallms[vi] = b6_median3(ww[0], ww[1], ww[2])
+    }
+    let fps = 1000.0 / wallms[1]
+    let ok = fps >= B6_GATE_FPS
+    b6_out("v16_alpha_orm target=${B6_W}x${B6_H} frames=${B6_FRAMES} albedo_alpha_gpu_ms=${gpu[0]} orm_alpha_gpu_ms=${gpu[1]} delta_gpu_ms=${gpu[1] - gpu[0]} orm_wall_ms=${wallms[1]} fps=${fps} gate_30fps=${ok}\n")
+    orm.release(ctx)?
+    alb.release(ctx)?
+    wall.release(ctx)?
+    out.release()?
+    ok
+}
+
+// 5. RtScene: BLAS build/refit cost and bytes (capability only; no RT pass)
+priv fn b6_rt(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    if !ctx.rt_supports() {
+        b6_out("v16_rt support=false\n")
+        return false
+    }
+    let grid = b6_grid(ctx, 160u64, 60.0)?
+    let wall = b6_wall(ctx, 5.0, 19.0)?
+    let parts = Vec.with_capacity<RtPart>(2u64)
+    parts.push(RtPart { mesh: grid, model: .None })
+    parts.push(RtPart { mesh: wall, model: .None })
+    let ok_msl = ctx.rt_msl_available()
+    let msl_ms = ctx.rt_msl_compile_ms()
+    let scene = ctx.rt_scene(parts.view_of())?
+    // 3 refits, min reported
+    let best = 1.0e9
+    for _ in 0..3u64 {
+        let t0 = std.perf.now_ns()
+        scene.refit(ctx)?
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / 1000000.0
+        if ms < best { best = ms }
+    }
+    let st = scene.stats(ctx)
+    ctx.set_rt_scene(.Some(scene))?
+    let bound = ctx.rt_scene_info().bound
+    ctx.set_rt_scene(.None)?
+    b6_out("v16_rt support=true render_support=${ctx.rt_render_supports()} msl_ok=${ok_msl} msl_ms=${msl_ms} tris=${scene.tris} parts=${scene.parts} as_bytes=${scene.bytes} build_ms=${scene.build_ms} refit_min_ms=${best} refits=${st.refits} bound_ok=${bound} rays=${st.rays} hits=${st.hits}\n")
+    scene.release(ctx)?
+    wall.release(ctx)?
+    grid.release(ctx)?
+    ok_msl && scene_bytes_ok(scene.bytes)
+}
+
+priv fn scene_bytes_ok(bytes: u64) -> bool {
+    bytes > 0u64
+}
+
+pub fn bench_v16(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let okb = b6_batch(ctx)?
+    let okp = b6_probe(ctx)?
+    let oka = b6_aerial(ctx)?
+    let okm = b6_alpha(ctx)?
+    let okr = b6_rt(ctx)?
+    okb && okp && oka && okm && okr
+}

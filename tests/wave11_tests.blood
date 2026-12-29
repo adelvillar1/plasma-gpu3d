@@ -272,8 +272,8 @@ priv fn w11_mean_linear_ratio(on: png.Image, off: png.Image, thresh: u8) -> (f64
 // Pure: uniform budget + validation of the new fields
 // ---------------------------------------------------------------------------------------------
 
-test "wave11 uniform 168 floats: detail2/parallax/flutter lanes and validation" {
-    assert MESH_UNIFORM_FLOATS == 168u64
+test "wave11 uniform layout: detail2/parallax/flutter lanes and validation" {
+    assert MESH_UNIFORM_FLOATS == 192u64
     let env = EnvSky.off()
     let o = MeshOpts.default()
     assert o.detail2_texture is .None && o.detail2_strength == 0.0 && o.detail_parallax == 0.0
@@ -294,7 +294,7 @@ test "wave11 uniform 168 floats: detail2/parallax/flutter lanes and validation" 
         geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
         [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o, [0.0, 0.0, 0.0], false, 1.0,
     )
-    assert u.len() == 168u64
+    assert u.len() == 192u64
     // extra flags: detail 2 | detail_normal 32 | ssr 64 | leaf 128 | detail2 256 = 482
     assert u[155] == 482.0
     // mat_params7: (detail2_scale, detail2_strength, parallax_scale, parallax_steps)
@@ -1292,8 +1292,8 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
             [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, EnvSky.off(), MeshOpts.default(),
             [0.0, 0.0, 0.0], false, 1.0,
         )
-        assert u0.len() == 168u64
-        for i in 160..168u64 {
+        assert u0.len() == 192u64
+        for i in 160..192u64 {
             assert u0[i] == 0.0
         }
         // Ssr defaults and constructor.
