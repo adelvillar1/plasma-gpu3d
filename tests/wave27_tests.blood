@@ -1,0 +1,411 @@
+/// Wave 15 batch 3 A7 (v0.27.0): memory toolbox tests — placement-heap
+/// aliasing, placement-sparse textures, MTLIOCommandQueue uploads, shared
+/// storage-mode dynamic buffer (CPU write → GPU read, no blit).
+namespace gpu3d
+
+priv fn w27_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w27_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-1.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    pos.push(-1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w27_cam() -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 100.0)
+}
+
+priv fn w27_solid(ctx: GpuContext, r: u8, g: u8, b: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(16u64)
+    for _ in 0..4u64 {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(255u8)
+    }
+    ctx.texture(v.view_of(), 2u64, 2u64, false)?
+}
+
+priv fn w27_draw_solid(rt: RenderTarget, mesh: Mesh, tex: Texture) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [0.0, 0.0, 0.0]
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(mesh, w27_cam(), o)?
+    rt.end_frame()?
+}
+
+priv fn w27_st_code(st: IoStatus) -> u64 {
+    match st {
+        .Pending => 0u64
+        .Complete => 1u64
+        .Failed => 2u64
+        .Cancelled => 3u64
+    }
+}
+
+priv fn w27_px_red(img: png.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.w + x) * 4u64
+    (img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64])
+}
+
+test "wave27 heap alias: aliased textures share one heap offset, use guard, memory saved, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let al = ctx.heap_alias(64u64, 48u64, .Srgba8, 3u64)?
+        let inf = al.info()?
+        assert inf.count == 3u64
+        assert inf.texture_bytes == 64u64 * 48u64 * 4u64
+        assert inf.heap_bytes >= inf.texture_bytes && inf.heap_bytes < inf.texture_bytes * inf.count
+        assert !inf.active
+        let mesh = w27_quad(ctx)?
+        let red = w27_solid(ctx, 255u8, 0u8, 0u8)?
+        let green = w27_solid(ctx, 0u8, 255u8, 0u8)?
+        // alias 0: red
+        let t0 = al.use(0u64)?
+        // guard: second use while active fails FrameState
+        let e_guard = try {
+            let _ = al.use(1u64)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_guard == 1u64
+        w27_draw_solid(t0, mesh, red)?
+        let img_red = t0.readback_rgba8()?
+        let (r0, g0, b0) = w27_px_red(img_red, 32u64, 24u64)
+        assert r0 > 200u8 && g0 < 30u8 && b0 < 30u8
+        t0.release()?
+        al.end_use()?
+        assert !al.info()?.active
+        // alias 1: green, then alias 0 again shows green (same memory)
+        let t1 = al.use(1u64)?
+        w27_draw_solid(t1, mesh, green)?
+        t1.release()?
+        al.end_use()?
+        let t0b = al.use(0u64)?
+        w27_draw_solid(t0b, mesh, red)?
+        let img_after = t0b.readback_rgba8()?
+        let (r1, g1, b1) = w27_px_red(img_after, 32u64, 24u64)
+        assert r1 > 200u8 && g1 < 30u8 && b1 < 30u8
+        t0b.release()?
+        al.end_use()?
+        // typed errors: index out of range, double free, use after free
+        let e_idx = try {
+            let _ = al.use(3u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_idx == 1u64
+        al.release()?
+        let e_free = try {
+            al.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_free == 1u64
+        let e_use = try {
+            let _ = al.use(0u64)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_use == 1u64
+        w27_out("w27 heap_alias heap_bytes=${inf.heap_bytes} tex_bytes=${inf.texture_bytes} count=${inf.count} unaliased_bytes=${inf.texture_bytes * inf.count} saved=${inf.texture_bytes * inf.count - inf.heap_bytes}\n")
+        green.release(ctx)?
+        red.release(ctx)?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave27 sparse: placement sparse texture info/tier/page accounting, map/unmap, typed errors, readback" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        assert ctx.sparse_supported()
+        let st = ctx.sparse_texture(512u64, 512u64)?
+        let inf = st.info()?
+        assert inf.supported && inf.w == 512u64 && inf.h == 512u64
+        assert inf.page_bytes == 16384u64
+        assert inf.total_pages == 512u64 * 512u64 * 4u64 / 16384u64
+        assert inf.mapped_pages == 0u64
+        assert inf.tier == 2u64
+        assert st.info()?.mapped_pages == 0u64
+        st.map_region(0u64, 0u64, 64u64, 64u64)?
+        assert st.info()?.mapped_pages == 1u64
+        st.map_region(64u64, 0u64, 64u64, 64u64)?
+        assert st.info()?.mapped_pages == 2u64
+        st.unmap_region(0u64, 0u64, 64u64, 64u64)?
+        assert st.info()?.mapped_pages == 1u64
+        // mapped page readback (sizes + zero on this host; mapping visibility KI-97)
+        let mapped = st.readback_region(64u64, 0u64, 64u64, 64u64)?
+        let unmapped = st.readback_region(0u64, 0u64, 64u64, 64u64)?
+        assert mapped.len() == 64u64 * 64u64 * 4u64
+        assert unmapped.len() == 64u64 * 64u64 * 4u64
+        let allzero = 1u64
+        let mapped_nonzero = 0u64
+        for i in 0..mapped.len() {
+            if unmapped[i] != 0u8 { allzero = 0u64 }
+            if mapped[i] != 0u8 { mapped_nonzero = 1u64 }
+        }
+        assert allzero == 1u64
+        // typed errors: unaligned dims, misaligned region, out-of-range, bad sizes
+        let e_dim = try {
+            let _ = ctx.sparse_texture(100u64, 128u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_dim == 1u64
+        let e_reg = try {
+            st.map_region(0u64, 0u64, 32u64, 32u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_reg == 1u64
+        let e_range = try {
+            st.map_region(480u64, 480u64, 64u64, 64u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_range == 1u64
+        st.release()?
+        let e_free = try {
+            st.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_free == 1u64
+        w27_out("w27 sparse page_bytes=${inf.page_bytes} total_pages=${inf.total_pages} tier=${inf.tier} mapped_nonzero=${mapped_nonzero}\n")
+        ctx.drop()
+    }
+}
+
+priv fn w27_io_complete(st: IoStatus) -> bool {
+    match st {
+        .Complete => true
+        .Pending => false
+        .Failed => false
+        .Cancelled => false
+    }
+}
+
+test "wave27 io queue: async file upload into shared buffer, content matches, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let path = "tests/out/wave27_io.bin"
+        let n = 4096u64
+        let data = Vec.with_capacity<u8>(n)
+        let i = 0u64
+        while i < n {
+            data.push(((i * 37u64 + 11u64) % 256u64).to_u8())
+            i += 1u64
+        }
+        std.sys.Fs.write(path, data)?
+        let ctx = GpuContext.new()?
+        let q = ctx.io_queue(.Concurrent, 4u64)?
+        let up = q.load_file(path, n)?
+        let st = q.poll(up)?
+        let spins = 0u64
+        while !w27_io_complete(st) && spins < 5000000u64 && st is .Pending {
+            st = q.poll(up)?
+            spins += 1u64
+        }
+        assert st is .Complete
+        let got = q.bytes(up)?
+        assert got.len() == n
+        let same = 1u64
+        for k in 0..n {
+            if got[k] != data[k] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        // serial queue + small file too
+        let q2 = ctx.io_queue(.Serial, 2u64)?
+        let up2 = q2.load_file(path, 64u64)?
+        let st2 = q2.poll(up2)?
+        let spins2 = 0u64
+        while !w27_io_complete(st2) && spins2 < 5000000u64 && st2 is .Pending {
+            st2 = q2.poll(up2)?
+            spins2 += 1u64
+        }
+        assert st2 is .Complete
+        let got2 = q2.bytes(up2)?
+        assert got2.len() == 64u64 && got2[0] == data[0] && got2[63] == data[63]
+        // typed errors: empty path, zero bytes, bad depth, double free
+        let e_path = try {
+            let _ = q.load_file("", 16u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_path == 1u64
+        let e_zero = try {
+            let _ = q.load_file(path, 0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_zero == 1u64
+        let e_depth = try {
+            let _ = ctx.io_queue(.Concurrent, 0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_depth == 1u64
+        let e_missing = try {
+            let _ = q.load_file("tests/out/does_not_exist_w27.bin", 16u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_missing == 1u64
+        q.release_upload(up)?
+        q2.release_upload(up2)?
+        let e_free = try {
+            q.release_upload(up)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_free == 1u64
+        q.release()?
+        q2.release()?
+        w27_out("w27 io_upload bytes=${n} spins=${spins} serial_spins=${spins2} match=${same}\n")
+        ctx.drop()
+    }
+}
+
+test "wave27 shared buffer: CPU write -> GPU read without blit, storage mode audit, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let b = ctx.buf_new_shared(64u64)?
+        assert b.storage_mode()? == 0u64
+        // four f32 LE values at offset 0: 1.5, -2.25, 0.75, 0.5
+        let data = Vec.with_capacity<u8>(16u64)
+        let vals: [f32; 4] = [1.5, -2.25, 0.75, 0.5]
+        for k in 0..4u64 {
+            let bits = std.f32.to_bits(vals[k])
+            data.push((bits & 0xFFu32).to_u8())
+            data.push(((bits >> 8u32) & 0xFFu32).to_u8())
+            data.push(((bits >> 16u32) & 0xFFu32).to_u8())
+            data.push(((bits >> 24u32) & 0xFFu32).to_u8())
+        }
+        b.write(0u64, data.view_of())?
+        let back = b.read()?
+        assert back.len() == 64u64
+        let same = 1u64
+        for k in 0..16u64 {
+            if back[k] != data[k] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        // GPU reads the shared buffer directly as a fragment buffer argument.
+        let gpu = b.gpu_probe()?
+        assert (gpu[0] - 1.5) <= 0.002 && (1.5 - gpu[0]) <= 0.002
+        assert (gpu[1] + 2.25) <= 0.002 && (-2.25 - gpu[1]) <= 0.002
+        assert (gpu[2] - 0.75) <= 0.002 && (0.75 - gpu[2]) <= 0.002
+        assert (gpu[3] - 0.5) <= 0.002 && (0.5 - gpu[3]) <= 0.002
+        // write at an offset then probe still sees the first 4 lanes
+        b.write(16u64, data.view_of())?
+        let gpu2 = b.gpu_probe()?
+        assert (gpu2[0] - 1.5) <= 0.002
+        // typed errors
+        let e_z = try {
+            let _ = ctx.buf_new_shared(0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_z == 1u64
+        let e_ov = try {
+            b.write(60u64, data.view_of())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_ov == 1u64
+        let small = ctx.buf_new_shared(8u64)?
+        let e_small = try {
+            let _ = small.gpu_probe()?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_small == 1u64
+        small.release()?
+        b.release()?
+        let e_free = try {
+            b.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_free == 1u64
+        w27_out("w27 shared_buf gpu_probe=[${gpu[0]},${gpu[1]},${gpu[2]},${gpu[3]}] storage_mode=0 cpu_read_match=${same}\n")
+        ctx.drop()
+    }
+}

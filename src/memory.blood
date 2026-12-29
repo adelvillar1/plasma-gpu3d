@@ -1,0 +1,468 @@
+/// Wave 15 batch 3 A7 memory toolbox (v0.27.0): placement-heap aliasing,
+/// placement-sparse textures, MTLIOCommandQueue async uploads and a shared
+/// storage-mode dynamic buffer. Every sub-feature is opt-in; existing paths
+/// and defaults are untouched.
+namespace gpu3d
+
+// --- (a) placement-heap aliasing ---------------------------------------------
+
+/// A placement-heap alias wrapper (v0.27.0): `count` transient textures
+/// (same size/format) are created at offset 0 of one `MTLHeapTypePlacement`
+/// heap so only one texture's memory is resident at a time. Use `use(index)`
+/// to obtain a drawable `RenderTarget` view of one alias; a second `use`
+/// while another alias is active fails `.FrameState`.
+@derive(Copy)
+pub struct HeapAlias {
+    /// Alias width in pixels.
+    pub w: u64
+    /// Alias height in pixels.
+    pub h: u64
+    /// Colour format shared by every alias.
+    pub format: TargetFormat
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// Snapshot of a `HeapAlias` allocation.
+@derive(Copy, Eq, Show)
+pub struct HeapAliasInfo {
+    /// `MTLHeap.size` of the placement heap in bytes (one texture's worth).
+    pub heap_bytes: u64
+    /// Bytes of one alias texture (`w * h * bytes_per_px`).
+    pub texture_bytes: u64
+    /// Number of aliased textures sharing the same heap offset.
+    pub count: u64
+    /// True while an alias is marked in use (`use` without `end_use`).
+    pub active: bool
+}
+
+/// Creates a placement heap holding `count` aliased transient textures of
+/// `w x h` in `format` at offset 0 (v0.27.0). Fails `.BadInput` for zero
+/// dimensions/count, count > 16, or format/format-kind mismatch; `.TooLarge`
+/// past target limits; `.UnsupportedFormat` when the device cannot create a
+/// placement heap; `.OutOfMemory` on allocation failure.
+pub fn GpuContext.heap_alias(ctx: GpuContext, w: u64, h: u64, format: TargetFormat, count: u64) -> HeapAlias needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 || count == 0u64 || count > 16u64 {
+        fail .BadInput
+    }
+    if w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .TooLarge { w: w, h: h }
+    }
+    let kind: u64 = match format {
+        .Srgba8 => 0u64
+        .Rgba16f => 1u64
+    }
+    let rc = GpuMetal.gpu3d_heap_alias_new(ctx.handle, w, h, kind, count)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    HeapAlias { w: w, h: h, format: format, ctx: ctx, id: rc.to_u64() }
+}
+
+/// Static allocation info for the alias heap.
+pub fn HeapAlias.info(alias: HeapAlias) -> HeapAliasInfo needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(4u64)
+    for _ in 0..4u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_heap_alias_info(alias.ctx.handle, alias.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    HeapAliasInfo {
+        heap_bytes: out[0].to_u64(),
+        texture_bytes: out[1].to_u64(),
+        count: out[2].to_u64(),
+        active: out[3] > 0.5,
+    }
+}
+
+/// Marks alias `index` in use and returns a `RenderTarget` view backed by its
+/// heap texture (depth attachment is a small private depth texture owned by
+/// the alias object). Fails `.FrameState` when another alias is already in
+/// use, `.BadInput` for `index >= count`, `.BadHandle` for a stale alias.
+pub fn HeapAlias.use(alias: HeapAlias, index: u64) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_heap_alias_use(alias.ctx.handle, alias.id, index)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    RenderTarget {
+        w: alias.w,
+        h: alias.h,
+        format: alias.format,
+        samples: 1u64,
+        depth_readable: false,
+        depth_only: false,
+        velocity: false,
+        gbuffer: false,
+        ctx: alias.ctx,
+        id: rc.to_u64(),
+    }
+}
+
+/// Ends the current alias use (clears the resource-usage guard).
+pub fn HeapAlias.end_use(alias: HeapAlias) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_heap_alias_end(alias.ctx.handle, alias.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Releases the alias heap and its views (`.FrameState` if an alias target has
+/// an open frame; `.BadHandle` on double release).
+pub fn HeapAlias.release(alias: HeapAlias) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_heap_alias_free(alias.ctx.handle, alias.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+// --- (b) placement-sparse textures -------------------------------------------
+
+/// Snapshot of a placement-sparse texture (v0.27.0).
+@derive(Copy, Eq, Show)
+pub struct SparseInfo {
+    /// True when the device supports placement sparse textures.
+    pub supported: bool
+    /// Texture width in pixels.
+    pub w: u64
+    /// Texture height in pixels.
+    pub h: u64
+    /// Sparse page size in bytes (16384 on this M4 = 16 KiB).
+    pub page_bytes: u64
+    /// Total pages in mip 0 (`w * h * 4 / page_bytes` for RGBA8).
+    pub total_pages: u64
+    /// Pages currently mapped.
+    pub mapped_pages: u64
+    /// `MTLTextureSparseTier` (2 on this M4).
+    pub tier: u64
+}
+
+/// A placement-sparse RGBA8 texture wrapper (v0.27.0): created with
+/// `placementSparsePageSize = 16 KiB`, backed by a small placement heap;
+/// `map_region`/`unmap_region` issue `MTL4CommandQueue updateTextureMappings`
+/// operations and track the mapped page count. Unmapped pages read as zero
+/// (tier-1 guarantee).
+@derive(Copy)
+pub struct SparseTexture {
+    /// Texture width in pixels.
+    pub w: u64,
+    /// Texture height in pixels.
+    pub h: u64,
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// True when the device supports placement sparse textures (`supportsPlacementSparse`).
+pub fn GpuContext.sparse_supported(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_sparse_supported(ctx.handle) == 1i64
+}
+
+/// Creates a placement-sparse RGBA8 texture `w x h` and its placement heap
+/// (v0.27.0). Fails `.BadInput` for zero/unaligned dimensions (must be a
+/// multiple of 64), `.UnsupportedFormat` when the device lacks placement
+/// sparse support or the texture/heap cannot be created.
+pub fn GpuContext.sparse_texture(ctx: GpuContext, w: u64, h: u64) -> SparseTexture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 || (w % 64u64) != 0u64 || (h % 64u64) != 0u64 {
+        fail .BadInput
+    }
+    if w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .TooLarge { w: w, h: h }
+    }
+    let rc = GpuMetal.gpu3d_sparse_new(ctx.handle, w, h)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    SparseTexture { w: w, h: h, ctx: ctx, id: rc.to_u64() }
+}
+
+/// Static + accounting info for the sparse texture.
+pub fn SparseTexture.info(st: SparseTexture) -> SparseInfo needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(8u64)
+    for _ in 0..8u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_sparse_info(st.ctx.handle, st.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    SparseInfo {
+        supported: out[0] > 0.5,
+        w: out[1].to_u64(),
+        h: out[2].to_u64(),
+        page_bytes: out[3].to_u64(),
+        total_pages: out[4].to_u64(),
+        mapped_pages: out[5].to_u64(),
+        tier: out[6].to_u64(),
+    }
+}
+
+/// Maps pixel region `(x, y, w, h)` (rounded to 64×64 pages) onto the next free
+/// heap page slot. Fails `.BadInput` for unaligned/out-of-range regions or no
+/// free heap slot left; `.FrameState` while an earlier map command is pending?
+/// (mapping is synchronous here).
+pub fn SparseTexture.map_region(st: SparseTexture, x: u64, y: u64, w: u64, h: u64) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 || (x % 64u64) != 0u64 || (y % 64u64) != 0u64 || (w % 64u64) != 0u64 || (h % 64u64) != 0u64 {
+        fail .BadInput
+    }
+    if x + w > st.w || y + h > st.h {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_sparse_map(st.ctx.handle, st.id, x, y, w, h)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Unmaps pixel region `(x, y, w, h)` (rounded to 64×64 pages).
+pub fn SparseTexture.unmap_region(st: SparseTexture, x: u64, y: u64, w: u64, h: u64) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 || (x % 64u64) != 0u64 || (y % 64u64) != 0u64 || (w % 64u64) != 0u64 || (h % 64u64) != 0u64 {
+        fail .BadInput
+    }
+    if x + w > st.w || y + h > st.h {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_sparse_unmap(st.ctx.handle, st.id, x, y, w, h)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Reads an RGBA8 region `(x, y, w, h)` into `w * h * 4` bytes (no blit through
+/// a render target; a blit from the sparse texture into a shared staging buffer).
+pub fn SparseTexture.readback_region(st: SparseTexture, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 || x + w > st.w || y + h > st.h {
+        fail .BadInput
+    }
+    let n = w * h * 4u64
+    let buf = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        buf.push(0u8)
+    }
+    let rc = GpuMetal.gpu3d_sparse_readback(st.ctx.handle, st.id, x, y, w, h, mut buf)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    buf
+}
+
+/// Releases the sparse texture, heap and queue handles.
+pub fn SparseTexture.release(st: SparseTexture) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_sparse_free(st.ctx.handle, st.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+// --- (c) MTLIOCommandQueue async uploads -------------------------------------
+
+/// Queue scheduling type for `GpuContext.io_queue`.
+@derive(Copy, Eq, Show)
+pub enum IoMode {
+    /// Concurrent IO command buffers.
+    Concurrent
+    /// Serial IO command buffers (implicit barriers).
+    Serial
+}
+
+/// Completion state of an `IoUpload` (`MTLIOStatus`).
+@derive(Copy, Eq, Show)
+pub enum IoStatus {
+    /// Still in flight.
+    Pending
+    /// Completed successfully; data is readable.
+    Complete
+    /// The IO command buffer failed.
+    Failed
+    /// Cancelled.
+    Cancelled
+}
+
+/// An async file-upload queue wrapper (v0.27.0): `load_file` enqueues an
+/// `MTLIOCommandBuffer loadBuffer` from a file into a shared `MTLBuffer`;
+/// `poll` reports completion; `bytes` reads the uploaded contents.
+@derive(Copy)
+pub struct IoQueue {
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// Handle to one in-flight asynchronous file upload.
+@derive(Copy, Eq, Show)
+pub struct IoUpload {
+    /// Context-local upload id.
+    pub id: u64
+    /// Destination buffer size in bytes.
+    pub bytes: u64
+}
+
+/// Creates an `MTLIOCommandQueue` (v0.27.0). `queue_depth` is
+/// `maxCommandBufferCount` (1..=64). Fails `.BadInput` for bad depth;
+/// `.UnsupportedFormat` when the device cannot create the queue.
+pub fn GpuContext.io_queue(ctx: GpuContext, mode: IoMode, queue_depth: u64) -> IoQueue needs { gpu3d.GpuMetal } fails { GpuError } {
+    if queue_depth == 0u64 || queue_depth > 64u64 {
+        fail .BadInput
+    }
+    let m: u64 = match mode {
+        .Concurrent => 0u64
+        .Serial => 1u64
+    }
+    let rc = GpuMetal.gpu3d_io_queue_new(ctx.handle, m, queue_depth)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    IoQueue { ctx: ctx, id: rc.to_u64() }
+}
+
+/// Enqueues a raw upload of the first `bytes` bytes of the file at `path`
+/// into a shared buffer (v0.27.0). Returns an `IoUpload` handle; poll with
+/// `poll`, read with `bytes` once complete. Fails `.BadInput` for an empty
+/// path or zero bytes, `.BadHandle` for a stale queue, `.OutOfMemory` when the
+/// file handle/buffer cannot be created.
+pub fn IoQueue.load_file(io: IoQueue, path: str, bytes: u64) -> IoUpload needs { gpu3d.GpuMetal } fails { GpuError } {
+    if path.len() == 0u64 || bytes == 0u64 {
+        fail .BadInput
+    }
+    let pbytes = std.bytes.of_str(path)
+    let pid = GpuMetal.gpu3d_io_load_file(io.ctx.handle, io.id, pbytes.view_of(), bytes)
+    if pid < 0i64 {
+        fail map_error(pid)
+    }
+    IoUpload { id: pid.to_u64(), bytes: bytes }
+}
+
+/// Polls the completion state of an upload (`MTLIOCommandBuffer.status`).
+pub fn IoQueue.poll(io: IoQueue, up: IoUpload) -> IoStatus needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_io_poll(io.ctx.handle, io.id, up.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    match rc {
+        1i64 => .Complete
+        2i64 => .Failed
+        3i64 => .Cancelled
+        _ => .Pending
+    }
+}
+
+/// Reads the uploaded bytes from the destination shared buffer (CPU memcpy;
+/// no blit). Fails `.FrameState` while the upload is still pending.
+pub fn IoQueue.bytes(io: IoQueue, up: IoUpload) -> Vec<u8> needs { gpu3d.GpuMetal } fails { GpuError } {
+    let buf = Vec.with_capacity<u8>(up.bytes)
+    for _ in 0..up.bytes {
+        buf.push(0u8)
+    }
+    let rc = GpuMetal.gpu3d_io_upload_read(io.ctx.handle, io.id, up.id, mut buf)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    buf
+}
+
+/// Frees an upload handle (file handle + destination buffer + command buffer).
+pub fn IoQueue.release_upload(io: IoQueue, up: IoUpload) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_io_upload_free(io.ctx.handle, io.id, up.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Releases the IO queue and any still-registered uploads.
+pub fn IoQueue.release(io: IoQueue) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_io_queue_free(io.ctx.handle, io.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+// --- (d) shared-memory dynamic buffer ----------------------------------------
+
+/// A CPU-writable, GPU-readable `MTLStorageModeShared` dynamic buffer
+/// (v0.27.0). CPU writes are visible to the GPU without a blit; `gpu_probe`
+/// reads four floats on the GPU to prove the zero-copy path.
+@derive(Copy)
+pub struct SharedBuffer {
+    /// Context-local handle.
+    pub id: u64
+    /// Buffer length in bytes.
+    pub bytes: u64
+    priv ctx: GpuContext
+}
+
+/// Creates a shared-storage dynamic buffer of `bytes` bytes (`MTLBuffer`,
+/// `MTLResourceStorageModeShared`). Fails `.BadInput` for zero bytes,
+/// `.OutOfMemory` when allocation fails.
+pub fn GpuContext.buf_new_shared(ctx: GpuContext, bytes: u64) -> SharedBuffer needs { gpu3d.GpuMetal } fails { GpuError } {
+    if bytes == 0u64 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_buf_new_shared(ctx.handle, bytes)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    SharedBuffer { id: rc.to_u64(), bytes: bytes, ctx: ctx }
+}
+
+/// Writes `data` at `offset` bytes (CPU memcpy into the shared buffer).
+pub fn SharedBuffer.write(buf: SharedBuffer, offset: u64, data: [u8]) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if offset > buf.bytes || data.len() > buf.bytes - offset {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_buf_write(buf.ctx.handle, buf.id, offset, data)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Reads the whole buffer on the CPU (memcpy, no blit).
+pub fn SharedBuffer.read(buf: SharedBuffer) -> Vec<u8> needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<u8>(buf.bytes)
+    for _ in 0..buf.bytes {
+        out.push(0u8)
+    }
+    let rc = GpuMetal.gpu3d_buf_read(buf.ctx.handle, buf.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out
+}
+
+/// Storage mode reported by the bridge (`0` = `MTLStorageModeShared`,
+/// `1` = `MTLStorageModePrivate`).
+pub fn SharedBuffer.storage_mode(buf: SharedBuffer) -> u64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(2u64)
+    out.push(0.0)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_buf_info(buf.ctx.handle, buf.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out[1].to_u64()
+}
+
+/// GPU-side probe: a 1x1 fragment shader reads the first four f32 lanes of
+/// the shared buffer directly as a buffer argument (`device const float*`)
+/// and writes them to an `RGBA16F` texel; the four decoded values are
+/// returned. Fails `.BadInput` when the buffer is shorter than 16 bytes.
+pub fn SharedBuffer.gpu_probe(buf: SharedBuffer) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    if buf.bytes < 16u64 {
+        fail .BadInput
+    }
+    let out = Vec.with_capacity<f32>(4u64)
+    for _ in 0..4u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_buf_gpu_probe(buf.ctx.handle, buf.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out
+}
+
+/// Releases the shared buffer.
+pub fn SharedBuffer.release(buf: SharedBuffer) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_buf_free(buf.ctx.handle, buf.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

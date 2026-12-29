@@ -77,6 +77,7 @@ int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_l
     // RT accumulation MSL module (base + g3d_rt_accum_fs).
     id<MTLLibrary> gb_library;
     id<MTLLibrary> rtacc_library;
+    id<MTLLibrary> bufprobe_library;
     // v0.19.0: packed velocity uniform (24 floats), enabled flag and camera
     // jitter in pixels (used by every main mesh/point draw for its VP).
     float vel_params[24];
@@ -503,6 +504,77 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
 }
 @end
 @implementation G3DRateMapObj
+@end
+
+// v0.27.0: A7 memory toolbox objects.
+@interface G3DHeapAliasObj : NSObject {
+@public
+    id<MTLHeap> heap;
+    NSArray<id<MTLTexture>> *texs;
+    id<MTLTexture> depth;
+    uint32_t w;
+    uint32_t h;
+    uint32_t fmt;
+    uint32_t count;
+    uint32_t active;
+    uint64_t heap_bytes;
+    uint64_t tex_bytes;
+}
+@end
+
+@implementation G3DHeapAliasObj
+@end
+
+@interface G3DSparseObj : NSObject {
+@public
+    id<MTLTexture> tex;
+    id<MTLHeap> heap;
+    id<MTL4CommandQueue> queue;
+    uint32_t w;
+    uint32_t h;
+    uint32_t tier;
+    uint32_t heap_pages;
+    uint32_t next_slot;
+    uint32_t mapped_pages;
+    uint64_t page_bytes;
+}
+@end
+
+@implementation G3DSparseObj
+@end
+
+@interface G3DIoUploadObj : NSObject {
+@public
+    id<MTLIOCommandBuffer> cb;
+    id<MTLBuffer> buf;
+    id<MTLIOFileHandle> fh;
+    uint64_t bytes;
+}
+@end
+
+@implementation G3DIoUploadObj
+@end
+
+@interface G3DIoQueueObj : NSObject {
+@public
+    id<MTLIOCommandQueue> q;
+    uint32_t depth;
+    uint64_t next_id;
+    NSMutableDictionary<NSNumber *, G3DIoUploadObj *> *uploads;
+}
+@end
+
+@implementation G3DIoQueueObj
+@end
+
+@interface G3DBufObj : NSObject {
+@public
+    id<MTLBuffer> buf;
+    uint64_t bytes;
+}
+@end
+
+@implementation G3DBufObj
 @end
 
 @implementation G3DRtObj
@@ -2541,6 +2613,27 @@ static NSString *const kG3DRtAccumSource =
     @"    float3 outc = mix(h.rgb, c.rgb, cur_w);\n"
     @"    return float4(outc, c.a);\n"
     @"}\n";
+
+// v0.27.0: shared-buffer GPU probe fragment (reads a device float* buffer
+// directly as a buffer argument, no blit of the input).
+static NSString *const kG3DBufProbeSource =
+    @"fragment float4 g3d_buf_probe_fs(G3DPostOut in [[stage_in]],\n"
+    @"                                  device const float *d [[buffer(0)]]) {\n"
+    @"    return float4(d[0], d[1], d[2], d[3]);\n"
+    @"}\n";
+
+static id<MTLLibrary> g3d_bufprobe_library(G3DContextObj *c) {
+    if (c->bufprobe_library) return c->bufprobe_library;
+    NSError *err = nil;
+    NSString *src = [kG3DMslSource stringByAppendingString:kG3DBufProbeSource];
+    c->bufprobe_library = [c->device newLibraryWithSource:src options:nil error:&err];
+    if (!c->bufprobe_library) {
+        fprintf(stderr, "gpu3d: buffer probe MSL compile failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    return c->bufprobe_library;
+}
 
 static id<MTLLibrary> g3d_gb_library(G3DContextObj *c) {
     if (c->gb_library) return c->gb_library;
@@ -8896,4 +8989,487 @@ int64_t gpu3d_ssr_compute(uint64_t ch, uint64_t sid, uint64_t tid,
         p->gpu_ms = ms;
         return G3D_OK;
     }
+}
+
+// --- v0.27.0: A7 memory toolbox — heap aliasing, sparse, MTLIO, shared buffer -----------------
+
+int64_t gpu3d_heap_alias_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind, uint64_t count) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (w == 0 || h == 0 || count == 0u || count > 16u) return G3D_E_INPUT;
+    if (fmt_kind > 1u) return G3D_E_FORMAT;
+    if (w > G3D_MAX_DIM || h > G3D_MAX_DIM || w * h > G3D_MAX_PIXELS) return G3D_E_INPUT;
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:g3d_pixel_format((uint32_t)fmt_kind)
+                                                                                     width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        MTLSizeAndAlign sa = [c->device heapTextureSizeAndAlignWithDescriptor:td];
+        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+        hd.type = MTLHeapTypePlacement;
+        hd.size = sa.size;
+        hd.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> heap = [c->device newHeapWithDescriptor:hd];
+        if (!heap) return G3D_E_ALLOC;
+        NSMutableArray<id<MTLTexture>> *arr = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+        for (uint64_t i = 0; i < count; i++) {
+            id<MTLTexture> tx = [heap newTextureWithDescriptor:td offset:0];
+            if (!tx) return G3D_E_ALLOC;
+            [arr addObject:tx];
+        }
+        G3DHeapAliasObj *a = [[G3DHeapAliasObj alloc] init];
+        a->heap = heap;
+        a->texs = arr;
+        a->w = (uint32_t)w;
+        a->h = (uint32_t)h;
+        a->fmt = (uint32_t)fmt_kind;
+        a->count = (uint32_t)count;
+        a->active = 0u;
+        a->heap_bytes = (uint64_t)heap.size;
+        uint64_t bpp = fmt_kind == 1u ? 8u : 4u;
+        a->tex_bytes = w * h * bpp;
+        return (int64_t)g3d_obj_put(c, a);
+    }
+}
+
+int64_t gpu3d_heap_alias_info(uint64_t ch, uint64_t aid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, aid);
+    if (![o isKindOfClass:[G3DHeapAliasObj class]]) return G3D_E_HANDLE;
+    G3DHeapAliasObj *a = (G3DHeapAliasObj *)o;
+    if (!out || out_n < 4u) return G3D_E_INPUT;
+    out[0] = (float)a->heap_bytes;
+    out[1] = (float)a->tex_bytes;
+    out[2] = (float)a->count;
+    out[3] = a->active != 0u ? 1.0f : 0.0f;
+    return G3D_OK;
+}
+
+int64_t gpu3d_heap_alias_use(uint64_t ch, uint64_t aid, uint64_t index) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, aid);
+    if (![o isKindOfClass:[G3DHeapAliasObj class]]) return G3D_E_HANDLE;
+    G3DHeapAliasObj *a = (G3DHeapAliasObj *)o;
+    if (a->active != 0u) return G3D_E_FRAME;
+    if (index >= a->count) return G3D_E_INPUT;
+    if (!a->depth) {
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                     width:a->w height:a->h mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        a->depth = [c->device newTextureWithDescriptor:dd];
+        if (!a->depth) return G3D_E_ALLOC;
+    }
+    G3DTargetObj *t = [[G3DTargetObj alloc] init];
+    t->tex = a->texs[(NSUInteger)index];
+    t->depth = a->depth;
+    t->samples = 1u;
+    t->depth_readable = NO;
+    t->w = a->w;
+    t->h = a->h;
+    t->fmt_kind = a->fmt;
+    t->has_gbuffer = NO;
+    t->has_velocity = NO;
+    a->active = 1u;
+    return (int64_t)g3d_obj_put(c, t);
+}
+
+int64_t gpu3d_heap_alias_end(uint64_t ch, uint64_t aid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, aid);
+    if (![o isKindOfClass:[G3DHeapAliasObj class]]) return G3D_E_HANDLE;
+    ((G3DHeapAliasObj *)o)->active = 0u;
+    return G3D_OK;
+}
+
+int64_t gpu3d_heap_alias_free(uint64_t ch, uint64_t aid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, aid);
+    if (![o isKindOfClass:[G3DHeapAliasObj class]]) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:aid]];
+    return G3D_OK;
+}
+
+// --- sparse textures ---
+
+int64_t gpu3d_sparse_supported(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 26.0, *)) {
+        return [c->device supportsPlacementSparse] ? 1 : 0;
+    }
+    return 0;
+}
+
+int64_t gpu3d_sparse_new(uint64_t ch, uint64_t w, uint64_t h) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (w == 0 || h == 0 || (w % 64u) != 0u || (h % 64u) != 0u) return G3D_E_INPUT;
+    if (w > G3D_MAX_DIM || h > G3D_MAX_DIM) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        if (![c->device supportsPlacementSparse]) return G3D_E_FORMAT;
+        @autoreleasepool {
+            MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+            hd.type = MTLHeapTypePlacement;
+            hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize16;
+            hd.storageMode = MTLStorageModePrivate;
+            uint64_t page = (uint64_t)[c->device sparseTileSizeInBytes];
+            if (page == 0u) page = 16384u;
+            uint64_t total_pages = (w * h * 4u + page - 1u) / page;
+            uint64_t heap_pages = total_pages < 8u ? total_pages : 8u;
+            hd.size = heap_pages * page;
+            id<MTLHeap> heap = [c->device newHeapWithDescriptor:hd];
+            if (!heap) return G3D_E_FORMAT;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModePrivate;
+            td.placementSparsePageSize = MTLSparsePageSize16;
+            id<MTLTexture> tex = [c->device newTextureWithDescriptor:td];
+            if (!tex || !tex.isSparse) return G3D_E_FORMAT;
+            id<MTL4CommandQueue> q = [c->device newMTL4CommandQueue];
+            if (!q) return G3D_E_FORMAT;
+            G3DSparseObj *s = [[G3DSparseObj alloc] init];
+            s->tex = tex;
+            s->heap = heap;
+            s->queue = q;
+            s->w = (uint32_t)w;
+            s->h = (uint32_t)h;
+            s->tier = (uint32_t)tex.sparseTextureTier;
+            s->page_bytes = page;
+            s->heap_pages = (uint32_t)heap_pages;
+            s->next_slot = 0u;
+            s->mapped_pages = 0u;
+            return (int64_t)g3d_obj_put(c, s);
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_sparse_info(uint64_t ch, uint64_t sid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DSparseObj class]]) return G3D_E_HANDLE;
+    G3DSparseObj *s = (G3DSparseObj *)o;
+    if (!out || out_n < 8u) return G3D_E_INPUT;
+    uint64_t total_pages = ((uint64_t)s->w * (uint64_t)s->h * 4u + s->page_bytes - 1u) / s->page_bytes;
+    out[0] = 1.0f;
+    out[1] = (float)s->w;
+    out[2] = (float)s->h;
+    out[3] = (float)s->page_bytes;
+    out[4] = (float)total_pages;
+    out[5] = (float)s->mapped_pages;
+    out[6] = (float)s->tier;
+    out[7] = (float)s->heap_pages;
+    return G3D_OK;
+}
+
+static int64_t g3d_sparse_op(uint64_t ch, uint64_t sid, uint64_t x, uint64_t y, uint64_t w, uint64_t h, BOOL map) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DSparseObj class]]) return G3D_E_HANDLE;
+    G3DSparseObj *s = (G3DSparseObj *)o;
+    if (w == 0 || h == 0 || (x % 64u) != 0u || (y % 64u) != 0u || (w % 64u) != 0u || (h % 64u) != 0u) return G3D_E_INPUT;
+    if (x + w > s->w || y + h > s->h) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        uint64_t tx = w / 64u, ty = h / 64u;
+        uint64_t tiles = tx * ty;
+        uint32_t slot = s->next_slot;
+        if (map) {
+            if ((uint64_t)s->next_slot + tiles > (uint64_t)s->heap_pages) return G3D_E_INPUT;
+        }
+        MTL4UpdateSparseTextureMappingOperation op;
+        memset(&op, 0, sizeof(op));
+        op.mode = map ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap;
+        op.textureRegion = MTLRegionMake2D((NSUInteger)(x / 64u), (NSUInteger)(y / 64u), (NSUInteger)tx, (NSUInteger)ty);
+        op.textureLevel = 0;
+        op.textureSlice = 0;
+        op.heapOffset = map ? (NSUInteger)slot : 0;
+        [s->queue updateTextureMappings:s->tex heap:(map ? s->heap : nil) operations:&op count:1];
+        if (map) {
+            s->next_slot += (uint32_t)tiles;
+            s->mapped_pages += (uint32_t)tiles;
+        } else {
+            s->mapped_pages = s->mapped_pages >= (uint32_t)tiles ? (s->mapped_pages - (uint32_t)tiles) : 0u;
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_sparse_map(uint64_t ch, uint64_t sid, uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
+    return g3d_sparse_op(ch, sid, x, y, w, h, YES);
+}
+
+int64_t gpu3d_sparse_unmap(uint64_t ch, uint64_t sid, uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
+    return g3d_sparse_op(ch, sid, x, y, w, h, NO);
+}
+
+int64_t gpu3d_sparse_readback(uint64_t ch, uint64_t sid, uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint8_t *out, size_t cap) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DSparseObj class]]) return G3D_E_HANDLE;
+    G3DSparseObj *s = (G3DSparseObj *)o;
+    if (w == 0 || h == 0 || x + w > s->w || y + h > s->h) return G3D_E_INPUT;
+    uint64_t total = w * h * 4u;
+    if (!out || cap < total) return G3D_E_INPUT;
+    uint64_t row = w * 4u;
+    uint64_t bpr = (row + 255u) & ~255u;
+    uint64_t need = bpr * h;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [c->device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
+        if (!buf) return G3D_E_ALLOC;
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        if (!cb) return G3D_E_GPU;
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromTexture:s->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0)
+                 sourceSize:MTLSizeMake((NSUInteger)w, (NSUInteger)h, 1) toBuffer:buf destinationOffset:0
+         destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)need];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return G3D_E_READBACK;
+        const uint8_t *src = (const uint8_t *)buf.contents;
+        for (uint64_t yy = 0; yy < h; yy++) {
+            memcpy(out + yy * row, src + yy * bpr, (size_t)row);
+        }
+        return G3D_OK;
+    }
+}
+
+int64_t gpu3d_sparse_free(uint64_t ch, uint64_t sid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DSparseObj class]]) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:sid]];
+    return G3D_OK;
+}
+
+// --- MTLIOCommandQueue uploads ---
+
+int64_t gpu3d_io_queue_new(uint64_t ch, uint64_t mode, uint64_t depth) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (depth == 0u || depth > 64u) return G3D_E_INPUT;
+    if (@available(macOS 13.0, *)) {
+        @autoreleasepool {
+            MTLIOCommandQueueDescriptor *qd = [[MTLIOCommandQueueDescriptor alloc] init];
+            qd.type = mode == 1u ? MTLIOCommandQueueTypeSerial : MTLIOCommandQueueTypeConcurrent;
+            qd.priority = MTLIOPriorityNormal;
+            qd.maxCommandBufferCount = (NSUInteger)depth;
+            NSError *err = nil;
+            id<MTLIOCommandQueue> q = [c->device newIOCommandQueueWithDescriptor:qd error:&err];
+            if (!q) return G3D_E_FORMAT;
+            G3DIoQueueObj *io = [[G3DIoQueueObj alloc] init];
+            io->q = q;
+            io->depth = (uint32_t)depth;
+            io->next_id = 1u;
+            io->uploads = [NSMutableDictionary dictionary];
+            return (int64_t)g3d_obj_put(c, io);
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_io_load_file(uint64_t ch, uint64_t qid, const uint8_t *path, size_t path_len, uint64_t bytes) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, qid);
+    if (![o isKindOfClass:[G3DIoQueueObj class]]) return G3D_E_HANDLE;
+    G3DIoQueueObj *io = (G3DIoQueueObj *)o;
+    if (!path || path_len == 0u || bytes == 0u) return G3D_E_INPUT;
+    if (@available(macOS 13.0, *)) {
+        @autoreleasepool {
+            NSString *p = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
+            if (!p) return G3D_E_INPUT;
+            NSURL *url = [NSURL fileURLWithPath:p];
+            NSError *err = nil;
+            id<MTLIOFileHandle> fh = [c->device newIOFileHandleWithURL:url error:&err];
+            if (!fh) return G3D_E_INPUT;
+            id<MTLBuffer> buf = [c->device newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModeShared];
+            if (!buf) return G3D_E_ALLOC;
+            id<MTLIOCommandBuffer> cb = [io->q commandBuffer];
+            if (!cb) return G3D_E_GPU;
+            [cb loadBuffer:buf offset:0 size:(NSUInteger)bytes sourceHandle:fh sourceHandleOffset:0];
+            [cb commit];
+            G3DIoUploadObj *up = [[G3DIoUploadObj alloc] init];
+            up->cb = cb;
+            up->buf = buf;
+            up->fh = fh;
+            up->bytes = bytes;
+            uint64_t uid = io->next_id++;
+            io->uploads[[NSNumber numberWithUnsignedLongLong:uid]] = up;
+            return (int64_t)uid;
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+static G3DIoUploadObj *g3d_io_upload(G3DContextObj *c, uint64_t qid, uint64_t uid) {
+    id o = g3d_obj_get(c, qid);
+    if (![o isKindOfClass:[G3DIoQueueObj class]]) return nil;
+    G3DIoQueueObj *io = (G3DIoQueueObj *)o;
+    return io->uploads[[NSNumber numberWithUnsignedLongLong:uid]];
+}
+
+int64_t gpu3d_io_poll(uint64_t ch, uint64_t qid, uint64_t uid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DIoUploadObj *up = g3d_io_upload(c, qid, uid);
+    if (!up) return G3D_E_HANDLE;
+    MTLIOStatus st = up->cb.status;
+    if (st == MTLIOStatusComplete) return 1;
+    if (st == MTLIOStatusError) return 2;
+    if (st == MTLIOStatusCancelled) return 3;
+    return 0;
+}
+
+int64_t gpu3d_io_upload_read(uint64_t ch, uint64_t qid, uint64_t uid, uint8_t *out, size_t cap) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DIoUploadObj *up = g3d_io_upload(c, qid, uid);
+    if (!up) return G3D_E_HANDLE;
+    if (!out || cap < up->bytes) return G3D_E_INPUT;
+    if (up->cb.status != MTLIOStatusComplete) return G3D_E_FRAME;
+    memcpy(out, up->buf.contents, (size_t)up->bytes);
+    return G3D_OK;
+}
+
+int64_t gpu3d_io_upload_free(uint64_t ch, uint64_t qid, uint64_t uid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, qid);
+    if (![o isKindOfClass:[G3DIoQueueObj class]]) return G3D_E_HANDLE;
+    G3DIoQueueObj *io = (G3DIoQueueObj *)o;
+    NSNumber *k = [NSNumber numberWithUnsignedLongLong:uid];
+    if (!io->uploads[k]) return G3D_E_HANDLE;
+    [io->uploads removeObjectForKey:k];
+    return G3D_OK;
+}
+
+int64_t gpu3d_io_queue_free(uint64_t ch, uint64_t qid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, qid);
+    if (![o isKindOfClass:[G3DIoQueueObj class]]) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:qid]];
+    return G3D_OK;
+}
+
+// --- shared-memory dynamic buffer ---
+
+int64_t gpu3d_buf_new_shared(uint64_t ch, uint64_t bytes) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (bytes == 0u) return G3D_E_INPUT;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [c->device newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModeShared];
+        if (!buf) return G3D_E_ALLOC;
+        G3DBufObj *b = [[G3DBufObj alloc] init];
+        b->buf = buf;
+        b->bytes = bytes;
+        return (int64_t)g3d_obj_put(c, b);
+    }
+}
+
+int64_t gpu3d_buf_write(uint64_t ch, uint64_t bid, uint64_t offset, const uint8_t *data, size_t n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, bid);
+    if (![o isKindOfClass:[G3DBufObj class]]) return G3D_E_HANDLE;
+    G3DBufObj *b = (G3DBufObj *)o;
+    if (!data || offset > b->bytes || n > b->bytes - offset) return G3D_E_INPUT;
+    memcpy((uint8_t *)b->buf.contents + offset, data, n);
+    return G3D_OK;
+}
+
+int64_t gpu3d_buf_read(uint64_t ch, uint64_t bid, uint8_t *out, size_t cap) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, bid);
+    if (![o isKindOfClass:[G3DBufObj class]]) return G3D_E_HANDLE;
+    G3DBufObj *b = (G3DBufObj *)o;
+    if (!out || cap < b->bytes) return G3D_E_INPUT;
+    memcpy(out, b->buf.contents, (size_t)b->bytes);
+    return G3D_OK;
+}
+
+int64_t gpu3d_buf_info(uint64_t ch, uint64_t bid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, bid);
+    if (![o isKindOfClass:[G3DBufObj class]]) return G3D_E_HANDLE;
+    G3DBufObj *b = (G3DBufObj *)o;
+    if (!out || out_n < 2u) return G3D_E_INPUT;
+    out[0] = (float)b->bytes;
+    out[1] = 0.0f; // MTLStorageModeShared
+    return G3D_OK;
+}
+
+int64_t gpu3d_buf_gpu_probe(uint64_t ch, uint64_t bid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, bid);
+    if (![o isKindOfClass:[G3DBufObj class]]) return G3D_E_HANDLE;
+    G3DBufObj *b = (G3DBufObj *)o;
+    if (!out || out_n < 4u || b->bytes < 16u) return G3D_E_INPUT;
+    @autoreleasepool {
+        id<MTLRenderPipelineState> pso = c->pipelines[@"bufprobe"];
+        if (!pso) {
+            id<MTLLibrary> lib = g3d_bufprobe_library(c);
+            if (!lib) return G3D_E_SHADER;
+            MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+            pd.vertexFunction = [lib newFunctionWithName:@"g3d_post_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"g3d_buf_probe_fs"];
+            if (!pd.vertexFunction || !pd.fragmentFunction) return G3D_E_PIPELINE;
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            pso = g3d_finish_pso(c, @"bufprobe", pd);
+            if (!pso) return G3D_E_PIPELINE;
+        }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [c->device newTextureWithDescriptor:td];
+        if (!tex) return G3D_E_ALLOC;
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
+        if (!cb) return G3D_E_GPU;
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = tex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentBuffer:b->buf offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        id<MTLBuffer> rb = [c->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rb destinationOffset:0
+         destinationBytesPerRow:256 destinationBytesPerImage:256];
+        [bl endEncoding];
+        double ms = 0.0;
+        int64_t fin = g3d_cb_finish(c, cb, "buffer probe", &ms);
+        if (fin != G3D_OK) return fin;
+        const uint16_t *hp = (const uint16_t *)rb.contents;
+        for (int i = 0; i < 4; i++) out[i] = (float)(*(const __fp16 *)&hp[i]);
+        return G3D_OK;
+    }
+}
+
+int64_t gpu3d_buf_free(uint64_t ch, uint64_t bid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, bid);
+    if (![o isKindOfClass:[G3DBufObj class]]) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:bid]];
+    return G3D_OK;
 }

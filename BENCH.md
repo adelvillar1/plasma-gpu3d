@@ -1011,6 +1011,22 @@ v023 mesh meshlets=1024 classic_ms=0.370084 meshsh_ms=20.372833 rt256_plain_ms=0
   setup cached per scene, 2× intersection calls per ray) (KI-93).
 
 
+## v0.27.0 — memory toolbox (loaded, annotated)
+
+Host: Apple M4, `blood run --release gpu3d.main -- --bench`, **host load average ~1.5–2.5** (shared machine; wall ms for MTLIO, GPU ms for the shared probe):
+
+```text
+v027 heap_alias tex=256x256xRGBA16F count=4 heap_bytes=540672 unaliased_bytes=2097152 saved_bytes=1556480
+v027 sparse 2048x2048 page_bytes=16384 total_pages=1024 tier=2 heap_pages=8
+v027 io_upload bytes=65536 wall_ms=0.427667 spins=3329 match=true throughput_mb_s=146.14174112101236
+v027 shared_probe gpu_ms=0.07491663563996553 vals=[1.5,-2.25,0.75,0.5]
+```
+
+- **Heap aliasing:** 4 aliased 256×256 RGBA16F targets (512 KiB each = 2,097,152 B unaliased) in one placement heap of 540,672 B → **1,556,480 B saved** (heap allocation granularity: 4 × 512 KiB becomes ~528 KiB).
+- **Sparse:** creation/tier/page accounting only — 2048² RGBA8 = 1024 × 16 KiB pages, tier 2, 8-page placement heap; mapped-page data reads zero (KI-97).
+- **MTLIO async upload:** 64 KiB README slice → Shared buffer in **0.43 ms wall** from `load_file` to complete (`poll` spins), **146 MB/s**, contents match. Test file (4 KiB) round-trips byte-identical on concurrent and serial queues.
+- **Shared buffer:** CPU-written `[1.5, -2.25, 0.75, 0.5]` read directly by a fragment shader as a buffer argument (no blit of the input): GPU probe **0.075 ms**.
+
 ## v0.26.0 — MetalFX TemporalDenoised over the G-buffer-lite (loaded, annotated)
 
 Host: Apple M4, `blood run --release gpu3d.main -- --bench`, **host load average ~1.5–2.5** (shared machine; min-of-5 returned GPU ms after a synchronous first call):

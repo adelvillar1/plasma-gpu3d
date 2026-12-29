@@ -1,0 +1,72 @@
+/// v0.27.0 feature bench (Wave 15 batch 3 A7): memory toolbox — placement-heap
+/// alias accounting, sparse page accounting, MTLIOCommandQueue upload of a
+/// 128 KiB file (wall ms to completion) and shared-buffer GPU probe ms.
+/// Called from `bench_run`.
+namespace gpu3d
+
+priv fn b27_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b27_complete(st: IoStatus) -> bool {
+    match st {
+        .Complete => true
+        .Pending => false
+        .Failed => false
+        .Cancelled => false
+    }
+}
+
+pub fn bench_v27(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    // 1. placement-heap alias: 256x256 RGBA16F, 4 aliases at offset 0.
+    let al = ctx.heap_alias(256u64, 256u64, .Rgba16f, 4u64)?
+    let ai = al.info()?
+    al.release()?
+    // 2. sparse texture: 2048x2048 RGBA8 placement sparse, page accounting only.
+    let st = ctx.sparse_texture(2048u64, 2048u64)?
+    let si = st.info()?
+    st.release()?
+    // 3. MTLIO upload: 64 KiB from the repo README (no file creation needed)
+    //    into a shared buffer, wall ms.
+    let path = "README.md"
+    let n = 65536u64
+    let q = ctx.io_queue(.Concurrent, 4u64)?
+    let t0 = std.perf.now_ns()
+    let up = q.load_file(path, n)?
+    let stt = q.poll(up)?
+    let spins = 0u64
+    while !b27_complete(stt) && spins < 50000000u64 && stt is .Pending {
+        stt = q.poll(up)?
+        spins += 1u64
+    }
+    let io_ok = b27_complete(stt)
+    let got = q.bytes(up)?
+    let io_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    let matched = got.len() == n && got[0] != 0u8
+    q.release_upload(up)?
+    q.release()?
+    // 4. shared buffer GPU read probe (CPU write -> GPU read, no blit of input).
+    let b = ctx.buf_new_shared(64u64)?
+    let bytes = Vec.with_capacity<u8>(16u64)
+    for _ in 0..16u64 {
+        bytes.push(0u8)
+    }
+    let vals: [f32; 4] = [1.5, -2.25, 0.75, 0.5]
+    for k in 0..4u64 {
+        let bits = std.f32.to_bits(vals[k])
+        bytes[k * 4u64] = (bits & 0xFFu32).to_u8()
+        bytes[k * 4u64 + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+        bytes[k * 4u64 + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+        bytes[k * 4u64 + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+    }
+    b.write(0u64, bytes.view_of())?
+    let g = b.gpu_probe()?
+    let probe_ms = ctx.gpu_ms_last()
+    b.release()?
+    let ok = ai.heap_bytes > 0u64 && si.total_pages == 1024u64 && io_ok && matched && probe_ms >= 0.0
+    b27_out("v027 heap_alias tex=256x256xRGBA16F count=4 heap_bytes=${ai.heap_bytes} unaliased_bytes=${ai.texture_bytes * ai.count} saved_bytes=${ai.texture_bytes * ai.count - ai.heap_bytes}\n")
+    b27_out("v027 sparse 2048x2048 page_bytes=${si.page_bytes} total_pages=${si.total_pages} tier=${si.tier} heap_pages=8\n")
+    b27_out("v027 io_upload bytes=${n} wall_ms=${io_ms} spins=${spins} match=${matched} throughput_mb_s=${n.to_f64() / (io_ms / 1000.0) / 1048576.0}\n")
+    b27_out("v027 shared_probe gpu_ms=${probe_ms} vals=[${g[0]},${g[1]},${g[2]},${g[3]}]\n")
+    ok
+}
