@@ -453,6 +453,7 @@ pub fn mesh_uniform_floats(
         + (if aerial_sky { 8192u64 } else { 0u64 })
         + (if mat.pane_sheen { 16384u64 } else { 0u64 })
         + (if mat.planar_reflect { 32768u64 } else { 0u64 })
+        + (if mat.bindless_textures { 65536u64 } else { 0u64 })
     // v0.16.0 extra-flag bits: 1024 = mesh samples the bound probe atlas
     // (`MeshOpts.probes`), 4096 = alpha-test discard reads ORM alpha
     // (`MeshOpts.alpha_from_orm`), 8192 = aerial in-scatter samples the sky
@@ -650,9 +651,15 @@ pub fn mesh_uniform_floats(
     }
     // v0.16.0 probe-atlas tail (floats 168..192): stamped by the Metal bridge
     // from the context probe state; the packer writes zeros so an unbound
-    // probe atlas leaves the v0.15 path exact.
-    for _ in 0..24u64 {
-        out.push(0.0)
+    // probe atlas leaves the v0.15 path exact. v0.22.0: lane 184
+    // (probe_pad1.x) carries the bindless albedo slot when bindless_textures
+    // is on (0 otherwise, so defaults stay byte-identical).
+    for i in 0..24u64 {
+        if i == 16u64 && mat.bindless_textures {
+            out.push(mat.bindless_slot.to_f32())
+        } else {
+            out.push(0.0)
+        }
     }
     out
 }

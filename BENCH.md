@@ -959,3 +959,26 @@ v021 metalfx src=640x440 dst=1280x880 spatial_ms=0.24975 temporal_ms=0.29175 spa
 - Memory: inputs are the existing scene targets; the output `metalfx_target` is
   1280×880 RGBA8 sRGB ≈ 4.3 MiB (+ 4.3 MiB private Depth32Float, unused by the
   scalers — allocation kept uniform with other targets).
+
+## v0.22.0 — bindless table + 512² RT material slices (loaded, annotated)
+
+Host: Apple M4, `blood run --release gpu3d.main -- --bench`, **host load
+average 3.18 / 3.03 / 3.23** (shared machine, min-of-5 after 2 warmups):
+
+```text
+v022 bindless 256_draws_ms fixed=5.59625 bindless=6.177125 rt256_ms=0.06287498772144318 rt512_ms=0.07850001752376556 rays=70400 hits=66440 rays_per_ms_256=1119682.1272060536 rays_per_ms_512=896815.0864257665 mat_bytes_256=262144 mat_bytes_512=1048576 gate_ok=true
+```
+
+- **Bindless albedo vs fixed albedo (256 draws of one lit textured quad into
+  640×440, one frame):** fixed 5.60 ms, bindless 6.18 ms wall — the bindless
+  path does not remove enough fixed-slot binds to win here (albedo is 1 of 12
+  texture bindings; argument-buffer + two buffer binds cost more than the one
+  skipped `setFragmentTexture` at this scale). Reported as measured; no speed
+  win claimed (KI-90).
+- **RT material slices, 320×220 Shade pass (70,400 rays):** 256² 0.063 ms
+  (**1.12 M rays/ms**, 262,144 B material array) vs 512² 0.079 ms (**0.90 M
+  rays/ms**, 1,048,576 B argument-buffer table) — 512² costs ~25% more time
+  per ray for 4× the slice resolution (KI-91).
+- **View pool:** `MTLTextureViewPool` + view slot → `MTLResourceID` verified on
+  this M4 (Metal 4 family, macOS 27.2.1); no classic-draw cost (not used by
+  draws yet — hookup lands with the MTL4 encoder work A8).

@@ -391,6 +391,32 @@ pub fn GpuContext.rt_scene(ctx: GpuContext, parts: [RtPart]) -> RtScene needs { 
     }
 }
 
+/// Material-slice options for `rt_scene_hits_opts` (v0.22.0).
+@derive(Copy, Eq, Show)
+pub struct RtMaterialOpts {
+    /// Slice resolution: `256` (default, texture2d_array path) or `512`
+    /// (argument-buffer bindless table of 512×512 textures).
+    pub slice_px: u64
+    /// Maximum textured parts (material slices) — default 64.
+    pub max_slices: u64
+    /// Budget cap in bytes for the material slices — default 16 MiB
+    /// (`256²` × 64 slices); `hi_res()` uses 64 MiB (`512²` × 64 slices).
+    /// Hard ceiling 256 MiB.
+    pub max_bytes: u64
+}
+
+/// Default material options: 256² slices, 64-slice cap, 16 MiB budget — the
+/// exact v0.18.0 material-array behaviour (`rt_scene_hits`).
+pub fn RtMaterialOpts.default() -> RtMaterialOpts {
+    RtMaterialOpts { slice_px: 256u64, max_slices: 64u64, max_bytes: 16u64 * 1024u64 * 1024u64 }
+}
+
+/// 512² material slices (v0.22.0): 512 px resolution, 64-slice cap, 64 MiB
+/// budget (64 × 512² × 4 B), the argument-buffer bindless path.
+pub fn RtMaterialOpts.hi_res() -> RtMaterialOpts {
+    RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+}
+
 /// Builds an `RtScene` **with ray-hit material data** (v0.18.0): the same
 /// identity-model multi-geometry BLAS as `rt_scene`, plus per-part hit data —
 /// a flat pos+normal+uv vertex copy, the flat index copy, a per-geometry record
@@ -406,7 +432,27 @@ pub fn GpuContext.rt_scene(ctx: GpuContext, parts: [RtPart]) -> RtScene needs { 
 /// Memory: `material_bytes` = slices × 262,144 B (≤ 16 MiB at 64 slices);
 /// `hit_bytes` ≈ `vertex_count × 32 + index_count × 4 + parts × 48`.
 pub fn GpuContext.rt_scene_hits(ctx: GpuContext, parts: [RtPart]) -> RtScene needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt_scene_hits_opts(ctx, parts, RtMaterialOpts.default())?
+}
+
+/// `rt_scene_hits` with material-slice options (v0.22.0): `opts.slice_px` 256
+/// keeps the original texture2d_array path (byte-identical); 512 builds one
+/// 512×512 RGBA8 sRGB texture per slice in a tier-2 argument buffer and traces
+/// with the bindless RT shader variant. Budget: `textured × slice_px² × 4 ≤
+/// opts.max_bytes` and `textured ≤ opts.max_slices` (`.BadInput` otherwise);
+/// `slice_px` must be 256 or 512, `max_bytes ≤ 256 MiB`. `RtScene.material_bytes`
+/// reports the allocated slice bytes.
+pub fn GpuContext.rt_scene_hits_opts(ctx: GpuContext, parts: [RtPart], opts: RtMaterialOpts) -> RtScene needs { gpu3d.GpuMetal } fails { GpuError } {
     if parts.len() == 0u64 || parts.len() > 4096u64 {
+        fail .BadInput
+    }
+    if opts.slice_px != 256u64 && opts.slice_px != 512u64 {
+        fail .BadInput
+    }
+    if opts.max_slices == 0u64 || opts.max_slices > 4096u64 {
+        fail .BadInput
+    }
+    if opts.max_bytes > 256u64 * 1024u64 * 1024u64 {
         fail .BadInput
     }
     let ident = geom.Mat4.identity()
@@ -442,7 +488,11 @@ pub fn GpuContext.rt_scene_hits(ctx: GpuContext, parts: [RtPart]) -> RtScene nee
         }
         ids.push(p.mesh.id)
     }
-    if textured > RT_MATERIAL_MAX_SLICES {
+    if textured > opts.max_slices {
+        fail .BadInput
+    }
+    let mat_need = textured * opts.slice_px * opts.slice_px * 4u64
+    if mat_need > opts.max_bytes {
         fail .BadInput
     }
     if !ctx.rt_supports() {
@@ -452,7 +502,11 @@ pub fn GpuContext.rt_scene_hits(ctx: GpuContext, parts: [RtPart]) -> RtScene nee
         fail .UnsupportedFormat
     }
     let recs = rt_material_records(parts)
-    let rc = GpuMetal.gpu3d_rt_scene_new_hits(ctx.handle, ids.view_of(), recs.view_of(), tex_ids.view_of())
+    let mopts = Vec.with_capacity<u64>(3u64)
+    mopts.push(opts.slice_px)
+    mopts.push(opts.max_slices)
+    mopts.push(opts.max_bytes)
+    let rc = GpuMetal.gpu3d_rt_scene_new_hits_opts(ctx.handle, ids.view_of(), recs.view_of(), tex_ids.view_of(), mopts.view_of())
     if rc < 0i64 {
         fail map_error(rc)
     }

@@ -187,3 +187,111 @@ pub fn bench_v21(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal 
     b20_out("v021 metalfx src=${sw}x${sh} dst=${dw}x${dh} spatial_ms=${sp_ms} temporal_ms=${tp_ms} spatial_supported=${ok_sp} temporal_supported=${ok_tp} gate_ok=${ok}\n")
     ok
 }
+
+/// v0.22.0: tier-2 bindless albedo vs fixed-slot albedo encode cost (256 draws
+/// of the same lit quad into 640×440, min-of-5 wall ms) and RT trace cost with
+/// 256² vs 512² material slices (320×220, min-of-5 wall ms + rays/ms).
+pub fn bench_v22(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let w = 640u64
+    let h = 440u64
+    let rt = ctx.target(w, h)?
+    let quad = b20_quad(ctx)?
+    let tex = b20_tex(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let fixed_o = MeshOpts.default()
+    fixed_o.albedo = .Some(tex)
+    fixed_o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    fixed_o.sun_color = [1.0, 1.0, 1.0]
+    fixed_o.ambient = [0.0, 0.0, 0.0]
+    ctx.bindless_init(8u64)?
+    ctx.bindless_set_texture(2u64, tex, .Clamp)?
+    let bl_o = MeshOpts.default()
+    bl_o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    bl_o.sun_color = [1.0, 1.0, 1.0]
+    bl_o.ambient = [0.0, 0.0, 0.0]
+    bl_o.bindless_textures = true
+    bl_o.bindless_slot = 2u64
+    // warm pipeline builds
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(quad, cam, fixed_o)?
+    rt.end_frame()?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(quad, cam, bl_o)?
+    rt.end_frame()?
+    let fixed_min = 1.0e9
+    let bl_min = 1.0e9
+    let i = 0u64
+    while i < 7u64 {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k = 0u64
+        while k < 256u64 {
+            rt.draw_mesh(quad, cam, fixed_o)?
+            k += 1u64
+        }
+        rt.end_frame()?
+        let fms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        let t1 = std.perf.now_ns()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k2 = 0u64
+        while k2 < 256u64 {
+            rt.draw_mesh(quad, cam, bl_o)?
+            k2 += 1u64
+        }
+        rt.end_frame()?
+        let bms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+        if i >= 2u64 {
+            if fms < fixed_min { fixed_min = fms }
+            if bms < bl_min { bl_min = bms }
+        }
+        i += 1u64
+    }
+    // RT 256² vs 512² material slices
+    let rt_ok = ctx.rt_supports()
+    let r256_ms = 1.0e9
+    let r512_ms = 1.0e9
+    let mb256 = 0u64
+    let mb512 = 0u64
+    let rays = 0u64
+    let hits = 0u64
+    if rt_ok {
+        let out = ctx.target(320u64, 220u64)?
+        let parts = Vec.with_capacity<RtPart>(1u64)
+        parts.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+        let rig = MeshOpts.default()
+        rig.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        rig.sun_color = [1.0, 1.0, 1.0]
+        rig.ambient = [0.0, 0.0, 0.0]
+        let to = RtTraceOpts.default()
+        to.rig = rig
+        to.max_distance_m = 50.0
+        let s256 = ctx.rt_scene_hits(parts.view_of())?
+        mb256 = s256.material_bytes
+        let s512 = ctx.rt_scene_hits_opts(parts.view_of(), RtMaterialOpts.hi_res())?
+        mb512 = s512.material_bytes
+        let j = 0u64
+        while j < 7u64 {
+            let st = ctx.rt_trace(out, cam, s256, to)?
+            rays = st.rays
+            hits = st.hits
+            let m = st.ms
+            if j >= 2u64 && m < r256_ms { r256_ms = m }
+            let st2 = ctx.rt_trace(out, cam, s512, to)?
+            let m2 = st2.ms
+            if j >= 2u64 && m2 < r512_ms { r512_ms = m2 }
+            j += 1u64
+        }
+        s256.release(ctx)?
+        s512.release(ctx)?
+        out.release()?
+    }
+    let rays_per_ms_256 = if r256_ms > 0.0 { rays.to_f64() / r256_ms } else { 0.0 }
+    let rays_per_ms_512 = if r512_ms > 0.0 { rays.to_f64() / r512_ms } else { 0.0 }
+    let ok = fixed_min < 1.0e8 && bl_min < 1.0e8 && (!rt_ok || (r256_ms < 1.0e8 && r512_ms < 1.0e8 && mb512 > mb256))
+    b20_out("v022 bindless 256_draws_ms fixed=${fixed_min} bindless=${bl_min} rt256_ms=${r256_ms} rt512_ms=${r512_ms} rays=${rays} hits=${hits} rays_per_ms_256=${rays_per_ms_256} rays_per_ms_512=${rays_per_ms_512} mat_bytes_256=${mb256} mat_bytes_512=${mb512} gate_ok=${ok}\n")
+    ctx.bindless_clear()?
+    rt.release()?
+    tex.release(ctx)?
+    quad.release(ctx)?
+    ok
+}

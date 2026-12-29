@@ -1,0 +1,134 @@
+/// Tier-2 argument-buffer bindless texture/sampler table, MTLTextureViewPool
+/// wrapper and 512² RT material slices for gpu3d (v0.22.0, Wave 15 A3).
+///
+/// - **Bindless table** (`bindless_init` / `bindless_set_texture` /
+///   `bindless_clear`): a per-context tier-2 argument-buffer table of up to
+///   `BINDLESS_MAX_TEXTURES` (64) `texture2d<float>` + `sampler` slots. Draw a
+///   mesh with `MeshOpts.bindless_textures = true` and
+///   `MeshOpts.bindless_slot = slot` to sample the albedo from the table
+///   (`g3d_mesh_bindless_fs`, separate MSL module) instead of the fixed
+///   texture(0) slot. Opt-in: `MeshOpts.default()` stays on the byte-identical
+///   fixed-slot path. Capacity is 1–64, requires Metal argument-buffer tier 2
+///   (M1+); unbound slots sample the 1×1 white texture. The context retains
+///   bound textures until replaced/cleared.
+/// - **MTLTextureViewPool** (`view_pool_init` / `view_pool_set` /
+///   `view_pool_info`): macOS 26+ / Metal 4 family wrapper; `view_pool_set`
+///   returns the opaque `MTLResourceID` (as u64) for a texture view slot, to be
+///   fed to MTL4 argument tables by the MTL4 encoder work (A8). Gated:
+///   `.UnsupportedFormat` when the device lacks `MTLGPUFamilyMetal4`.
+/// - **512² RT material slices**: `RtMaterialOpts` + `rt_scene_hits_opts` /
+///   `process_rt_trace`; see `src/rt.blood`.
+namespace gpu3d
+
+/// Maximum bindless table capacity (matches the 64-entry argument-buffer
+/// arrays `G3DBindlessTex` / `G3DBindlessSamp` and `G3DRtMatTable`).
+pub const BINDLESS_MAX_TEXTURES: u64 = 64
+
+/// Bindless table capacity of `ctx` (`0` = not initialized).
+pub fn GpuContext.bindless_capacity(ctx: GpuContext) -> u64 needs { gpu3d.GpuMetal } {
+    let rc = GpuMetal.gpu3d_ctx_bindless_capacity(ctx.handle)
+    if rc <= 0i64 {
+        return 0u64
+    }
+    rc.to_u64()
+}
+
+/// Initializes (or re-initializes) the tier-2 argument-buffer bindless table
+/// with `capacity` slots (1–64). Every slot starts bound to the 1×1 white
+/// texture with the clamp sampler. Fails `.BadInput` for capacity 0 or > 64,
+/// `.UnsupportedFormat` when the device is below argument-buffer tier 2,
+/// `.GpuFailure` if encoder/library creation fails.
+pub fn GpuContext.bindless_init(ctx: GpuContext, capacity: u64) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if capacity == 0u64 || capacity > BINDLESS_MAX_TEXTURES {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_ctx_bindless_init(ctx.handle, capacity)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Binds `tex` and `sampler` at `slot` of the bindless table (`sampler` is
+/// `SamplerKind`: `Clamp`, `Repeat` or `Nearest`). Requires an initialized
+/// table; `slot < capacity`. The context retains `tex` until the slot is
+/// replaced, cleared or the context drops. Fails `.BadInput` for an
+/// uninitialized table or out-of-range slot, `.BadHandle` for a stale texture.
+pub fn GpuContext.bindless_set_texture(
+    ctx: GpuContext,
+    slot: u64,
+    tex: Texture,
+    sampler: SamplerKind,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if slot >= BINDLESS_MAX_TEXTURES {
+        fail .BadInput
+    }
+    let kind: u64 = match sampler {
+        .Clamp => 0u64
+        .Repeat => 1u64
+        .Nearest => 2u64
+    }
+    let rc = GpuMetal.gpu3d_ctx_bindless_set(ctx.handle, slot, tex.id, kind)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Resets every bindless slot to the white texture + clamp sampler (capacity
+/// unchanged). The next bindless draw re-registers resources.
+pub fn GpuContext.bindless_clear(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ctx_bindless_clear(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Snapshot of the context's `MTLTextureViewPool` (v0.22.0).
+@derive(Copy, Eq, Show)
+pub struct ViewPoolInfo {
+    /// True when a pool exists (Metal 4 family + `view_pool_init`).
+    pub supported: bool
+    /// Number of texture view slots (`0` when no pool).
+    pub capacity: u64
+}
+
+/// Creates a `MTLTextureViewPool` with `capacity` texture views (1–4096) on
+/// macOS 26+ devices with `MTLGPUFamilyMetal4` (gate; `.UnsupportedFormat`
+/// otherwise). Fails `.BadInput` for capacity 0 or > 4096. The pool is the
+/// MTL4 bindless path — A8 will feed these `MTLResourceID`s into MTL4
+/// argument tables; classic draws do not use it.
+pub fn GpuContext.view_pool_init(ctx: GpuContext, capacity: u64) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if capacity == 0u64 || capacity > 4096u64 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_ctx_view_pool_init(ctx.handle, capacity)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Places a texture view of `tex` at `index` in the view pool and returns its
+/// opaque `MTLResourceID` (as u64; pass it to MTL4 argument tables). Fails
+/// `.UnsupportedFormat` without a pool, `.BadInput` for an out-of-range index,
+/// `.BadHandle` for a stale texture.
+pub fn GpuContext.view_pool_set(ctx: GpuContext, index: u64, tex: Texture) -> u64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    if index >= 4096u64 {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_ctx_view_pool_set(ctx.handle, index, tex.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    rc.to_u64()
+}
+
+/// Reports whether a texture view pool exists and its capacity.
+pub fn GpuContext.view_pool_info(ctx: GpuContext) -> ViewPoolInfo needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(2u64)
+    out.push(0.0)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_ctx_view_pool_info(ctx.handle, mut out)
+    if rc < 0i64 {
+        return ViewPoolInfo { supported: false, capacity: 0u64 }
+    }
+    ViewPoolInfo { supported: out[0] > 0.5, capacity: out[1].to_u64() }
+}

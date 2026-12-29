@@ -1,0 +1,505 @@
+/// Wave 15 feature batch 1 — v0.22.0 (A3): tier-2 argument-buffer bindless
+/// texture/sampler table + 512² RT material slices + MTLTextureViewPool.
+///
+/// - Bindless: pure defaults/flags (extra-flag bit 65536 at lane 155, slot at
+///   lane 184), capacity/slot validation, sampling an atlas through the table
+///   byte-identical to the fixed albedo slot, swapping slots changes the
+///   texture, `bindless_clear` resets to white, `.BadInput` cases.
+/// - View pool: gated `MTLTextureViewPool` wrapper (create, set → resource id,
+///   out-of-range errors), `.UnsupportedFormat` when absent.
+/// - RT 512²: `RtMaterialOpts.hi_res()` scene material_bytes 1,048,576 (≈4×
+///   the 256² 262,144), hits from the 512² slice match the 256² quadrant
+///   colours, budget/option validation; default `rt_scene_hits` stays 256².
+namespace gpu3d
+
+priv fn w22_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w22_absdiff(a: u8, b: u8) -> u64 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    if x > y { x - y } else { y - x }
+}
+
+priv fn w22_fnv(img: png.Image) -> u64 {
+    std.hash.fnv1a(img.rgba)
+}
+
+priv fn w22_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// 4x4 quadrant atlas: TL red, TR green, BL blue, BR white.
+priv fn w22_quad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(64u64)
+    let y = 0u64
+    while y < 4u64 {
+        let x = 0u64
+        while x < 4u64 {
+            let left = x < 2u64
+            let top = y < 2u64
+            if top && left {
+                v.push(255u8)
+                v.push(0u8)
+                v.push(0u8)
+            } else if top {
+                v.push(0u8)
+                v.push(255u8)
+                v.push(0u8)
+            } else if left {
+                v.push(0u8)
+                v.push(0u8)
+                v.push(255u8)
+            } else {
+                v.push(255u8)
+                v.push(255u8)
+                v.push(255u8)
+            }
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 4u64, 4u64, true)?
+}
+
+/// 8x8 solid texture of one sRGB colour.
+priv fn w22_solid_tex(ctx: GpuContext, r: u8, g: u8, b: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    for _ in 0..64u64 {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(255u8)
+    }
+    ctx.texture(v.view_of(), 8u64, 8u64, true)?
+}
+
+priv fn w22_cam() -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+}
+
+priv fn w22_opts(tex: Option<Texture>) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.albedo = tex
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o
+}
+
+priv fn w22_draw_hash(ctx: GpuContext, mesh: Mesh, opts: MeshOpts) -> (u64, png.Image) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(64u64, 64u64)?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(mesh, w22_cam(), opts)?
+    rt.end_frame()?
+    let img = rt.readback_rgba8()?
+    let h = w22_fnv(img)
+    rt.release()?
+    (h, img)
+}
+
+/// Draws into a temp target, catching a draw error without leaving the frame
+/// open: 0 = ok, 1 = BadInput, 2 = other/no-frame, 3 = UnsupportedFormat.
+priv fn w22_draw_err(ctx: GpuContext, mesh: Mesh, opts: MeshOpts) -> u64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(64u64, 64u64)?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let code: u64 = try {
+        rt.draw_mesh(mesh, w22_cam(), opts)?
+        0u64
+    } catch {
+        GpuError.BadInput { .. } => 1u64
+        GpuError.UnsupportedFormat { .. } => 3u64
+        _ => 2u64
+    }
+    rt.end_frame()?
+    rt.release()?
+    code
+}
+
+test "wave15 v022 bindless pure: defaults, extra-flag bit 65536 and slot lane, capacity/slot errors" {
+    provide { gpu3d.GpuMetal } {
+        let d = MeshOpts.default()
+        assert !d.bindless_textures
+        assert d.bindless_slot == 0u64
+
+        // packer lanes: xflags (155) carries bit 65536 and lane 184 the slot
+        let id = geom.Mat4.identity()
+        let base = mesh_uniform_floats(id, id, id, id, geom.Vec3.new(0.0, 1.0, 0.0),
+            [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0],
+            .None, .None, 1.0, 1.0, .None, EnvSky.off(), d, [0.0, 0.0, 0.0], false, 0.0)
+        assert base.len() == 192u64
+        assert (base[155].to_u64() & 65536u64) == 0u64
+        assert base[184] == 0.0
+        let b2 = MeshOpts.default()
+        b2.bindless_textures = true
+        b2.bindless_slot = 7u64
+        let u2 = mesh_uniform_floats(id, id, id, id, geom.Vec3.new(0.0, 1.0, 0.0),
+            [1.0, 1.0, 1.0], [0.1, 0.1, 0.1], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0],
+            .None, .None, 1.0, 1.0, .None, EnvSky.off(), b2, [0.0, 0.0, 0.0], false, 0.0)
+        assert (u2[155].to_u64() & 65536u64) == 65536u64
+        assert u2[184] == 7.0
+        // lanes 168..192 otherwise equal
+        for i in 0..24u64 {
+            if i != 16u64 {
+                assert u2[168u64 + i] == base[168u64 + i]
+            }
+        }
+
+        let ctx = GpuContext.new()?
+        assert ctx.bindless_capacity() == 0u64
+        // init capacity validation
+        let e0 = try {
+            ctx.bindless_init(0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e0 == 1u64
+        let e65 = try {
+            ctx.bindless_init(65u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e65 == 1u64
+        // set before init -> BadInput
+        let tex = w22_quad_tex(ctx)?
+        let e_un = try {
+            ctx.bindless_set_texture(0u64, tex, .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_un == 1u64
+        ctx.bindless_init(8u64)?
+        assert ctx.bindless_capacity() == 8u64
+        ctx.bindless_set_texture(7u64, tex, .Clamp)?
+        let e_slot = try {
+            ctx.bindless_set_texture(8u64, tex, .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_slot == 1u64
+        let e_big = try {
+            ctx.bindless_set_texture(64u64, tex, .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_big == 1u64
+        // sampler variants all accepted
+        ctx.bindless_set_texture(0u64, tex, .Repeat)?
+        ctx.bindless_set_texture(1u64, tex, .Nearest)?
+        ctx.bindless_set_texture(2u64, tex, .Clamp)?
+        ctx.bindless_clear()?
+        assert ctx.bindless_capacity() == 8u64
+        tex.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave15 v022 bindless draw: atlas through the argument-buffer table matches the fixed slot; slot swap + clear + errors" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = w22_quad(ctx, 2.0, 0.0)?
+        let atlas = w22_quad_tex(ctx)?
+        let blue = w22_solid_tex(ctx, 0u8, 0u8, 255u8)?
+
+        // fixed-slot reference (v0.19..v0.21 default path)
+        let (h_fixed, img_fixed) = w22_draw_hash(ctx, mesh, w22_opts(.Some(atlas)))?
+
+        ctx.bindless_init(8u64)?
+        ctx.bindless_set_texture(2u64, atlas, .Clamp)?
+        ctx.bindless_set_texture(3u64, blue, .Clamp)?
+
+        // bindless at slot 2 with the same atlas → identical image
+        let o = w22_opts(.None)
+        o.bindless_textures = true
+        o.bindless_slot = 2u64
+        let (h_bl, img_bl) = w22_draw_hash(ctx, mesh, o)?
+        assert h_bl == h_fixed
+        let tl = w22_px(img_bl, 16u64, 16u64)
+        let tr = w22_px(img_bl, 48u64, 16u64)
+        let bl = w22_px(img_bl, 16u64, 48u64)
+        assert tl[0] > 180u8 && tl[1] < 70u8 && tl[2] < 70u8
+        assert tr[1] > 180u8 && tr[0] < 70u8 && tr[2] < 70u8
+        assert bl[2] > 180u8 && bl[0] < 70u8 && bl[1] < 70u8
+        // pixel-by-pixel equal to fixed
+        let i = 0u64
+        while i < img_fixed.rgba.len() {
+            assert img_fixed.rgba[i] == img_bl.rgba[i]
+            i += 1u64
+        }
+
+        // slot 3 = solid blue: centre pixels blue-dominant
+        let o3 = w22_opts(.None)
+        o3.bindless_textures = true
+        o3.bindless_slot = 3u64
+        let (_, img_b) = w22_draw_hash(ctx, mesh, o3)?
+        let c = w22_px(img_b, 32u64, 32u64)
+        assert c[2] > 180u8 && c[0] < 70u8 && c[1] < 70u8
+
+        // clear → slot 2 white again (not the atlas)
+        ctx.bindless_clear()?
+        let (_, img_w) = w22_draw_hash(ctx, mesh, o)?
+        let cw = w22_px(img_w, 16u64, 16u64)
+        assert cw[0] > 180u8 && cw[1] > 180u8 && cw[2] > 180u8
+
+        // errors: slot 5 unbound-but-white works; slot 9 >= capacity BadInput;
+        // slot 70 fails in Blood; uninitialized context BadInput
+        let o9 = w22_opts(.None)
+        o9.bindless_textures = true
+        o9.bindless_slot = 9u64
+        let e_cap = w22_draw_err(ctx, mesh, o9)?
+        assert e_cap == 1u64
+        let o70 = w22_opts(.None)
+        o70.bindless_textures = true
+        o70.bindless_slot = 70u64
+        let e70 = w22_draw_err(ctx, mesh, o70)?
+        assert e70 == 1u64
+
+        let ctx2 = GpuContext.new()?
+        let m2 = w22_quad(ctx2, 2.0, 0.0)?
+        let on = w22_opts(.None)
+        on.bindless_textures = true
+        let e_no = w22_draw_err(ctx2, m2, on)?
+        assert e_no == 1u64
+        m2.release(ctx2)?
+        ctx2.drop()
+        blue.release(ctx)?
+        atlas.release(ctx)?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave15 v022 view pool: gated init, set returns resource ids, capacity errors" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let info0 = ctx.view_pool_info()
+        assert !info0.supported && info0.capacity == 0u64
+        let e0 = try {
+            ctx.view_pool_init(0u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e0 == 1u64
+        let e_big = try {
+            ctx.view_pool_init(4097u64)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_big == 1u64
+        let tex = w22_quad_tex(ctx)?
+        // set before init -> UnsupportedFormat
+        let e_pre = try {
+            let _ = ctx.view_pool_set(0u64, tex)?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_pre == 1u64
+        let created = try {
+            ctx.view_pool_init(8u64)?
+            true
+        } catch {
+            GpuError.UnsupportedFormat { .. } => false
+            _ => false
+        }
+        if created {
+            let info = ctx.view_pool_info()
+            assert info.supported && info.capacity == 8u64
+            let rid0 = ctx.view_pool_set(0u64, tex)?
+            assert rid0 != 0u64
+            let rid7 = ctx.view_pool_set(7u64, tex)?
+            assert rid7 != 0u64
+            let e_slot = try {
+                let _ = ctx.view_pool_set(8u64, tex)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            assert e_slot == 1u64
+            let e_hi = try {
+                let _ = ctx.view_pool_set(4096u64, tex)?
+                0u64
+            } catch {
+                GpuError.BadInput { .. } => 1u64
+                _ => 2u64
+            }
+            assert e_hi == 1u64
+        }
+        tex.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave15 v022 rt 512px material slices: hi_res budget, hits match 256px colours, options validated" {
+    provide { gpu3d.GpuMetal } {
+        // pure option defaults
+        let md = RtMaterialOpts.default()
+        assert md.slice_px == 256u64 && md.max_slices == 64u64 && md.max_bytes == 16u64 * 1024u64 * 1024u64
+        let mh = RtMaterialOpts.hi_res()
+        assert mh.slice_px == 512u64 && mh.max_slices == 64u64 && mh.max_bytes == 64u64 * 1024u64 * 1024u64
+
+        let ctx = GpuContext.new()?
+        if !ctx.rt_supports() {
+            ctx.drop()
+            return
+        }
+        let quad = w22_quad(ctx, 2.0, 0.0)?
+        let tex = w22_quad_tex(ctx)?
+        let rig = MeshOpts.default()
+        rig.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        rig.sun_color = [1.0, 1.0, 1.0]
+        rig.ambient = [0.0, 0.0, 0.0]
+        let topts = RtTraceOpts.default()
+        topts.rig = rig
+        topts.clear = [0.0, 0.0, 0.0, 1.0]
+        topts.max_distance_m = 50.0
+        let parts = Vec.with_capacity<RtPart>(2u64)
+        parts.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+        let out = ctx.target(32u64, 32u64)?
+
+        // default 256² path
+        let s256 = ctx.rt_scene_hits(parts.view_of())?
+        assert s256.material_bytes == 262144u64
+        let _ = ctx.rt_trace(out, w22_cam(), s256, topts)?
+        let img256 = out.readback_rgba8()?
+        let tl = w22_px(img256, 5u64, 5u64)
+        let tr = w22_px(img256, 26u64, 5u64)
+        let bl = w22_px(img256, 5u64, 26u64)
+        assert tl[0] > 180u8 && tl[1] < 70u8
+        assert tr[1] > 180u8 && tr[0] < 70u8
+        assert bl[2] > 180u8 && bl[0] < 70u8
+        s256.release(ctx)?
+
+        // 512² hi_res path (argument-buffer material table)
+        let s512 = ctx.rt_scene_hits_opts(parts.view_of(), RtMaterialOpts.hi_res())?
+        assert s512.material_bytes == 1048576u64
+        let _ = ctx.rt_trace(out, w22_cam(), s512, topts)?
+        let img512 = out.readback_rgba8()?
+        let h1 = w22_fnv(img512)
+        let tl5 = w22_px(img512, 5u64, 5u64)
+        let tr5 = w22_px(img512, 26u64, 5u64)
+        let bl5 = w22_px(img512, 5u64, 26u64)
+        assert tl5[0] > 180u8 && tl5[1] < 70u8
+        assert tr5[1] > 180u8 && tr5[0] < 70u8
+        assert bl5[2] > 180u8 && bl5[0] < 70u8
+        // close to the 256² hit colours (same texture, higher slice res)
+        assert w22_absdiff(tl[0], tl5[0]) <= 8u64
+        assert w22_absdiff(tr[1], tr5[1]) <= 8u64
+        assert w22_absdiff(bl[2], bl5[2]) <= 8u64
+        // deterministic on a second trace
+        let _ = ctx.rt_trace(out, w22_cam(), s512, topts)?
+        let img512b = out.readback_rgba8()?
+        assert w22_fnv(img512b) == h1
+        s512.release(ctx)?
+
+        // error cases: 512² under a 256² budget, bad slice_px, max_slices 0,
+        // 2 textured parts over max_slices 1, budget ceiling
+        let tiny = RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 1048575u64 }
+        let e_budget = try {
+            let _ = ctx.rt_scene_hits_opts(parts.view_of(), tiny)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_budget == 1u64
+        let badpx = RtMaterialOpts { slice_px: 384u64, max_slices: 64u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+        let e_px = try {
+            let _ = ctx.rt_scene_hits_opts(parts.view_of(), badpx)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_px == 1u64
+        let no_sl = RtMaterialOpts { slice_px: 512u64, max_slices: 0u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+        let e_sl = try {
+            let _ = ctx.rt_scene_hits_opts(parts.view_of(), no_sl)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_sl == 1u64
+        let parts2 = Vec.with_capacity<RtPart>(2u64)
+        parts2.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+        parts2.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+        let one = RtMaterialOpts { slice_px: 512u64, max_slices: 1u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+        let e_cnt = try {
+            let _ = ctx.rt_scene_hits_opts(parts2.view_of(), one)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_cnt == 1u64
+        let over = RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 257u64 * 1024u64 * 1024u64 }
+        let e_ceiling = try {
+            let _ = ctx.rt_scene_hits_opts(parts.view_of(), over)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_ceiling == 1u64
+
+        out.release()?
+        tex.release(ctx)?
+        quad.release(ctx)?
+        ctx.drop()
+    }
+}

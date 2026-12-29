@@ -73,6 +73,15 @@ pub extern service GpuMetal {
     fn gpu3d_mfx_temporal_scale_range(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_mfx_temporal_scale_range"
     fn gpu3d_mfx_spatial_run(ctx: u64, src: u64, dst: u64, params: [f32], mut out: [f32]) -> i64 = "gpu3d_mfx_spatial_run"
     fn gpu3d_mfx_temporal_run(ctx: u64, color: u64, motion: u64, dst: u64, params: [f32], mut out: [f32]) -> i64 = "gpu3d_mfx_temporal_run"
+    // v0.22.0: tier-2 argument-buffer bindless table, MTLTextureViewPool, 512² RT slices.
+    fn gpu3d_ctx_bindless_capacity(ctx: u64) -> i64 = "gpu3d_ctx_bindless_capacity"
+    fn gpu3d_ctx_bindless_init(ctx: u64, capacity: u64) -> i64 = "gpu3d_ctx_bindless_init"
+    fn gpu3d_ctx_bindless_set(ctx: u64, slot: u64, tex: u64, sampler_kind: u64) -> i64 = "gpu3d_ctx_bindless_set"
+    fn gpu3d_ctx_bindless_clear(ctx: u64) -> i64 = "gpu3d_ctx_bindless_clear"
+    fn gpu3d_ctx_view_pool_init(ctx: u64, capacity: u64) -> i64 = "gpu3d_ctx_view_pool_init"
+    fn gpu3d_ctx_view_pool_set(ctx: u64, index: u64, tex: u64) -> i64 = "gpu3d_ctx_view_pool_set"
+    fn gpu3d_ctx_view_pool_info(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_ctx_view_pool_info"
+    fn gpu3d_rt_scene_new_hits_opts(ctx: u64, meshes: [u64], recs: [f32], texs: [u64], opts: [u64]) -> i64 = "gpu3d_rt_scene_new_hits_opts"
 
     fn gpu3d_target_new(ctx: u64, w: u64, h: u64, format: u64, samples: u64, depth_readable: u64, velocity: u64) -> i64 = "gpu3d_target_new"
     fn gpu3d_target_free(ctx: u64, id: u64) -> i64 = "gpu3d_target_free"

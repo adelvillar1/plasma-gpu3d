@@ -40,7 +40,11 @@ neighbourhood clip, Catmull-Rom history, reset rules; display-only
 `archive_info`, `G3D_SHADER_CACHE_DIR` auto-cache) and async RT MSL prewarm
 (`rt_warm_begin`/`rt_warm_poll`); v0.21.0: MetalFX
 Spatial/Temporal upscaler wrappers (`metalfx_target`, `process_metalfx_spatial`,
-`process_metalfx_temporal`, `metalfx_*_supported`, `TemporalOpts`); instanced
+`process_metalfx_temporal`, `metalfx_*_supported`, `TemporalOpts`); v0.22.0:
+tier-2 argument-buffer bindless texture/sampler table (`bindless_init`/
+`bindless_set_texture`, `MeshOpts.bindless_textures`/`bindless_slot`),
+`MTLTextureViewPool` wrapper, and 512² RT material slices
+(`RtMaterialOpts`, `rt_scene_hits_opts`); instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -50,10 +54,42 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.21.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.22.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.22.0 adds the **Wave 15 A3 bindless + 512² RT material slices** (opt-in;
+defaults untouched, all 168 prior tests and pinned hashes unchanged):
+- **Tier-2 argument-buffer bindless table** (`src/bindless.blood`):
+  `ctx.bindless_init(capacity)` (1–64 slots; texture + sampler argument buffers
+  via `MTLArgumentEncoder`), `ctx.bindless_set_texture(slot, tex, sampler)`,
+  `ctx.bindless_clear()`, `ctx.bindless_capacity()`. `MeshOpts` gains
+  `bindless_textures: bool` (default `false`) and `bindless_slot: u64`
+  (default 0; uniform lane 184, extra-flag 65536, draw flag 1024): when on, the
+  draw uses the separate `g3d_mesh_bindless_fs` MSL module and samples the
+  albedo (and slot sampler) from `textures[slot]` instead of texture(0); the
+  fixed albedo bind is skipped and the table's textures are registered with
+  `useResource` once per table epoch per frame. The bindless result with the
+  same atlas is **byte-identical** to the fixed albedo path; changing slots
+  swaps the texture; `bindless_clear` resets to white.
+- **512² RT material slices** (`rt_scene_hits_opts(ctx, parts,
+  RtMaterialOpts{slice_px, max_slices, max_bytes})`, `RtMaterialOpts.default()`
+  = 256²/64/16 MiB byte-identical to `rt_scene_hits`, `RtMaterialOpts.hi_res()`
+  = 512²/64/64 MiB): 512² builds one 512×512 RGBA8 sRGB texture per slice in a
+  tier-2 argument buffer and traces with the bindless `g3d_rt_trace_fs_bl`
+  variant (separate `G3DRtMatTable` at fragment buffer 6); `material_bytes`
+  reports slices × 1 MiB (cap 64 MiB by default, hard ceiling 256 MiB).
+  Default 256² texture-array path and trace shader unchanged.
+- **MTLTextureViewPool wrapper** (`view_pool_init(capacity)`,
+  `view_pool_set(index, tex) -> u64` resource ID, `view_pool_info() ->
+  ViewPoolInfo { supported, capacity }`): macOS 26+ / Metal 4 family gated
+  (`.UnsupportedFormat` otherwise); documented as the MTL4 bindless path that
+  A8 will wire into MTL4 argument tables.
+- Bench (loaded): 256-draw encode bindless 6.18 ms vs fixed 5.60 ms (slightly
+  slower at this scale); RT 512² 0.079 ms vs 256² 0.063 ms (0.90 M vs 1.12 M
+  rays/ms; +1 MiB slice memory). 4 new tests in `tests/wave22_tests.blood`
+  (172 total). Limits/KIs: KI-90, KI-91.
 
 v0.21.0 adds the **Wave 15 A2 MetalFX wrappers** (opt-in; defaults untouched,
 all 165 prior tests and pinned hashes unchanged):
@@ -1545,6 +1581,22 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.22.0: bindless table + MTLTextureViewPool + 512² RT slices (`src/bindless.blood`, `src/rt.blood`, `src/draw.blood`, `src/pack.blood`, `src/gpu3d_metal.m`, `tests/wave22_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `BINDLESS_MAX_TEXTURES: u64 = 64` | Maximum bindless table capacity. |
+| `GpuContext.bindless_init(capacity) fails { GpuError }` | Creates the tier-2 argument-buffer table (textures + samplers, 1–64 slots, all white/clamp initially). `.BadInput` for 0 or >64; `.UnsupportedFormat` below argument-buffer tier 2. |
+| `GpuContext.bindless_set_texture(slot, tex, sampler) fails { GpuError }` | Binds `tex` (sRGB or linear) and a `SamplerKind` (`Clamp`/`Repeat`/`Nearest`) at `slot`; the context retains the texture until replaced/cleared. `.BadInput` without an initialized table or slot ≥ capacity; `.BadHandle` for a stale texture. |
+| `GpuContext.bindless_clear() fails { GpuError }` | Resets every slot to the 1×1 white texture + clamp sampler (capacity kept). |
+| `GpuContext.bindless_capacity() -> u64` | Current table capacity (`0` = not initialized). |
+| `MeshOpts.bindless_textures: bool`, `MeshOpts.bindless_slot: u64` | Opt-in bindless albedo draw (default `false` / `0`): samples `textures[slot]` + its sampler instead of texture(0); extra-flag bit 65536 (uniform lane 155), slot lane 184, draw flag 1024. `bindless_slot ≥ 64` fails `.BadInput` in Blood; FFI returns `.BadInput` for slot ≥ capacity or an uninitialized table. Works for `draw_mesh` and `draw_mesh_instanced`; not combined with the velocity MRT. |
+| `RtMaterialOpts { slice_px, max_slices, max_bytes }`, `RtMaterialOpts.default()` (256/64/16 MiB), `RtMaterialOpts.hi_res()` (512/64/64 MiB) | RT material-slice options (v0.22.0). |
+| `GpuContext.rt_scene_hits_opts(parts, opts) -> RtScene fails { GpuError }` | `rt_scene_hits` with options: `slice_px = 256` keeps the texture2d_array path; `slice_px = 512` builds one 512×512 RGBA8 sRGB texture per slice in a tier-2 argument buffer and traces with `g3d_rt_trace_fs_bl`. Budget: `textured × slice_px² × 4 ≤ max_bytes`, `textured ≤ max_slices`; `material_bytes` reports slice bytes. |
+| `ViewPoolInfo { supported, capacity }`, `GpuContext.view_pool_init(capacity)`, `view_pool_set(index, tex) -> u64`, `view_pool_info()` | `MTLTextureViewPool` wrapper (macOS 26+, `MTLGPUFamilyMetal4`; `.UnsupportedFormat` otherwise). `view_pool_set` returns the opaque `MTLResourceID` for MTL4 argument tables (A8). |
+
+FFI: `gpu3d_ctx_bindless_capacity/init/set/clear`, `gpu3d_ctx_view_pool_init/set/info`, `gpu3d_rt_scene_new_hits_opts(ctx, meshes, recs, texs, opts_u64[3])`.
+
 ### v0.21.0: MetalFX Spatial / Temporal wrappers (`src/metalfx.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `tests/wave21_tests.blood`)
 
 | Signature | Meaning |
@@ -2224,6 +2276,42 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **Bindless (v0.22.0):** argument-buffer/table path is **albedo only** (the
+  separate `g3d_mesh_bindless_fs` module still takes the fixed texture/sampler
+  slots for emissive, shadow, AO, normal, ORM, env, detail, probe and planar;
+  the bound slot's sampler also serves the fixed emissive map in this path).
+  Capacity is fixed at `init` time (1–64, one table per context) and cannot be
+  resized without re-initializing (which resets all slots to white); the table
+  is not combined with the velocity MRT (draws with both take the velocity
+  pipeline and sample the fixed albedo), `CustomShader` is unaffected, and
+  `useResource` for the table's textures runs once per table epoch per frame
+  (changing a slot bumps the epoch; textures retained by the context until
+  replaced/cleared). The bindless draw path measured slightly slower than the
+  fixed-slot path at 256 draws in this build (6.18 vs 5.60 ms, within host
+  noise — no win claimed). The tier-2 path requires Metal argument-buffer
+  tier 2 (`UnsupportedFormat` on tier-1 devices; none supported here).
+- **MTLTextureViewPool (v0.22.0):** macOS 26+ / `MTLGPUFamilyMetal4` only
+  (`UnsupportedFormat` otherwise); the pool holds up to 4096 texture views and
+  is **not yet consumed by classic draws** — `view_pool_set` returns the opaque
+  `MTLResourceID` for the upcoming MTL4 argument-table work (A8). No view pool
+  info on the base ID; pool lifetime is the context (not freeable early), one
+  pool per context (re-init replaces it).
+- **512² RT material slices (v0.22.0):** 512² slices only via
+  `rt_scene_hits_opts(..., RtMaterialOpts.hi_res())` or a custom opts with
+  `slice_px = 512`; `slice_px` is only 256 or 512 (no arbitrary sizes), the
+  slice count is capped at `max_slices` (default 64 even for 512²; at 512² that
+  is **64 MiB**, the documented cap — `max_bytes` default stays 16 MiB so a
+  512² opts needs `hi_res()` or a raised budget, hard ceiling 256 MiB). The
+  512² path allocates one private 1 MiB texture per textured part and an
+  argument buffer with 64 texture slots (only `textured` bound); tracing adds
+  a fragment-buffer bind + per-slice `useResource`. It measured ~25% slower per
+  ray than the 256² array at 320×220 (0.079 vs 0.063 ms, 0.90 M vs 1.12 M
+  rays/ms, loaded) — a memory/fidelity trade, not a speed win. `RtScene` does
+  not publicly report its slice resolution; use `material_bytes / slices` or
+  the opts you passed. No mipmaps/anisotropy on slices (same as 256²), max 64
+  slices covers 64 textured parts (same cap), 512² slices are not compatible
+  with the `rt_warm_begin` PSO cache (the bindless trace PSO builds lazily on
+  first trace; it still joins the binary archive when enabled).
 - **MetalFX (v0.21.0):** only the classic `MTLFXSpatialScaler` and
   `MTLFXTemporalScaler` (no `MTL4FX` variants, frame interpolator or temporal
   denoised scaler). No reactive mask input (`reactiveMaskTexture` stays nil),

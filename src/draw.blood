@@ -530,6 +530,21 @@ pub struct MeshOpts {
     /// the pure packer are unchanged). No mirror pass is encoded here: the
     /// caller renders the mirrored scene with `oblique_clip` and binds it.
     pub planar_reflect: bool
+    /// v0.22.0: sample the albedo from the context's tier-2 argument-buffer
+    /// **bindless table** (`GpuContext.bindless_init` / `bindless_set_texture`)
+    /// at `bindless_slot` instead of the fixed albedo texture slot. Opt-in
+    /// path: the bindless fragment pipeline has no texture(0); the fixed
+    /// albedo bind is skipped and `textures[slot]` + its sampler come from
+    /// the argument buffers (sampler = the bound slot sampler, also used for
+    /// the fixed emissive map in this path). Extra-flag bit **65536**, draw
+    /// flag bit **1024**; requires `bindless_slot < bindless_capacity` and an
+    /// initialized table (`.BadInput` otherwise). Not combined with the
+    /// velocity MRT (`TargetOpts.velocity`), which uses the velocity
+    /// pipeline. Default `false` = exact pre-v0.22 fixed-slot path.
+    pub bindless_textures: bool
+    /// Bindless table slot sampled when `bindless_textures` is `true`
+    /// (v0.22.0; default `0`).
+    pub bindless_slot: u64
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -650,6 +665,8 @@ pub fn MeshOpts.default() -> MeshOpts {
         pane_sheen_strength: 0.0,
         pane_sheen_power: 5.0,
         planar_reflect: false,
+        bindless_textures: false,
+        bindless_slot: 0u64,
     }
 }
 
@@ -997,6 +1014,9 @@ pub fn RenderTarget.draw_mesh(
     if !mat_params_valid(opts) {
         fail .BadInput
     }
+    if opts.bindless_textures && opts.bindless_slot >= 64u64 {
+        fail .BadInput
+    }
     let uniforms = mesh_uniforms_for(rt, cam, opts, false)?
     let albedo_id: u64 = match opts.albedo {
         .Some(t) => t.id
@@ -1031,6 +1051,7 @@ pub fn RenderTarget.draw_mesh(
         + (if opts.double_sided { 32u64 } else { 0u64 })
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
+        + (if opts.bindless_textures { 1024u64 } else { 0u64 })
         + (match opts.depth_func {
             .LessEqualWrite => 0u64
             .Always => 512u64
@@ -1094,6 +1115,9 @@ pub fn RenderTarget.draw_mesh_instanced(
     if !mat_params_valid(opts) {
         fail .BadInput
     }
+    if opts.bindless_textures && opts.bindless_slot >= 64u64 {
+        fail .BadInput
+    }
     let uniforms = mesh_uniforms_for(rt, cam, opts, true)?
     let albedo_id: u64 = match opts.albedo {
         .Some(t) => t.id
@@ -1128,6 +1152,7 @@ pub fn RenderTarget.draw_mesh_instanced(
         + (if opts.double_sided { 32u64 } else { 0u64 })
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
+        + (if opts.bindless_textures { 1024u64 } else { 0u64 })
         + (match opts.depth_func {
             .LessEqualWrite => 0u64
             .Always => 512u64

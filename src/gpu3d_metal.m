@@ -191,6 +191,20 @@ int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_l
     id<MTLRenderPipelineState> warm_pso_rt1;
     // v0.21.0: MetalFX scaler cache (keyed by kind/formats/dims/options).
     NSMutableDictionary<NSString *, id> *mfx_scalers;
+    // v0.22.0: tier-2 argument-buffer bindless table (textures + samplers).
+    uint32_t bl_cap;
+    id<MTLArgumentEncoder> bl_tex_enc;
+    id<MTLArgumentEncoder> bl_samp_enc;
+    id<MTLBuffer> bl_tex_buf;
+    id<MTLBuffer> bl_samp_buf;
+    NSMutableArray<id<MTLTexture>> *bl_texs;
+    NSMutableArray<id<MTLSamplerState>> *bl_samps;
+    uint64_t bl_epoch;
+    id<MTLLibrary> bindless_library;
+    uint32_t bl_lib_checked;
+    // v0.22.0: MTL4 texture view pool wrapper (nil when unsupported/off).
+    id<MTLTextureViewPool> view_pool;
+    uint32_t view_pool_cap;
 }
 @end
 
@@ -234,6 +248,9 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
     double gpu_ms;
     // v0.21.0: MetalFX output target (private storage, ShaderRead|ShaderWrite|RenderTarget).
     BOOL fx_output;
+    // v0.22.0: bindless table epoch the render encoder last registered its
+    // textures for (useResource once per table change per frame).
+    uint64_t bl_epoch;
 }
 @end
 
@@ -415,6 +432,11 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
     uint64_t mat_bytes;
     uint64_t hit_bytes;
     uint32_t slices;
+    // v0.22.0: 512x512 material slices — argument-buffer table of individual
+    // 512x512 RGBA8 sRGB textures (nil mat_arg = 256x256 texture-array path).
+    id<MTLBuffer> mat_arg;
+    NSArray *mat_texs;
+    uint32_t mat_px;
 }
 @end
 
@@ -2331,6 +2353,65 @@ static id<MTLLibrary> g3d_vel_library(G3DContextObj *c) {
     return c->vel_library;
 }
 
+// v0.22.0: bindless albedo path in a SEPARATE MSL module (base + this source)
+// so the shared module stays byte-identical. The fragment function takes the
+// same bindings as g3d_mesh_fs except texture(0) (albedo) is replaced by the
+// tier-2 argument-buffer tables `bt.tex[slot]` / `bs.samp[slot]` at fragment
+// buffers 3/4; the slot index rides the uniform lane probe_pad1.x (184).
+static NSString *const kG3DBindlessSource =
+    @"\n"
+    @"// ---- gpu3d v0.22.0: tier-2 argument-buffer bindless albedo ----\n"
+    @"struct G3DBindlessTex { texture2d<float> tex[64]; };\n"
+    @"struct G3DBindlessSamp { sampler samp[64]; };\n"
+    @"fragment float4 g3d_mesh_bindless_fs(G3DMeshOut in [[stage_in]],\n"
+    @"                                     bool is_front [[front_facing]],\n"
+    @"                                     constant G3DMeshUniforms &u [[buffer(1)]],\n"
+    @"                                     constant float4 &mf [[buffer(2)]],\n"
+    @"                                     constant G3DBindlessTex &bt [[buffer(3)]],\n"
+    @"                                     constant G3DBindlessSamp &bs [[buffer(4)]],\n"
+    @"                                     texture2d<float> emissive_tex [[texture(1)]],\n"
+    @"                                     texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                                     texture2d<float> ao_tex [[texture(3)]],\n"
+    @"                                     texture2d<float> normal_tex [[texture(4)]],\n"
+    @"                                     texture2d<float> orm_tex [[texture(5)]],\n"
+    @"                                     texture2d<float> env_sharp_tex [[texture(6)]],\n"
+    @"                                     texture2d<float> env_rough_tex [[texture(7)]],\n"
+    @"                                     texture2d<float> detail2_tex [[texture(8)]],\n"
+    @"                                     texture2d<float> detail_tex [[texture(9)]],\n"
+    @"                                     texture2d<float> probe_tex [[texture(10)]],\n"
+    @"                                     sampler shadow_samp [[sampler(1)]],\n"
+    @"                                     sampler ao_samp [[sampler(2)]],\n"
+    @"                                     sampler normal_samp [[sampler(3)]],\n"
+    @"                                     sampler orm_samp [[sampler(4)]],\n"
+    @"                                     sampler env_samp [[sampler(5)]],\n"
+    @"                                     sampler detail2_samp [[sampler(6)]],\n"
+    @"                                     sampler detail_samp [[sampler(7)]],\n"
+    @"                                     sampler probe_samp [[sampler(8)]],\n"
+    @"                                     texture2d<float> planar_tex [[texture(11)]],\n"
+    @"                                     sampler planar_samp [[sampler(9)]]) {\n"
+    @"    uint slot = uint(u.probe_pad1.x + 0.5);\n"
+    @"    texture2d<float> albedo_tex = bt.tex[slot];\n"
+    @"    sampler samp = bs.samp[slot];\n"
+    @"    return g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    @"                         normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
+    @"                         detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    @"                         orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
+    @"                         planar_tex, planar_samp);\n"
+    @"}\n";
+
+static id<MTLLibrary> g3d_bindless_library(G3DContextObj *c) {
+    if (c->bindless_library) return c->bindless_library;
+    NSError *err = nil;
+    NSString *src = [kG3DMslSource stringByAppendingString:kG3DBindlessSource];
+    c->bindless_library = [c->device newLibraryWithSource:src options:nil error:&err];
+    if (!c->bindless_library) {
+        fprintf(stderr, "gpu3d: bindless MSL compile failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    return c->bindless_library;
+}
+
 // v0.16.0: ray tracing lives in a SEPARATE MSL library (base source +
 // <metal_raytracing> + this probe kernel), compiled lazily only when RT is
 // requested. It is never linked into the shared module above, so the default
@@ -2534,6 +2615,152 @@ static NSString *const kG3DRtTraceSource =
     @"    return float4(src.sample(s, in.uv).rgb, 1.0);\n"
     @"}\n";
 
+// v0.22.0: 512 px RT material slices — bindless variant of sample/shade/trace.
+// The slice table is a tier-2 argument buffer of individual 512x512 textures
+// at fragment buffer(6) (`mt.tex[rec.slice]`); everything else matches
+// g3d_rt_trace_fs so the 256 px trace path stays byte-identical.
+static NSString *const kG3DRtTraceBlSource =
+    @"\n"
+    @"// ---- gpu3d v0.22.0: RT trace with argument-buffer material table ----\n"
+    @"struct G3DRtMatTable { texture2d<float> tex[64]; };\n"
+    @"static inline G3DRtHitSample g3d_rt_sample_bl(uint gid, uint pid, float2 bc, float3 hp,\n"
+    @"                                             device const float *hv, device const uint *hi,\n"
+    @"                                             constant G3DRtGeomRec *gt,\n"
+    @"                                             constant G3DRtMatTable &mt, sampler ms) {\n"
+    @"    G3DRtHitSample s;\n"
+    @"    G3DRtGeomRec rec = gt[gid];\n"
+    @"    uint bi = rec.ibase + pid * 3u;\n"
+    @"    uint b0 = (rec.vbase + hi[bi]) * 8u;\n"
+    @"    uint b1 = (rec.vbase + hi[bi + 1u]) * 8u;\n"
+    @"    uint b2 = (rec.vbase + hi[bi + 2u]) * 8u;\n"
+    @"    float w0 = max(1.0 - bc.x - bc.y, 0.0);\n"
+    @"    float3 n0 = float3(hv[b0 + 3u], hv[b0 + 4u], hv[b0 + 5u]);\n"
+    @"    float3 n1 = float3(hv[b1 + 3u], hv[b1 + 4u], hv[b1 + 5u]);\n"
+    @"    float3 n2 = float3(hv[b2 + 3u], hv[b2 + 4u], hv[b2 + 5u]);\n"
+    @"    s.n = normalize(n0 * w0 + n1 * bc.x + n2 * bc.y + float3(1e-9));\n"
+    @"    float2 uv0 = float2(hv[b0 + 6u], hv[b0 + 7u]);\n"
+    @"    float2 uv1 = float2(hv[b1 + 6u], hv[b1 + 7u]);\n"
+    @"    float2 uv2 = float2(hv[b2 + 6u], hv[b2 + 7u]);\n"
+    @"    float2 uv = uv0 * w0 + uv1 * bc.x + uv2 * bc.y;\n"
+    @"    uint mode = rec.flags & 3u;\n"
+    @"    uint axis = (rec.flags >> 8u) & 0xFFu;\n"
+    @"    s.rough = clamp(rec.a.w, 0.0, 1.0);\n"
+    @"    s.emis = max(rec.b.x, 0.0);\n"
+    @"    s.alb = float3(0.5, 0.5, 0.5);\n"
+    @"    if (rec.slice != G3D_RT_NO_SLICE) {\n"
+    @"        float2 q = uv;\n"
+    @"        if (mode == 1u) {\n"
+    @"            float2 p = (axis == 0u) ? float2(hp.z, hp.y) : ((axis == 1u) ? float2(hp.x, hp.z) : float2(hp.x, hp.y));\n"
+    @"            q = p / max(rec.a.x, 1e-6) + float2(rec.a.y, rec.a.z);\n"
+    @"        } else if (mode == 2u) {\n"
+    @"            q = float2(0.5, 0.5);\n"
+    @"        }\n"
+    @"        s.alb = mt.tex[rec.slice].sample(ms, q * float2(rec.b.y, rec.b.z)).rgb;\n"
+    @"    }\n"
+    @"    if ((rec.flags & (1u << 16)) != 0u) {\n"
+    @"        float u2 = (fabs(s.n.x) > 0.5) ? hp.z : hp.x;\n"
+    @"        float wv = step(0.30, fract(u2 / 3.6)) * step(0.26, fract(hp.y / 3.0));\n"
+    @"        s.alb *= 0.55 + 0.75 * wv;\n"
+    @"    }\n"
+    @"    return s;\n"
+    @"}\n"
+    @"static inline float3 g3d_rt_shade_hit_bl(uint gid, uint pid, float2 bc, float3 hp, float3 dir,\n"
+    @"                                        constant G3DRtTrace &tp,\n"
+    @"                                        device const float *hv, device const uint *hi,\n"
+    @"                                        constant G3DRtGeomRec *gt,\n"
+    @"                                        constant G3DRtMatTable &mt, sampler ms,\n"
+    @"                                        texture2d<float> shadow_tex, sampler shadow_samp,\n"
+    @"                                        texture2d<float> probe_tex, sampler probe_samp) {\n"
+    @"    G3DRtHitSample s = g3d_rt_sample_bl(gid, pid, bc, hp, hv, hi, gt, mt, ms);\n"
+    @"    float3 n = s.n;\n"
+    @"    if (dot(n, dir) > 0.0) { n = -n; }\n"
+    @"    float vis = 1.0;\n"
+    @"    if (tp.mu.shadow_params.x > 0.5 && tp.t5.w > 0.5) {\n"
+    @"        float4 lc = tp.mu.light_view_proj * float4(hp + n * tp.mu.shadow_params.z, 1.0);\n"
+    @"        if (lc.w > 0.0) {\n"
+    @"            float3 sc = lc.xyz / lc.w;\n"
+    @"            float2 suv = float2(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);\n"
+    @"            if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) {\n"
+    @"                float sdz = shadow_tex.sample(shadow_samp, suv).r;\n"
+    @"                vis = (sdz >= sc.z + tp.mu.shadow_params.y) ? 1.0 : 0.35;\n"
+    @"            }\n"
+    @"        }\n"
+    @"    }\n"
+    @"    float3 amb = tp.mu.ambient.rgb;\n"
+    @"    if (tp.mu.hemi_sky.a > 0.5) {\n"
+    @"        amb += mix(tp.mu.hemi_ground.rgb, tp.mu.hemi_sky.rgb, n.y * 0.5 + 0.5);\n"
+    @"    }\n"
+    @"    if (tp.mu.probe_cell.w > 0.5) {\n"
+    @"        float4 pl = g3d_probe_light(hp, n, tp.mu, probe_tex, probe_samp);\n"
+    @"        float3 base = max(amb, float3(1e-4));\n"
+    @"        amb = amb * mix(float3(1.0), clamp(pl.rgb / base, 0.30, 1.70), clamp(pl.w, 0.0, 1.0));\n"
+    @"    }\n"
+    @"    float3 l = normalize(tp.mu.sun_dir.xyz + float3(1e-6));\n"
+    @"    float ndl = max(dot(n, l), 0.0);\n"
+    @"    float3 c = s.alb * (amb + tp.mu.sun_color.rgb * ndl * vis + s.emis);\n"
+    @"    return max(c, float3(0.0));\n"
+    @"}\n"
+    @"fragment float4 g3d_rt_trace_fs_bl(G3DPostOut in [[stage_in]],\n"
+    @"                                   constant G3DRtTrace &tp [[buffer(0)]],\n"
+    @"                                   acceleration_structure<> accel [[buffer(1)]],\n"
+    @"                                   device const float *hv [[buffer(2)]],\n"
+    @"                                   device const uint *hi [[buffer(3)]],\n"
+    @"                                   constant G3DRtGeomRec *gt [[buffer(4)]],\n"
+    @"                                   device atomic_uint *stats [[buffer(5)]],\n"
+    @"                                   constant G3DRtMatTable &mt [[buffer(6)]],\n"
+    @"                                   sampler ms [[sampler(0)]],\n"
+    @"                                   texture2d<float> shadow_tex [[texture(1)]],\n"
+    @"                                   sampler shadow_samp [[sampler(1)]],\n"
+    @"                                   texture2d<float> probe_tex [[texture(2)]],\n"
+    @"                                   sampler probe_samp [[sampler(2)]]) {\n"
+    @"    float2 px = in.pos.xy;\n"
+    @"    float2 ndc = float2(2.0 * px.x / max(tp.t4.z, 1.0) - 1.0, 1.0 - 2.0 * px.y / max(tp.t4.w, 1.0));\n"
+    @"    float3 rd = normalize(tp.t3.xyz + tp.t1.xyz * (ndc.x * tp.t1.w * tp.t0.w) + tp.t2.xyz * (ndc.y * tp.t0.w));\n"
+    @"    ray r;\n"
+    @"    r.origin = tp.t0.xyz;\n"
+    @"    r.direction = rd;\n"
+    @"    r.min_distance = 0.0;\n"
+    @"    r.max_distance = tp.t3.w;\n"
+    @"    intersector<triangle_data> isect;\n"
+    @"    intersection_result<triangle_data> res = isect.intersect(r, accel);\n"
+    @"    atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);\n"
+    @"    if (res.type != intersection_type::triangle) {\n"
+    @"        return float4(tp.t5.rgb, tp.t4.y);\n"
+    @"    }\n"
+    @"    atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);\n"
+    @"    float3 hp = r.origin + res.distance * rd;\n"
+    @"    float2 bc = res.triangle_barycentric_coord;\n"
+    @"    if (tp.t2.w < 0.5) {\n"
+    @"        float3 c = g3d_rt_shade_hit_bl(res.geometry_id, res.primitive_id, bc, hp, rd, tp, hv, hi, gt,\n"
+    @"                                       mt, ms, shadow_tex, shadow_samp, probe_tex, probe_samp);\n"
+    @"        return float4(c, 1.0);\n"
+    @"    }\n"
+    @"    G3DRtHitSample s0 = g3d_rt_sample_bl(res.geometry_id, res.primitive_id, bc, hp, hv, hi, gt, mt, ms);\n"
+    @"    float3 n = s0.n;\n"
+    @"    if (dot(n, rd) > 0.0) { n = -n; }\n"
+    @"    float3 R = reflect(rd, n);\n"
+    @"    float3 t1v = normalize(cross(R, fabs(R.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));\n"
+    @"    float3 t2v = cross(R, t1v);\n"
+    @"    float ang = min(tp.t4.x * clamp(s0.rough, 0.0, 1.0) * sqrt(g3d_rt_hash21(px, 0.0)), 1.2);\n"
+    @"    float phi = 6.2831853 * g3d_rt_hash21(px, 7.31);\n"
+    @"    float3 R2 = normalize(R + (t1v * cos(phi) + t2v * sin(phi)) * tan(ang));\n"
+    @"    ray r2;\n"
+    @"    r2.origin = hp + n * 0.02;\n"
+    @"    r2.direction = R2;\n"
+    @"    r2.min_distance = 0.02;\n"
+    @"    r2.max_distance = tp.t3.w;\n"
+    @"    intersection_result<triangle_data> res2 = isect.intersect(r2, accel);\n"
+    @"    atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);\n"
+    @"    if (res2.type == intersection_type::triangle) {\n"
+    @"        atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);\n"
+    @"        float3 hp2 = r2.origin + res2.distance * R2;\n"
+    @"        float3 c = g3d_rt_shade_hit_bl(res2.geometry_id, res2.primitive_id, res2.triangle_barycentric_coord,\n"
+    @"                                       hp2, R2, tp, hv, hi, gt, mt, ms, shadow_tex, shadow_samp, probe_tex, probe_samp);\n"
+    @"        return float4(c, 1.0);\n"
+    @"    }\n"
+    @"    return float4(max(g3d_env_gradient(R2, tp.mu), float3(0.0)), 1.0);\n"
+    @"}\n";
+
 // v0.20.0: build the separate RT MSL source (shared base + raytracing header +
 // probe kernel + v0.18 hit-sampling/trace kernel). Returns nil when the base
 // include marker is missing.
@@ -2544,6 +2771,7 @@ static NSString *g3d_rt_source(void) {
     if ([src isEqualToString:base]) return nil;
     src = [src stringByAppendingString:kG3DRtProbeSource];
     src = [src stringByAppendingString:kG3DRtTraceSource];
+    src = [src stringByAppendingString:kG3DRtTraceBlSource];
     return src;
 }
 
@@ -2689,7 +2917,8 @@ static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_
 
 static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL blend_alpha,
                                              uint32_t samples, BOOL alpha_test, BOOL double_sided,
-                                             BOOL alpha_to_coverage, BOOL instanced, BOOL velocity) {
+                                             BOOL alpha_to_coverage, BOOL instanced, BOOL velocity,
+                                             BOOL bindless) {
     // v0.10.0: the cutout/double-sided flags are part of the cache key so a
     // material never reuses a stale pipeline (the fragment shader also reads
     // them from float4 mf at buffer(2); cull mode is encoder state).
@@ -2700,20 +2929,21 @@ static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_ki
     // v0.19.0: velocity variants come from the separate base+velocity MSL
     // module, write [[color(1)]] RG16F and join the key.
     BOOL a2c_eff = alpha_to_coverage && samples > 1u;
-    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u:%d:%d",
+    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u:%d:%d:%d",
                      fmt_kind, blend_alpha ? 1 : 0, alpha_test ? 1 : 0,
                      double_sided ? 1 : 0, a2c_eff ? 1 : 0, samples, instanced ? 1 : 0,
-                     velocity ? 1 : 0];
+                     velocity ? 1 : 0, bindless ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
-    id<MTLLibrary> lib = velocity ? g3d_vel_library(c) : g3d_library(c);
+    id<MTLLibrary> lib = velocity ? g3d_vel_library(c) : (bindless ? g3d_bindless_library(c) : g3d_library(c));
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     NSString *vs_name = instanced
         ? (velocity ? @"g3d_mesh_inst_vel_vs" : @"g3d_mesh_inst_vs")
         : (velocity ? @"g3d_mesh_vel_vs" : @"g3d_mesh_vs");
     pd.vertexFunction = [lib newFunctionWithName:vs_name];
-    pd.fragmentFunction = [lib newFunctionWithName:(velocity ? @"g3d_mesh_vel_fs" : @"g3d_mesh_fs")];
+    NSString *fs_name = velocity ? @"g3d_mesh_vel_fs" : (bindless ? @"g3d_mesh_bindless_fs" : @"g3d_mesh_fs");
+    pd.fragmentFunction = [lib newFunctionWithName:fs_name];
     if (!pd.vertexFunction || !pd.fragmentFunction) {
         fprintf(stderr, "gpu3d: mesh shader functions missing\n");
         return nil;
@@ -3111,6 +3341,24 @@ static id<MTLRenderPipelineState> g3d_rt_trace_pso(G3DContextObj *c, uint32_t fm
     return g3d_finish_pso(c, key, pd);
 }
 
+// v0.22.0: RT trace pipeline with the argument-buffer material table (512 px).
+static id<MTLRenderPipelineState> g3d_rt_trace_pso_bl(G3DContextObj *c, uint32_t fmt_kind) {
+    NSString *key = [NSString stringWithFormat:@"rt_trace_bl:%u", fmt_kind];
+    id<MTLRenderPipelineState> hit = c->pipelines[key];
+    if (hit) return hit;
+    id<MTLLibrary> lib = g3d_rt_library(c);
+    if (!lib) return nil;
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = [lib newFunctionWithName:@"g3d_post_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"g3d_rt_trace_fs_bl"];
+    if (!pd.vertexFunction || !pd.fragmentFunction) {
+        fprintf(stderr, "gpu3d: RT trace bindless shader functions missing\n");
+        return nil;
+    }
+    pd.colorAttachments[0].pixelFormat = g3d_pixel_format(fmt_kind);
+    return g3d_finish_pso(c, key, pd);
+}
+
 // One fullscreen fragment pass: dst render target, params at buffer(0), src textures at 0..n-1.
 static void g3d_encode_post_pass(G3DContextObj *c, id<MTLCommandBuffer> cb, id<MTLTexture> dst,
                                  id<MTLRenderPipelineState> pso, const void *params, size_t plen,
@@ -3397,6 +3645,8 @@ uint64_t gpu3d_ctx_new(void) {
         c->pipelines = [NSMutableDictionary dictionary];
         c->lod_samplers = [NSMutableDictionary dictionary];
         c->mfx_scalers = [NSMutableDictionary dictionary];
+        c->bl_texs = [NSMutableArray array];
+        c->bl_samps = [NSMutableArray array];
         c->next_id = 1;
         if (g_ctxs == nil) g_ctxs = [NSMutableDictionary dictionary];
         uint64_t h = g_next_ctx;
@@ -3698,13 +3948,20 @@ int64_t gpu3d_rt_scene_new(uint64_t ch, const uint64_t *mesh_ids, size_t n_meshe
 // vertex and the full index buffer into flat side buffers, fills the per-geometry
 // record table, and resamples each textured part's albedo into a 256x256
 // RGBA8Unorm_sRGB 2D array slice.
-int64_t gpu3d_rt_scene_new_hits(uint64_t ch, const uint64_t *mesh_ids, size_t n_meshes,
-                                const float *recs, size_t rec_n, const uint64_t *tex_ids, size_t tex_n) {
+// v0.22.0: shared implementation; 256 px sessions build the original
+// texture2d_array material-array path (byte-identical), 512 px sessions build
+// one 512x512 RGBA8 sRGB texture per slice in an argument-buffer table.
+static int64_t g3d_rt_scene_new_hits_impl(uint64_t ch, const uint64_t *mesh_ids, size_t n_meshes,
+                                          const float *recs, size_t rec_n, const uint64_t *tex_ids, size_t tex_n,
+                                          uint64_t slice_px, uint64_t max_slices, uint64_t max_bytes) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     if (!mesh_ids || n_meshes == 0 || n_meshes > 4096) return G3D_E_INPUT;
     if (!tex_ids || tex_n < n_meshes) return G3D_E_INPUT;
     if (!recs || rec_n < n_meshes * 12u) return G3D_E_INPUT;
+    if (slice_px != 256u && slice_px != 512u) return G3D_E_INPUT;
+    if (max_slices == 0u || max_slices > 4096u) return G3D_E_INPUT;
+    if (max_bytes > (256ull << 20)) return G3D_E_INPUT;
     if (gpu3d_rt_supports(ch) == 0) return G3D_E_FORMAT;
     if (g3d_rt_library(c) == nil) return G3D_E_FORMAT;
     @autoreleasepool {
@@ -3765,6 +4022,9 @@ int64_t gpu3d_rt_scene_new_hits(uint64_t ch, const uint64_t *mesh_ids, size_t n_
             gcount += 1u;
         }
         if (geoms.count == 0) return G3D_E_INPUT;
+        if (slice_srcs.count > max_slices) return G3D_E_INPUT;
+        uint64_t mat_bytes_want = (uint64_t)slice_srcs.count * slice_px * slice_px * 4ull;
+        if (mat_bytes_want > max_bytes) return G3D_E_INPUT;
         // Flat hit vertex buffer (pos.xyz + normal.xyz + uv.xy, 8 floats) and the
         // flat index copy, concatenated in geometry order (matches vbase/ibase).
         NSMutableData *hvd = [NSMutableData dataWithLength:(NSUInteger)tv * 8u * sizeof(float)];
@@ -3796,19 +4056,35 @@ int64_t gpu3d_rt_scene_new_hits(uint64_t ch, const uint64_t *mesh_ids, size_t n_
         id<MTLBuffer> gtb = [c->device newBufferWithBytes:gtd.bytes length:(NSUInteger)geoms.count * sizeof(G3DRtGeomRec)
                                                  options:MTLResourceStorageModeShared];
         if (!hitv || !hiti || !gtb) return G3D_E_ALLOC;
-        // Material array: one 256x256 RGBA8 sRGB slice per textured part.
+        // Material slices: 256 px = one texture2d_array (original path);
+        // 512 px = one 512x512 texture per slice (argument-buffer bindless).
         id<MTLTexture> mat_arr = nil;
+        NSArray *mat_texs = nil;
         uint64_t mat_bytes = 0;
         if (slice_srcs.count > 0) {
-            MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
-                                                                                         width:256 height:256 mipmapped:NO];
-            md.textureType = MTLTextureType2DArray;
-            md.arrayLength = (NSUInteger)slice_srcs.count;
-            md.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-            md.storageMode = MTLStorageModePrivate;
-            mat_arr = [c->device newTextureWithDescriptor:md];
-            if (!mat_arr) return G3D_E_ALLOC;
-            mat_bytes = (uint64_t)slice_srcs.count * 256ull * 256ull * 4ull;
+            if (slice_px == 256u) {
+                MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
+                                                                                             width:256 height:256 mipmapped:NO];
+                md.textureType = MTLTextureType2DArray;
+                md.arrayLength = (NSUInteger)slice_srcs.count;
+                md.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+                md.storageMode = MTLStorageModePrivate;
+                mat_arr = [c->device newTextureWithDescriptor:md];
+                if (!mat_arr) return G3D_E_ALLOC;
+            } else {
+                NSMutableArray *mt = [NSMutableArray arrayWithCapacity:slice_srcs.count];
+                for (NSUInteger s = 0; s < slice_srcs.count; s++) {
+                    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
+                                                                                                 width:512 height:512 mipmapped:NO];
+                    md.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+                    md.storageMode = MTLStorageModePrivate;
+                    id<MTLTexture> tx = [c->device newTextureWithDescriptor:md];
+                    if (!tx) return G3D_E_ALLOC;
+                    [mt addObject:tx];
+                }
+                mat_texs = mt;
+            }
+            mat_bytes = mat_bytes_want;
         }
         id<MTLCommandBuffer> cb = [c->queue commandBuffer];
         if (!cb) return G3D_E_GPU;
@@ -3816,7 +4092,7 @@ int64_t gpu3d_rt_scene_new_hits(uint64_t ch, const uint64_t *mesh_ids, size_t n_
         if (!enc) return G3D_E_GPU;
         [enc buildAccelerationStructure:as descriptor:d scratchBuffer:scratch scratchBufferOffset:0];
         [enc endEncoding];
-        if (mat_arr != nil) {
+        if (mat_arr != nil || mat_texs != nil) {
             id<MTLRenderPipelineState> pso = g3d_slice_copy_pso(c);
             id<MTLSamplerState> samp = g3d_sampler(c);
             if (!pso || !samp) return G3D_E_PIPELINE;
@@ -3824,8 +4100,8 @@ int64_t gpu3d_rt_scene_new_hits(uint64_t ch, const uint64_t *mesh_ids, size_t n_
                 G3DTextureObj *to = slice_srcs[s];
                 if (!to->tex) continue;
                 MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-                rp.colorAttachments[0].texture = mat_arr;
-                rp.colorAttachments[0].slice = s;
+                rp.colorAttachments[0].texture = mat_arr != nil ? mat_arr : mat_texs[s];
+                rp.colorAttachments[0].slice = mat_arr != nil ? s : 0u;
                 rp.colorAttachments[0].loadAction = MTLLoadActionClear;
                 rp.colorAttachments[0].storeAction = MTLStoreActionStore;
                 rp.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.5, 0.5, 1.0);
@@ -3863,8 +4139,43 @@ int64_t gpu3d_rt_scene_new_hits(uint64_t ch, const uint64_t *mesh_ids, size_t n_
         rt->mat_bytes = mat_bytes;
         rt->hit_bytes = (uint64_t)hitv.length + (uint64_t)hiti.length + (uint64_t)gtb.length;
         rt->slices = (uint32_t)slice_srcs.count;
+        rt->mat_px = (uint32_t)slice_px;
+        if (mat_texs != nil) {
+            // 512 px path: encode the slice textures into a tier-2 argument
+            // buffer (array of 64 texture2d slots; only slices 0..n-1 bound).
+            MTLArgumentDescriptor *ad = [MTLArgumentDescriptor argumentDescriptor];
+            ad.dataType = MTLDataTypeTexture;
+            ad.index = 0;
+            ad.arrayLength = 64u;
+            ad.access = MTLBindingAccessReadOnly;
+            ad.textureType = MTLTextureType2D;
+            id<MTLArgumentEncoder> me = [c->device newArgumentEncoderWithArguments:@[ad]];
+            if (!me) return G3D_E_PIPELINE;
+            id<MTLBuffer> mab = [c->device newBufferWithLength:me.encodedLength options:MTLResourceStorageModeShared];
+            if (!mab) return G3D_E_ALLOC;
+            [me setArgumentBuffer:mab offset:0];
+            for (NSUInteger s = 0; s < mat_texs.count; s++) {
+                [me setTexture:mat_texs[s] atIndex:s];
+            }
+            rt->mat_arg = mab;
+            rt->mat_texs = mat_texs;
+        }
         return (int64_t)g3d_obj_put(c, rt);
     }
+}
+
+int64_t gpu3d_rt_scene_new_hits(uint64_t ch, const uint64_t *mesh_ids, size_t n_meshes,
+                                const float *recs, size_t rec_n, const uint64_t *tex_ids, size_t tex_n) {
+    return g3d_rt_scene_new_hits_impl(ch, mesh_ids, n_meshes, recs, rec_n, tex_ids, tex_n,
+                                      256u, 64u, 64ull * 256ull * 256ull * 4ull);
+}
+
+int64_t gpu3d_rt_scene_new_hits_opts(uint64_t ch, const uint64_t *mesh_ids, size_t n_meshes,
+                                     const float *recs, size_t rec_n, const uint64_t *tex_ids, size_t tex_n,
+                                     const uint64_t *opts, size_t opts_n) {
+    if (!opts || opts_n < 3u) return G3D_E_INPUT;
+    return g3d_rt_scene_new_hits_impl(ch, mesh_ids, n_meshes, recs, rec_n, tex_ids, tex_n,
+                                      opts[0], opts[1], opts[2]);
 }
 
 // v0.18.0: one fullscreen ray-trace pass. `params` is 216 floats: the 192-float
@@ -3903,7 +4214,9 @@ int64_t gpu3d_rt_trace(uint64_t ch, uint64_t out_tid, uint64_t rid, const float 
     if (!probe_tex) return G3D_E_ALLOC;
     id<MTLTexture> mat_arr = rt->mat_arr ? rt->mat_arr : g3d_white_array_tex(c);
     if (!mat_arr) return G3D_E_ALLOC;
-    id<MTLRenderPipelineState> pso = g3d_rt_trace_pso(c, out->fmt_kind);
+    BOOL bl = rt->mat_arg != nil;
+    id<MTLRenderPipelineState> pso = bl ? g3d_rt_trace_pso_bl(c, out->fmt_kind)
+                                        : g3d_rt_trace_pso(c, out->fmt_kind);
     if (!pso) return G3D_E_PIPELINE;
     id<MTLSamplerState> samp = g3d_sampler(c);
     id<MTLSamplerState> ssamp = g3d_sampler_shadow(c);
@@ -3934,7 +4247,16 @@ int64_t gpu3d_rt_trace(uint64_t ch, uint64_t out_tid, uint64_t rid, const float 
         [enc setFragmentBuffer:rt->hiti offset:0 atIndex:3];
         [enc setFragmentBuffer:rt->gt offset:0 atIndex:4];
         [enc setFragmentBuffer:c->rt_stats_buf offset:0 atIndex:5];
-        [enc setFragmentTexture:mat_arr atIndex:0];
+        if (bl) {
+            // v0.22.0: 512 px material table from the argument buffer at
+            // fragment buffer(6); register each slice texture for reading.
+            [enc setFragmentBuffer:rt->mat_arg offset:0 atIndex:6];
+            for (id<MTLTexture> mtx in rt->mat_texs) {
+                [enc useResource:mtx usage:MTLResourceUsageRead];
+            }
+        } else {
+            [enc setFragmentTexture:mat_arr atIndex:0];
+        }
         [enc setFragmentTexture:shadow_tex atIndex:1];
         [enc setFragmentTexture:probe_tex atIndex:2];
         [enc setFragmentSamplerState:samp atIndex:0];
@@ -4964,6 +5286,163 @@ int64_t gpu3d_mfx_temporal_run(uint64_t ch, uint64_t color_tid, uint64_t motion_
     return G3D_E_FORMAT;
 }
 
+// --- v0.22.0: tier-2 argument-buffer bindless texture/sampler table -------------------------
+
+static id<MTLSamplerState> g3d_bl_sampler(G3DContextObj *c, uint32_t kind) {
+    if (kind == 1u) return g3d_sampler_repeat(c);
+    if (kind == 2u) return g3d_sampler_shadow(c);
+    return g3d_sampler(c);
+}
+
+int64_t gpu3d_ctx_bindless_capacity(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    return (int64_t)c->bl_cap;
+}
+
+int64_t gpu3d_ctx_bindless_init(uint64_t ch, uint64_t capacity) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (capacity == 0u || capacity > 64u) return G3D_E_INPUT;
+    if (c->device.argumentBuffersSupport != MTLArgumentBuffersTier2) return G3D_E_FORMAT;
+    @autoreleasepool {
+        if (!g3d_white_tex(c) || !g3d_sampler(c)) return G3D_E_ALLOC;
+        if (!g3d_bindless_library(c)) return G3D_E_PIPELINE;
+        MTLArgumentDescriptor *td = [MTLArgumentDescriptor argumentDescriptor];
+        td.dataType = MTLDataTypeTexture;
+        td.index = 0;
+        td.arrayLength = (NSUInteger)capacity;
+        td.access = MTLBindingAccessReadOnly;
+        td.textureType = MTLTextureType2D;
+        id<MTLArgumentEncoder> te = [c->device newArgumentEncoderWithArguments:@[td]];
+        MTLArgumentDescriptor *sd = [MTLArgumentDescriptor argumentDescriptor];
+        sd.dataType = MTLDataTypeSampler;
+        sd.index = 0;
+        sd.arrayLength = (NSUInteger)capacity;
+        sd.access = MTLBindingAccessReadOnly;
+        id<MTLArgumentEncoder> se = [c->device newArgumentEncoderWithArguments:@[sd]];
+        if (!te || !se) return G3D_E_PIPELINE;
+        id<MTLBuffer> tb = [c->device newBufferWithLength:te.encodedLength options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sb = [c->device newBufferWithLength:se.encodedLength options:MTLResourceStorageModeShared];
+        if (!tb || !sb) return G3D_E_ALLOC;
+        [te setArgumentBuffer:tb offset:0];
+        [se setArgumentBuffer:sb offset:0];
+        id<MTLTexture> white = g3d_white_tex(c);
+        id<MTLSamplerState> clamp = g3d_sampler(c);
+        [c->bl_texs removeAllObjects];
+        [c->bl_samps removeAllObjects];
+        for (NSUInteger i = 0; i < (NSUInteger)capacity; i++) {
+            [te setTexture:white atIndex:i];
+            [se setSamplerState:clamp atIndex:i];
+            [c->bl_texs addObject:white];
+            [c->bl_samps addObject:clamp];
+        }
+        c->bl_tex_enc = te;
+        c->bl_samp_enc = se;
+        c->bl_tex_buf = tb;
+        c->bl_samp_buf = sb;
+        c->bl_cap = (uint32_t)capacity;
+        c->bl_epoch += 1u;
+        return G3D_OK;
+    }
+}
+
+int64_t gpu3d_ctx_bindless_set(uint64_t ch, uint64_t slot, uint64_t tex_id, uint64_t sampler_kind) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->bl_cap == 0u || c->bl_tex_enc == nil || c->bl_samp_enc == nil) return G3D_E_INPUT;
+    if (slot >= (uint64_t)c->bl_cap) return G3D_E_INPUT;
+    if (sampler_kind > 2u) return G3D_E_INPUT;
+    @autoreleasepool {
+        id<MTLTexture> tex = g3d_white_tex(c);
+        if (tex_id != 0u) {
+            id to = g3d_obj_get(c, tex_id);
+            if (![to isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+            G3DTextureObj *t = (G3DTextureObj *)to;
+            if (t->tex) tex = t->tex;
+        }
+        if (!tex) return G3D_E_ALLOC;
+        id<MTLSamplerState> samp = g3d_bl_sampler(c, (uint32_t)sampler_kind);
+        if (!samp) return G3D_E_ALLOC;
+        [c->bl_tex_enc setTexture:tex atIndex:(NSUInteger)slot];
+        [c->bl_samp_enc setSamplerState:samp atIndex:(NSUInteger)slot];
+        // Retain the bound texture/sampler until replaced or cleared.
+        c->bl_texs[(NSUInteger)slot] = tex;
+        c->bl_samps[(NSUInteger)slot] = samp;
+        c->bl_epoch += 1u;
+        return G3D_OK;
+    }
+}
+
+int64_t gpu3d_ctx_bindless_clear(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->bl_cap == 0u) return G3D_OK;
+    id<MTLTexture> white = g3d_white_tex(c);
+    id<MTLSamplerState> clamp = g3d_sampler(c);
+    if (!white || !clamp) return G3D_E_ALLOC;
+    for (NSUInteger i = 0; i < (NSUInteger)c->bl_cap; i++) {
+        [c->bl_tex_enc setTexture:white atIndex:i];
+        [c->bl_samp_enc setSamplerState:clamp atIndex:i];
+        c->bl_texs[i] = white;
+        c->bl_samps[i] = clamp;
+    }
+    c->bl_epoch += 1u;
+    return G3D_OK;
+}
+
+// --- v0.22.0: MTLTextureViewPool wrapper (macOS 26+, Metal 4 family) -------------------------
+
+int64_t gpu3d_ctx_view_pool_init(uint64_t ch, uint64_t capacity) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (capacity == 0u || capacity > 4096u) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        if (![c->device supportsFamily:MTLGPUFamilyMetal4]) return G3D_E_FORMAT;
+        MTLResourceViewPoolDescriptor *d = [[MTLResourceViewPoolDescriptor alloc] init];
+        d.resourceViewCount = (NSUInteger)capacity;
+        NSError *err = nil;
+        id<MTLTextureViewPool> pool = [c->device newTextureViewPoolWithDescriptor:d error:&err];
+        if (!pool) {
+            fprintf(stderr, "gpu3d: texture view pool create failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown error");
+            return G3D_E_PIPELINE;
+        }
+        c->view_pool = pool;
+        c->view_pool_cap = (uint32_t)capacity;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+// Returns the MTLResourceID (opaque handle, stored in a MTL4 argument table by
+// A8) as a bottomless uint64; negative returns are G3D errors.
+int64_t gpu3d_ctx_view_pool_set(uint64_t ch, uint64_t index, uint64_t tex_id) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->view_pool == nil) return G3D_E_FORMAT;
+    if (index >= (uint64_t)c->view_pool_cap) return G3D_E_INPUT;
+    id to = g3d_obj_get(c, tex_id);
+    if (![to isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+    G3DTextureObj *t = (G3DTextureObj *)to;
+    if (!t->tex) return G3D_E_HANDLE;
+    if (@available(macOS 26.0, *)) {
+        MTLResourceID rid = [c->view_pool setTextureView:t->tex atIndex:(NSUInteger)index];
+        return (int64_t)rid._impl;
+    }
+    return G3D_E_FORMAT;
+}
+
+// out[0] = supported (1/0), out[1] = capacity
+int64_t gpu3d_ctx_view_pool_info(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 2u) return G3D_E_INPUT;
+    out[0] = c->view_pool != nil ? 1.0f : 0.0f;
+    out[1] = (float)c->view_pool_cap;
+    return G3D_OK;
+}
+
 int64_t gpu3d_target_free(uint64_t ch, uint64_t tid) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
@@ -5057,6 +5536,9 @@ int64_t gpu3d_target_begin(uint64_t ch, uint64_t tid, float r, float g, float b,
         t->cb = cb;
         t->enc = enc;
         t->open = YES;
+        // v0.22.0: new encoder -> re-register bindless table textures on the
+        // next bindless draw.
+        t->bl_epoch = 0;
         return G3D_OK;
     }
 }
@@ -5589,6 +6071,10 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     // 24-float probe-atlas tail).
     float uu[192];
     memcpy(uu, u, 192u * sizeof(float));
+    // v0.22.0: the bindless albedo slot (when MeshOpts.bindless_textures is on)
+    // rides probe_pad1.x (lane 184) from the pure packer; keep it across the
+    // probe-tail zeroing below.
+    float bl_slot_f = u[184];
     uu[82] = use_ao ? t->ao->strength : 0.0f;
     // v0.13.0: a bound context face set selects face-set env reflection (env mode 2).
     if (env_mode > 1.5f) uu[142] = 2.0f;
@@ -5617,6 +6103,17 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     uu[180] = 0.0f; uu[181] = 0.0f; uu[182] = 0.0f; uu[183] = 0.0f;
     uu[184] = 0.0f; uu[185] = 0.0f; uu[186] = 0.0f; uu[187] = 0.0f;
     uu[188] = 0.0f; uu[189] = 0.0f; uu[190] = 0.0f; uu[191] = 0.0f;
+    // v0.22.0: bindless albedo slot (lane 184) from the pure packer; 0 / ignored
+    // unless the bindless draw flag (1024) is set (defaults write 0 there).
+    uint32_t bl_slot = 0u;
+    BOOL bl_req = (flags & 1024u) != 0;
+    if (bl_req) {
+        if (!(bl_slot_f >= 0.0f) || bl_slot_f != bl_slot_f) return G3D_E_INPUT;
+        bl_slot = (uint32_t)(bl_slot_f + 0.5f);
+        if (c->bl_cap == 0u || c->bl_tex_buf == nil || c->bl_samp_buf == nil) return G3D_E_INPUT;
+        if (bl_slot >= c->bl_cap) return G3D_E_INPUT;
+    }
+    uu[184] = bl_slot_f;
     // v0.19.0: planar reflection binding. The mirrored-scene texture is bound at
     // texture(11)/sampler(9); its strength rides probe_pad0.x (floats 180..192
     // are otherwise spare) so the pure packer and the 192-float block are
@@ -5631,8 +6128,10 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     }
     uu[180] = (c->planar_tex_id != 0u) ? c->planar_strength : 0.0f;
     BOOL vel = t->has_velocity && c->vel_on != 0u;
+    // v0.22.0: bindless albedo variant (not combined with the velocity MRT).
+    BOOL bindless = bl_req && !vel;
     id<MTLRenderPipelineState> pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples,
-                                                  alpha_test, double_sided, a2c, inst != nil, vel);
+                                                  alpha_test, double_sided, a2c, inst != nil, vel, bindless);
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
     // v0.17.0: depth-test without depth-write for overlay/transparent meshes
@@ -5664,7 +6163,26 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     if (inst) [t->enc setVertexBuffer:inst->buf offset:0 atIndex:3];
     float mf[4] = { alpha_test ? 1.0f : 0.0f, alpha_cutoff, double_sided ? 1.0f : 0.0f, a2c ? 1.0f : 0.0f };
     [t->enc setFragmentBytes:mf length:16 atIndex:2];
-    [t->enc setFragmentTexture:albedo atIndex:0];
+    if (bindless) {
+        // v0.22.0: argument-buffer tables at fragment buffers 3 (textures) and
+        // 4 (samplers); register the table's bound textures with useResource
+        // once per table epoch per frame (re-done if the table changed).
+        [t->enc setFragmentBuffer:c->bl_tex_buf offset:0 atIndex:3];
+        [t->enc setFragmentBuffer:c->bl_samp_buf offset:0 atIndex:4];
+        if (t->bl_epoch != c->bl_epoch) {
+            NSUInteger n = c->bl_texs.count;
+            for (NSUInteger i = 0; i < n; i++) {
+                id<MTLTexture> btx = c->bl_texs[i];
+                if (btx) [t->enc useResource:btx usage:MTLResourceUsageRead];
+            }
+            t->bl_epoch = c->bl_epoch;
+        }
+    }
+    // bindless: the pipeline has no texture(0) (albedo comes from the table);
+    // bind the fixed albedo slot only on the default path.
+    if (!bindless) {
+        [t->enc setFragmentTexture:albedo atIndex:0];
+    }
     [t->enc setFragmentTexture:emissive atIndex:1];
     // v0.6.0: shadow map at texture(2) + nearest clamp sampler at sampler(1).
     // When no shadow is enabled for this draw bind the 1x1 depth=1.0 stand-in
