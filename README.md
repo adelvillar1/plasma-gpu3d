@@ -54,10 +54,43 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.22.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.23.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.23.0 adds the **Wave 15 A4 mesh/object shader pipeline + RT alpha-cutout
+intersection functions** (opt-in; defaults untouched, all 172 prior tests and
+pinned hashes unchanged):
+- **Mesh/object shader pipeline** (`src/draw.blood`, `src/gpu3d_metal.m`):
+  `MeshPipelineOpts { samples, format, payload_floats, object_fn, mesh_fn,
+  fragment_fn }` + `ctx.mesh_pipeline(opts) -> MeshPipeline` wrap
+  `MTLMeshRenderPipelineDescriptor` over a separate mesh MSL module (base +
+  `[[object]] g3d_mesh_obj` / `[[mesh]] g3d_mesh_main`, compiled lazily; the
+  shared module is untouched). `rt.draw_mesh_threadgroups(pipe, cam, opts,
+  grid: MeshletGrid, gx, gy, gz)` dispatches `gx×gy×gz` mesh threadgroups;
+  the built-in trio renders `nx×ny` flat +Z quad meshlets generated in the
+  object/mesh stages through the standard lit-mesh fragment shader
+  (`g3d_mesh_fs`) with the full `MeshOpts` material/shadow/AO/env path. The
+  8×8 meshlet grid renders **byte-identical** to a classic `draw_mesh` of the
+  CPU-built same geometry (max byte diff 0, FNV equal). Mesh PSOs join the
+  binary archive via `addMeshRenderPipelineFunctionsWithDescriptor:`.
+- **RT intersection functions / alpha cutout** (`src/rt.blood`,
+  `g3d_rt_isect` / `g3d_rt_isect_bl`): `RtMaterial.alpha_cut_per_mille: u32`
+  (0 = off; 1..=1000; `RtMaterial.with_alpha_cut`), `RtMaterialOpts`
+  + `intersection_functions: bool`, `rt_alpha_cut_passes` (CPU mirror). A
+  triangle intersection function in a separate RT-IF MSL library samples the
+  material slice **alpha** at the hit UV (mesh/planar/flat UVs) and returns
+  miss below the threshold. Verified on a two-triangle card: transparent
+  texels MISS, opaque texels HIT (512/1024 hits at 32²), the default/off
+  path stays opaque, threshold 0 stays opaque, and the 512² per-slice
+  argument-buffer path matches (512/1024 hits). Flat fallback unchanged.
+- Bench (loaded): mesh shader 1024 one-quad meshlets 20.37 ms vs classic
+  indexed draw 0.37 ms (per-threadgroup launch overhead dominates one-quad
+  meshlets); RT trace 320×220 256² plain 0.266 vs IF 0.296 ms (0.264 M vs
+  0.238 M rays/ms), 512² plain 0.267 vs IF 0.316 ms (0.264 M vs 0.223 M
+  rays/ms), hits 66,440 → 33,220 with cutout. 4 new tests in
+  `tests/wave23_tests.blood` (176 total). Limits/KIs: KI-92, KI-93.
 
 v0.22.0 adds the **Wave 15 A3 bindless + 512² RT material slices** (opt-in;
 defaults untouched, all 168 prior tests and pinned hashes unchanged):
@@ -1581,6 +1614,24 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.23.0: mesh/object shader pipeline + RT alpha-cutout intersection functions (`src/draw.blood`, `src/rt.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v23.blood`, `tests/wave23_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `MeshPipelineOpts { samples, format, payload_floats, object_fn, mesh_fn, fragment_fn }`, `MeshPipelineOpts.default()` | Mesh pipeline options (v0.23.0): `samples` 1/4 (4 only `Rgba16f`), `format` target colour format, `payload_floats` 1..=32 (built-in payload = 4 floats = `float4 cell`), and the object/mesh/fragment MSL function names in the separate mesh module (empty = built-in `g3d_mesh_obj` / `g3d_mesh_main` / `g3d_mesh_fs`). `default()` = 1× `Srgba8`, 4-float payload, built-ins. |
+| `MeshPipeline` | Opaque cached pipeline handle (`@derive(Copy)`). Pass to `draw_mesh_threadgroups`. |
+| `GpuContext.mesh_supported() -> bool` | True when the device supports mesh/object shader pipelines (macOS 13+ Apple family; true on this M4). |
+| `GpuContext.mesh_pipeline(opts) -> MeshPipeline fails { GpuError }` | Builds/caches an `MTLMeshRenderPipelineDescriptor` pipeline (object + mesh + fragment). Mesh MSL module compiled lazily (separate library, base + object/mesh functions). When a binary archive is enabled the descriptor is added with `addMeshRenderPipelineFunctionsWithDescriptor:` (counted in `archive_entries`). `.BadInput` for bad samples/payload; `.UnsupportedFormat` for 4× on `Srgba8`; `.Pipeline` for an unknown function name or PSO failure. |
+| `MeshletGrid { nx, ny, half_x, half_y, z }`, `MeshletGrid.new(nx, ny, half_x, half_y, z)` | Built-in meshlet generator: `nx × ny` flat +Z quads tiling `[-half_x, half_x] × [-half_y, half_y]` at `z` (4 verts / 2 CCW triangles each, normal `(0,0,1)`, UV 0..1 v-down, cell centres `((i+0.5)/nx*2-1)*half_x`, same for y). |
+| `RenderTarget.draw_mesh_threadgroups(pipe, cam, opts, grid, groups_x, groups_y, groups_z) fails { GpuError }` | Dispatches `groups_x × groups_y × groups_z` mesh threadgroups with `pipe` and shades through `g3d_mesh_fs` with the full `MeshOpts` path (uniform/shadows/AO/env/cutout flags; no bindless, no vertex/index buffers, no instancing/wind). `grid` drives the built-in generator; `groups` must match `(grid.nx, grid.ny, 1)` for the full grid (out-of-range meshlets emit nothing). `.BadInput` for invalid cutoff/material fields, bindless, non-finite grid, zero/oversize groups, or a target format/sample mismatch; `.FrameState` without an open frame. |
+| `RtMaterial.alpha_cut_per_mille: u32`, `RtMaterial.with_alpha_cut(m, per_mille) -> RtMaterial` | Per-part alpha-cutout threshold in per-mille (0 = off, 1..=1000; 500 = 0.5). Samples the material texture alpha at the hit UV through a triangle intersection function; below threshold the ray misses. Struct-literal consumers must add the field; `flat()`/`mesh_uv()`/`planar()` fill 0. `rt_material_valid` rejects > 1000. |
+| `RtMaterialOpts.intersection_functions: bool` (default `false`) | Opts-in alpha-cutout intersection functions for `rt_scene_hits_opts` (requires ≥ 1 part with `alpha_cut_per_mille > 0` to take effect). Struct-literal consumers must add the field (`default()`/`hi_res()` fill false). |
+| `rt_alpha_cut_passes(alpha_byte: u8, per_mille: u32) -> bool` | CPU mirror of the intersection-function rule (`alpha_byte/255*1000 >= per_mille`; 0 = pass). |
+| `RtScene.intersection_functions: bool` | True when the scene will trace with the IF path (option on + at least one part has a cutout). Struct-literal consumers must add the field. |
+| `rt_material_records` lane 10 | `alpha_cut_per_mille` (was 0). |
+
+FFI: `gpu3d_ctx_mesh_supported`, `gpu3d_ctx_mesh_pipeline(ctx, fmt, samples, payload_floats, object_fn[u8], mesh_fn[u8], frag_fn[u8])`, `gpu3d_draw_mesh_threadgroups(ctx, target, pipe, gen[f32;8], groups[u64;3], uniforms, flags, alpha_cutoff, albedo, emissive, normal)`; `gpu3d_rt_scene_new_hits_opts` takes a 4th u64 (`intersection_functions`); `gpu3d_rt_info` fills `out[11]` = effective IF flag.
+
 ### v0.22.0: bindless table + MTLTextureViewPool + 512² RT slices (`src/bindless.blood`, `src/rt.blood`, `src/draw.blood`, `src/pack.blood`, `src/gpu3d_metal.m`, `tests/wave22_tests.blood`)
 
 | Signature | Meaning |
@@ -2275,6 +2326,65 @@ values). Opaque frames are identical; the bridge test compares opaque frames
 with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
+
+- **Mesh/object shaders (v0.23.0):** one built-in generator trio only —
+  `g3d_mesh_obj` / `g3d_mesh_main` / `g3d_mesh_fs` with a fixed 4-float
+  payload (`float4 cell`) and 1 object thread + 4 mesh threads per mesh
+  threadgroup; each meshlet is **one quad** (4 verts / 2 tris). The
+  `object_fn`/`mesh_fn`/`fragment_fn` names select functions in the
+  context's separate mesh MSL module (base + built-in trio; there is no
+  custom mesh MSL upload and no way to add functions), so unknown names fail
+  `.Pipeline`. `payload_floats` other than 4 passes validation but the
+  built-in payload layout is 4 floats (a larger value only inflates
+  `payloadMemoryLength`). No instancing, wind, velocity MRT, bindless table
+  or depth-only target path on mesh draws (those draw flags are ignored /
+  rejected; shading is the standard lit-mesh fragment path including shadow,
+  AO, env, cutout flags). `MeshOpts.model`/`normal_mat` transform the
+  generated vertices. Bench: 1024 one-quad meshlets 20.4 ms vs classic 0.37
+  ms — per-threadgroup launch overhead dominates; cluster larger meshlets
+  before using mesh shaders for throughput (KI-92).
+- **RT alpha-cutout intersection functions (v0.23.0):** opt-in via
+  `RtMaterialOpts.intersection_functions` and per-part
+  `RtMaterial.alpha_cut_per_mille > 0`; with the option off, or with no part
+  above 0, the exact v0.18/v0.22 trace path runs (byte-identical). The
+  cutout source is the material texture's **alpha** channel resampled into
+  the material slice (the slice copy now preserves RGBA; hit shading still
+  reads RGB only) — there is no separate cutout texture, and a part with no
+  material texture never culls. Only mesh/planar/flat UVs as in the hit
+  shader; threshold is per-part (`rt_material_valid` rejects > 1000), the
+  sampled alpha is linear (sRGB alpha is linear) and clamped by the linear
+  clamp sampler; slice resampling blurs the mask at 256²/512² (as with
+  albedo). One triangle intersection function per material-table layout
+  (`g3d_rt_isect` for 256² array, `g3d_rt_isect_bl` for 512² per-slice
+  argument buffer); all geometries use function-table index 0 (no per-part
+  function; no instancing tag / TLAS); the function reads the material table
+  through an argument buffer at `buffer(3)` because
+  `MTLIntersectionFunctionTable` has no `setTexture`/`setSampler`. The IF MSL
+  module is a separate lazily compiled RT library (not warmed by
+  `rt_warm_begin`, not cached by the binary archive); the IF trace pipelines
+  join the archive when enabled. Function table + cutout argument buffer are
+  cached per scene and rebuilt on format/mode change. Reflected (`Reflect`)
+  mode uses the same IF path on both rays. Measured +11% (256², 0.296 vs
+  0.266 ms) / +18% (512², 0.316 vs 0.267 ms) per 320×220 trace with 512 of
+  1024 rays culled (KI-93).
+- **M4 / TBDR note (v0.23.0 probe, scratch `TBDR_PROBE.md`):** memoryless
+  storage works for 1×/4× colour and depth attachments (`allocatedSize` 0;
+  4× MSAA colour + memoryless depth resolved to a 1× target with correct
+  pixels; `MultisampleResolve`/`DontCare` only — a memoryless target cannot
+  be stored). Tile render pipelines run only with
+  `threadgroupSizeMatchesTileSize = YES` and `maxTotalThreadsPerThreadgroup
+  ≥ tile pixels` (1024 on the observed 32×32 tile); smaller dispatches are
+  silent no-ops. Tile fragments can read + rewrite the tile colour through
+  `[[color(0)]]` (same framebuffer-fetch path as normal fragments), and
+  raster order groups compile and run. Explicit `[[imageblock_data]]` structs
+  (fields require `[[raster_order_group(n)]]`) compile, size as
+  `16 + 16·N` B per sample (`imageblockMemoryLengthForDimensions = px ×
+  sampleLength`), and run, but in the probed syntax are not aliased to the
+  colour attachment. Programmable 4× sample positions work with memoryless
+  depth (changed 1024 edge pixels). Budget for v0.25's on-chip G-buffer:
+  ~32 B/px per 32 KB tile-memory limit (fits one float4 + overhead), so plan
+  around `[[color(0)]]` fetch + memoryless attachments rather than one big
+  imageblock.
 
 - **Bindless (v0.22.0):** argument-buffer/table path is **albedo only** (the
   separate `g3d_mesh_bindless_fs` module still takes the fixed texture/sampler

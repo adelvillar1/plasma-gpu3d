@@ -448,7 +448,7 @@ test "wave15 v022 rt 512px material slices: hi_res budget, hits match 256px colo
 
         // error cases: 512² under a 256² budget, bad slice_px, max_slices 0,
         // 2 textured parts over max_slices 1, budget ceiling
-        let tiny = RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 1048575u64 }
+        let tiny = RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 1048575u64, intersection_functions: false }
         let e_budget = try {
             let _ = ctx.rt_scene_hits_opts(parts.view_of(), tiny)?
             0u64
@@ -457,7 +457,7 @@ test "wave15 v022 rt 512px material slices: hi_res budget, hits match 256px colo
             _ => 2u64
         }
         assert e_budget == 1u64
-        let badpx = RtMaterialOpts { slice_px: 384u64, max_slices: 64u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+        let badpx = RtMaterialOpts { slice_px: 384u64, max_slices: 64u64, max_bytes: 64u64 * 1024u64 * 1024u64, intersection_functions: false }
         let e_px = try {
             let _ = ctx.rt_scene_hits_opts(parts.view_of(), badpx)?
             0u64
@@ -466,7 +466,7 @@ test "wave15 v022 rt 512px material slices: hi_res budget, hits match 256px colo
             _ => 2u64
         }
         assert e_px == 1u64
-        let no_sl = RtMaterialOpts { slice_px: 512u64, max_slices: 0u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+        let no_sl = RtMaterialOpts { slice_px: 512u64, max_slices: 0u64, max_bytes: 64u64 * 1024u64 * 1024u64, intersection_functions: false }
         let e_sl = try {
             let _ = ctx.rt_scene_hits_opts(parts.view_of(), no_sl)?
             0u64
@@ -478,7 +478,7 @@ test "wave15 v022 rt 512px material slices: hi_res budget, hits match 256px colo
         let parts2 = Vec.with_capacity<RtPart>(2u64)
         parts2.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
         parts2.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
-        let one = RtMaterialOpts { slice_px: 512u64, max_slices: 1u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+        let one = RtMaterialOpts { slice_px: 512u64, max_slices: 1u64, max_bytes: 64u64 * 1024u64 * 1024u64, intersection_functions: false }
         let e_cnt = try {
             let _ = ctx.rt_scene_hits_opts(parts2.view_of(), one)?
             0u64
@@ -487,7 +487,7 @@ test "wave15 v022 rt 512px material slices: hi_res budget, hits match 256px colo
             _ => 2u64
         }
         assert e_cnt == 1u64
-        let over = RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 257u64 * 1024u64 * 1024u64 }
+        let over = RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 257u64 * 1024u64 * 1024u64, intersection_functions: false }
         let e_ceiling = try {
             let _ = ctx.rt_scene_hits_opts(parts.view_of(), over)?
             0u64

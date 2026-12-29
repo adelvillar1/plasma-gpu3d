@@ -85,6 +85,16 @@ pub struct RtMaterial {
     pub emissive: f32
     /// Overlay the facade window grid on the hit albedo.
     pub facade_grid: bool
+    /// Alpha-cutout threshold in per-mille (v0.23.0; `0` = disabled, `1..=1000`;
+    /// 500 = the usual 0.5 cutoff). When `> 0` and the trace scene was built
+    /// with `RtMaterialOpts.intersection_functions = true`, hits sample the
+    /// material texture's **alpha** at the hit UV through a triangle
+    /// intersection function and reject texels whose `alpha * 1000 <` this
+    /// threshold (ray MISSES / continues to the next hit). With `0` or with
+    /// intersection functions off the part is always opaque (v0.18 behaviour).
+    /// Struct-literal consumers must add this field (`RtMaterial.flat()` /
+    /// `mesh_uv` / `planar` fill 0).
+    pub alpha_cut_per_mille: u32
 }
 
 /// Floats per packed material record (`rt_material_records`).
@@ -97,7 +107,7 @@ pub const RT_MATERIAL_PX: u64 = 256
 /// Maximum number of material-array slices (textured parts per scene).
 pub const RT_MATERIAL_MAX_SLICES: u64 = 64
 
-/// Flat material: no texture, `UvMap.Flat`, roughness 1, no emissive.
+/// Flat material: no texture, `UvMap.Flat`, roughness 1, no emissive, no cutout.
 pub fn RtMaterial.flat() -> RtMaterial {
     RtMaterial {
         texture: .None,
@@ -105,6 +115,7 @@ pub fn RtMaterial.flat() -> RtMaterial {
         roughness: 1.0,
         emissive: 0.0,
         facade_grid: false,
+        alpha_cut_per_mille: 0u32,
     }
 }
 
@@ -116,6 +127,7 @@ pub fn RtMaterial.mesh_uv(texture: Texture, roughness: f32) -> RtMaterial {
         roughness: roughness,
         emissive: 0.0,
         facade_grid: false,
+        alpha_cut_per_mille: 0u32,
     }
 }
 
@@ -128,15 +140,32 @@ pub fn RtMaterial.planar(texture: Texture, axis: u64, scale_m: f32, offset: [f32
         roughness: roughness,
         emissive: 0.0,
         facade_grid: false,
+        alpha_cut_per_mille: 0u32,
+    }
+}
+
+/// Returns a copy of `m` with alpha cutout enabled at `per_mille` (v0.23.0;
+/// `1..=1000`, 500 = 0.5 alpha cutoff). No effect without a material texture
+/// or without `RtMaterialOpts.intersection_functions`.
+pub fn RtMaterial.with_alpha_cut(m: RtMaterial, per_mille: u32) -> RtMaterial {
+    RtMaterial {
+        texture: m.texture,
+        uv: m.uv,
+        roughness: m.roughness,
+        emissive: m.emissive,
+        facade_grid: m.facade_grid,
+        alpha_cut_per_mille: per_mille,
     }
 }
 
 /// True when `m` is a valid hit material: finite `roughness` in `[0, 1]`,
-/// finite `emissive >= 0`, and for `UvMap.Planar` a finite `scale_m > 0`, an
-/// `axis <= 2` and finite offsets. `RtMaterial.flat()` is valid.
+/// finite `emissive >= 0`, `alpha_cut_per_mille <= 1000`, and for
+/// `UvMap.Planar` a finite `scale_m > 0`, an `axis <= 2` and finite offsets.
+/// `RtMaterial.flat()` is valid.
 pub fn rt_material_valid(m: RtMaterial) -> bool {
     let ok = m.roughness - m.roughness == 0.0 && m.roughness >= 0.0 && m.roughness <= 1.0
     let ok = ok && m.emissive - m.emissive == 0.0 && m.emissive >= 0.0
+    let ok = ok && m.alpha_cut_per_mille <= 1000u32
     match m.uv {
         .Planar { axis: ax, scale_m: sm, offset: off } => {
             let uv_ok = sm - sm == 0.0 && sm > 0.0
@@ -146,6 +175,18 @@ pub fn rt_material_valid(m: RtMaterial) -> bool {
         }
         _ => ok
     }
+}
+
+/// CPU mirror of the intersection-function alpha-cutout rule (v0.23.0):
+/// `true` when a texel with alpha byte `alpha_byte` passes the per-mille
+/// threshold `per_mille` (`0` = always passes / no cutout). The MSL
+/// intersection function compares `(alpha_byte / 255) * 1000 >= per_mille`;
+/// texels that fail make the ray miss.
+pub fn rt_alpha_cut_passes(alpha_byte: u8, per_mille: u32) -> bool {
+    if per_mille == 0u32 {
+        return true
+    }
+    alpha_byte.to_f32() / 255.0 * 1000.0 >= per_mille.to_f32()
 }
 
 /// Planar world-space UV of a hit at `p` for `uv = .Planar { axis, scale_m,
@@ -185,9 +226,10 @@ pub fn rt_bary_uv(uv0: (f32, f32), uv1: (f32, f32), uv2: (f32, f32), bx: f32, by
 
 /// Packs one `RtPart` material into `RT_MATERIAL_FLOATS` (12) floats for the
 /// bridge: `[uv mode (0 mesh, 1 planar, 2 flat), axis, scale_m, roughness,
-/// emissive, facade (0/1), offset_u, offset_v, uv_scale_u, uv_scale_v, 0, 0]`
-/// (`uv_scale` is `1, 1`: the array slice holds the whole tile). Parts with no
-/// texture pack the same record; the bridge marks the slice absent.
+/// emissive, facade (0/1), offset_u, offset_v, uv_scale_u, uv_scale_v,
+/// alpha_cut_per_mille, 0]` (`uv_scale` is `1, 1`: the array slice holds the
+/// whole tile). Parts with no texture pack the same record; the bridge marks
+/// the slice absent.
 pub fn rt_material_records(parts: [RtPart]) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(parts.len() * RT_MATERIAL_FLOATS)
     for i in 0..parts.len() {
@@ -223,7 +265,7 @@ pub fn rt_material_records(parts: [RtPart]) -> Vec<f32> {
         out.push(off1)
         out.push(1.0)
         out.push(1.0)
-        out.push(0.0)
+        out.push(m.alpha_cut_per_mille.to_f32())
         out.push(0.0)
     }
     out
@@ -262,6 +304,10 @@ pub struct RtScene {
     /// Ray-hit side-buffer bytes (v0.18.0: flat pos+normal+uv copy, flat index
     /// copy, per-geometry record table; 0 for a `rt_scene` build).
     pub hit_bytes: u64
+    /// True when the scene traces with alpha-cutout intersection functions
+    /// (v0.23.0: built with `opts.intersection_functions = true` and at least
+    /// one part has `alpha_cut_per_mille > 0`).
+    pub intersection_functions: bool
 }
 
 /// Stats snapshot of an `RtScene` (v0.16.0): build/refit metrics plus the
@@ -388,6 +434,7 @@ pub fn GpuContext.rt_scene(ctx: GpuContext, parts: [RtPart]) -> RtScene needs { 
         build_ms: out[3].to_f64(),
         material_bytes: 0u64,
         hit_bytes: 0u64,
+        intersection_functions: false,
     }
 }
 
@@ -403,18 +450,25 @@ pub struct RtMaterialOpts {
     /// (`256²` × 64 slices); `hi_res()` uses 64 MiB (`512²` × 64 slices).
     /// Hard ceiling 256 MiB.
     pub max_bytes: u64
+    /// Alpha-cutout intersection functions (v0.23.0; default `false` = exact
+    /// v0.18/v0.22 path). When `true` and at least one part has
+    /// `alpha_cut_per_mille > 0`, the trace builds a triangle intersection
+    /// function table and traces with the separate RT-IF MSL library: hits
+    /// sample the material texture alpha at the hit UV and miss below the
+    /// threshold. Struct-literal consumers must add this field.
+    pub intersection_functions: bool
 }
 
 /// Default material options: 256² slices, 64-slice cap, 16 MiB budget — the
 /// exact v0.18.0 material-array behaviour (`rt_scene_hits`).
 pub fn RtMaterialOpts.default() -> RtMaterialOpts {
-    RtMaterialOpts { slice_px: 256u64, max_slices: 64u64, max_bytes: 16u64 * 1024u64 * 1024u64 }
+    RtMaterialOpts { slice_px: 256u64, max_slices: 64u64, max_bytes: 16u64 * 1024u64 * 1024u64, intersection_functions: false }
 }
 
 /// 512² material slices (v0.22.0): 512 px resolution, 64-slice cap, 64 MiB
 /// budget (64 × 512² × 4 B), the argument-buffer bindless path.
 pub fn RtMaterialOpts.hi_res() -> RtMaterialOpts {
-    RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+    RtMaterialOpts { slice_px: 512u64, max_slices: 64u64, max_bytes: 64u64 * 1024u64 * 1024u64, intersection_functions: false }
 }
 
 /// Builds an `RtScene` **with ray-hit material data** (v0.18.0): the same
@@ -502,10 +556,11 @@ pub fn GpuContext.rt_scene_hits_opts(ctx: GpuContext, parts: [RtPart], opts: RtM
         fail .UnsupportedFormat
     }
     let recs = rt_material_records(parts)
-    let mopts = Vec.with_capacity<u64>(3u64)
+    let mopts = Vec.with_capacity<u64>(4u64)
     mopts.push(opts.slice_px)
     mopts.push(opts.max_slices)
     mopts.push(opts.max_bytes)
+    mopts.push(if opts.intersection_functions { 1u64 } else { 0u64 })
     let rc = GpuMetal.gpu3d_rt_scene_new_hits_opts(ctx.handle, ids.view_of(), recs.view_of(), tex_ids.view_of(), mopts.view_of())
     if rc < 0i64 {
         fail map_error(rc)
@@ -528,6 +583,7 @@ pub fn GpuContext.rt_scene_hits_opts(ctx: GpuContext, parts: [RtPart], opts: RtM
         build_ms: out[3].to_f64(),
         material_bytes: out[8].to_u64(),
         hit_bytes: out[9].to_u64(),
+        intersection_functions: out[11] > 0.5,
     }
 }
 

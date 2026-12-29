@@ -1283,3 +1283,224 @@ pub fn RenderTarget.draw_textured_quad_corners(
         fail map_error(rc)
     }
 }
+
+// --- v0.23.0: mesh/object shader pipeline (MTLMeshRenderPipelineDescriptor) ---
+
+/// Options for `GpuContext.mesh_pipeline` (v0.23.0).
+///
+/// A mesh pipeline runs a Metal object shader (`[[object]]`), a mesh shader
+/// (`[[mesh]]`) and a fragment shader on one mesh threadgroup grid — no vertex
+/// or index buffers. The built-in trio (`default()` names) renders a grid of
+/// flat +Z quad meshlets generated in the object/mesh stages (`MeshletGrid`)
+/// through the standard lit-mesh fragment shader, so output matches a classic
+/// `draw_mesh` of the same geometry. `object_fn`/`mesh_fn`/`fragment_fn` name
+/// functions in the context's separate mesh MSL module (compiled lazily; the
+/// built-ins are the only functions shipped in v0.23.0 — unknown names fail
+/// `.Pipeline`). `payload_floats` is the object→mesh payload size in floats
+/// (1..=32; the built-in payload is 4 floats = `float4 cell`).
+/// Struct-literal consumers must add fields; `MeshPipelineOpts.default()` uses
+/// `samples = 1`, `format = .Srgba8`, `payload_floats = 4` and the built-in
+/// names.
+pub struct MeshPipelineOpts {
+    /// Sample count: `1` or `4` (`4` requires `format = .Rgba16f`).
+    pub samples: u64
+    /// Target colour format the pipeline is built for (`Srgba8` / `Rgba16f`).
+    pub format: TargetFormat
+    /// Object→mesh payload length in floats (`1..=32`; built-in = 4).
+    pub payload_floats: u64
+    /// Object shader function name (empty = built-in `g3d_mesh_obj`).
+    pub object_fn: str
+    /// Mesh shader function name (empty = built-in `g3d_mesh_main`).
+    pub mesh_fn: str
+    /// Fragment shader function name (empty = built-in `g3d_mesh_fs`).
+    pub fragment_fn: str
+}
+
+/// Default mesh pipeline options: 1x MSAA `Srgba8`, 4-float payload, built-in
+/// `g3d_mesh_obj` / `g3d_mesh_main` / `g3d_mesh_fs`.
+pub fn MeshPipelineOpts.default() -> MeshPipelineOpts {
+    MeshPipelineOpts {
+        samples: 1u64,
+        format: .Srgba8,
+        payload_floats: 4u64,
+        object_fn: "",
+        mesh_fn: "",
+        fragment_fn: "",
+    }
+}
+
+/// Handle to a cached mesh render pipeline (`GpuContext.mesh_pipeline`).
+/// Pass it to `RenderTarget.draw_mesh_threadgroups`.
+@derive(Copy)
+pub struct MeshPipeline {
+    priv id: u64
+}
+
+/// Procedural meshlet grid for the built-in mesh shaders (v0.23.0): `nx × ny`
+/// quad meshlets tiling `[-half_x, half_x] × [-half_y, half_y]` in the plane
+/// `z = z`. Each meshlet is one flat quad facing +Z (4 vertices, 2 CCW
+/// triangles, normal `(0, 0, 1)`, UV `0..1`, v down) centred at
+/// `((i + 0.5) / nx * 2 - 1) * half_x`, `((j + 0.5) / ny * 2 - 1) * half_y`.
+/// Use power-of-two counts/extents for exact f32 parity with a CPU-built mesh.
+@derive(Copy)
+pub struct MeshletGrid {
+    /// Meshlets along X (`>= 1`).
+    pub nx: u64
+    /// Meshlets along Y (`>= 1`).
+    pub ny: u64
+    /// Half extent of the grid along X (world units, finite, `> 0`).
+    pub half_x: f32
+    /// Half extent of the grid along Y (world units, finite, `> 0`).
+    pub half_y: f32
+    /// World Z of every quad (finite).
+    pub z: f32
+}
+
+/// Builds a `MeshletGrid` from `(nx, ny, half_x, half_y, z)`.
+pub fn MeshletGrid.new(nx: u64, ny: u64, half_x: f32, half_y: f32, z: f32) -> MeshletGrid {
+    MeshletGrid { nx: nx, ny: ny, half_x: half_x, half_y: half_y, z: z }
+}
+
+/// True when the device supports mesh/object shader pipelines (macOS 13+ on
+/// the Apple GPU family). Reads a device capability only; compiles nothing.
+pub fn GpuContext.mesh_supported(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ctx_mesh_supported(ctx.handle) != 0i64
+}
+
+/// Builds (or returns from cache) a mesh render pipeline (v0.23.0). The mesh
+/// MSL module is compiled lazily on the first call from the shared base source
+/// plus the object/mesh functions (a separate library — the default render path
+/// is untouched). When a binary archive is enabled the pipeline is added with
+/// `addMeshRenderPipelineFunctionsWithDescriptor:` and counted in
+/// `archive_entries`. Fails `.BadInput` for an unsupported sample count/format
+/// or payload outside `1..=32`, `.Pipeline` when a named function is missing or
+/// the pipeline fails to build.
+pub fn GpuContext.mesh_pipeline(ctx: GpuContext, opts: MeshPipelineOpts) -> MeshPipeline needs { gpu3d.GpuMetal } fails { GpuError } {
+    if opts.samples != TARGET_SAMPLES_1X && opts.samples != TARGET_SAMPLES_4X {
+        fail .BadInput
+    }
+    if opts.samples == TARGET_SAMPLES_4X && opts.format is .Srgba8 {
+        fail .UnsupportedFormat
+    }
+    if opts.payload_floats == 0u64 || opts.payload_floats > 32u64 {
+        fail .BadInput
+    }
+    let kind: u64 = match opts.format {
+        .Srgba8 => 0u64
+        .Rgba16f => 1u64
+    }
+    let ob = std.bytes.of_str(opts.object_fn)
+    let mb = std.bytes.of_str(opts.mesh_fn)
+    let fb = std.bytes.of_str(opts.fragment_fn)
+    let rc = GpuMetal.gpu3d_ctx_mesh_pipeline(ctx.handle, kind, opts.samples, opts.payload_floats, ob.view_of(), mb.view_of(), fb.view_of())
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    MeshPipeline { id: rc.to_u64() }
+}
+
+/// Draws `groups_x * groups_y * groups_z` mesh threadgroups with a mesh
+/// pipeline (v0.23.0): the object shader runs once per grid position and
+/// writes the payload, the mesh shader emits the triangles, and the lit-mesh
+/// fragment shader shades them with `opts` exactly like `draw_mesh` (uniform
+/// block, shadow, AO, env, cutout flags). `grid` drives the built-in meshlet
+/// generator (ignored by custom shader names); the dispatch size is
+/// `(groups_x, groups_y, groups_z)` (each `1..=1048576`; built-in grid groups
+/// are normally `(grid.nx, grid.ny, 1)`, out-of-range meshlets emit nothing).
+///
+/// The pipeline's `format`/`samples` must match the open target (`.BadInput`
+/// otherwise). Fails `.BadInput` for invalid `alpha_cutoff`, invalid material
+/// fields, `opts.bindless_textures` (not supported on the mesh path), a
+/// non-finite grid or zero/oversize groups; `.FrameState` without an open
+/// frame; `.BadHandle` for a stale pipeline.
+pub fn RenderTarget.draw_mesh_threadgroups(
+    rt: RenderTarget,
+    pipe: MeshPipeline,
+    cam: Camera,
+    opts: MeshOpts,
+    grid: MeshletGrid,
+    groups_x: u64,
+    groups_y: u64,
+    groups_z: u64,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !alpha_cutoff_valid(opts.alpha_cutoff) {
+        fail .BadInput
+    }
+    if !mat_params_valid(opts) {
+        fail .BadInput
+    }
+    if opts.bindless_textures {
+        fail .BadInput
+    }
+    if grid.nx == 0u64 || grid.ny == 0u64 {
+        fail .BadInput
+    }
+    if !(grid.half_x > 0.0) || !(grid.half_y > 0.0) {
+        fail .BadInput
+    }
+    if grid.half_x - grid.half_x != 0.0 || grid.half_y - grid.half_y != 0.0 || grid.z - grid.z != 0.0 {
+        fail .BadInput
+    }
+    if groups_x == 0u64 || groups_y == 0u64 || groups_z == 0u64 {
+        fail .BadInput
+    }
+    if groups_x > 1048576u64 || groups_y > 1048576u64 || groups_z > 1048576u64 {
+        fail .BadInput
+    }
+    let uniforms = mesh_uniforms_for(rt, cam, opts, false)?
+    let gen = Vec.with_capacity<f32>(8u64)
+    gen.push(grid.nx.to_f32())
+    gen.push(grid.ny.to_f32())
+    gen.push(grid.half_x)
+    gen.push(grid.half_y)
+    gen.push(grid.z)
+    gen.push(0.0)
+    gen.push(0.0)
+    gen.push(0.0)
+    let groups = Vec.with_capacity<u64>(3u64)
+    groups.push(groups_x)
+    groups.push(groups_y)
+    groups.push(groups_z)
+    let albedo_id: u64 = match opts.albedo {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let emissive_id: u64 = match opts.emissive_map {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let normal_id: u64 = match opts.normal_texture {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let flags: u64 =
+        (if opts.cull_back { 1u64 } else { 0u64 })
+        + (if opts.depth_test { 2u64 } else { 0u64 })
+        + (if opts.blend_alpha { 4u64 } else { 0u64 })
+        + (if opts.ao { 8u64 } else { 0u64 })
+        + (if opts.alpha_test { 16u64 } else { 0u64 })
+        + (if opts.double_sided { 32u64 } else { 0u64 })
+        + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
+        + (if opts.depth_write { 0u64 } else { 128u64 })
+        + (match opts.depth_func {
+            .LessEqualWrite => 0u64
+            .Always => 512u64
+            .EqualNoWrite => 256u64
+        })
+    let rc = GpuMetal.gpu3d_draw_mesh_threadgroups(
+        rt.ctx.handle,
+        rt.id,
+        pipe.id,
+        gen.view_of(),
+        groups.view_of(),
+        uniforms.view_of(),
+        flags,
+        opts.alpha_cutoff,
+        albedo_id,
+        emissive_id,
+        normal_id,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

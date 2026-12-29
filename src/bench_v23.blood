@@ -1,0 +1,262 @@
+/// v0.23.0 feature bench scenes (Wave 15 batch 2): mesh/object shader pipeline
+/// vs classic indexed draw for N quad meshlets, and RT alpha-cutout
+/// intersection functions vs the plain trace (256² and 512² material slices).
+/// Called from `bench_run` (src/bench.blood); every scene is min-of-N after 2
+/// warm-ups and reported as a single annotated `v023` line.
+namespace gpu3d
+
+const B23_FRAMES: u64 = 7
+const B23_WARMUP: u64 = 2
+
+priv fn b23_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b23_quad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 16u64 * 16u64 * 4u64
+    let v = Vec.with_capacity<u8>(n)
+    let y = 0u64
+    while y < 16u64 {
+        let x = 0u64
+        while x < 16u64 {
+            let c = if ((x / 4u64) + (y / 4u64)) % 2u64 == 0u64 { 220u8 } else { 40u8 }
+            v.push(c)
+            v.push(c / 2u8)
+            v.push(c / 3u8)
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 16u64, 16u64, true)?
+}
+
+/// 8x8 white card texture: alpha 0 on the left half, 255 on the right half.
+priv fn b23_alpha_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    let y = 0u64
+    while y < 8u64 {
+        let x = 0u64
+        while x < 8u64 {
+            v.push(255u8)
+            v.push(255u8)
+            v.push(255u8)
+            if x < 4u64 { v.push(0u8) } else { v.push(255u8) }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 8u64, 8u64, true)?
+}
+
+priv fn b23_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-2.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    pos.push(-2.0)
+    pos.push(-2.0)
+    pos.push(0.0)
+    pos.push(2.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    pos.push(2.0)
+    pos.push(-2.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Classic CPU-built meshlet grid (same geometry as the mesh shaders).
+priv fn b23_grid_mesh(ctx: GpuContext, nx: u64, ny: u64, hx: f32, hy: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let vcount = nx * ny * 4u64
+    let pos = Vec.with_capacity<f32>(vcount * 3u64)
+    let nrm = Vec.with_capacity<f32>(vcount * 3u64)
+    let uv = Vec.with_capacity<f32>(vcount * 2u64)
+    let idx = Vec.with_capacity<u32>(nx * ny * 6u64)
+    let j = 0u64
+    while j < ny {
+        let i = 0u64
+        while i < nx {
+            let cx = ((i.to_f32() + 0.5) / nx.to_f32() * 2.0 - 1.0) * hx
+            let cy = ((j.to_f32() + 0.5) / ny.to_f32() * 2.0 - 1.0) * hy
+            let qhx = hx / nx.to_f32()
+            let qhy = hy / ny.to_f32()
+            let base = (j * nx + i) * 4u64
+            let qxs: [f32; 4] = [-1.0, 1.0, 1.0, -1.0]
+            let qys: [f32; 4] = [-1.0, -1.0, 1.0, 1.0]
+            let uus: [f32; 4] = [0.0, 1.0, 1.0, 0.0]
+            let vvs: [f32; 4] = [1.0, 1.0, 0.0, 0.0]
+            let k = 0u64
+            while k < 4u64 {
+                pos.push(cx + qxs[k] * qhx)
+                pos.push(cy + qys[k] * qhy)
+                pos.push(0.0)
+                nrm.push(0.0)
+                nrm.push(0.0)
+                nrm.push(1.0)
+                uv.push(uus[k])
+                uv.push(vvs[k])
+                k += 1u64
+            }
+            let b32 = base.to_u32()
+            idx.push(b32)
+            idx.push(b32 + 1u32)
+            idx.push(b32 + 2u32)
+            idx.push(b32)
+            idx.push(b32 + 2u32)
+            idx.push(b32 + 3u32)
+            i += 1u64
+        }
+        j += 1u64
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+pub fn bench_v23(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let w = 640u64
+    let h = 440u64
+    let rt = ctx.target(w, h)?
+    let tex = b23_quad_tex(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.2, 0.3, 1.0)
+    o.sun_color = [1.0, 0.95, 0.9]
+    o.ambient = [0.05, 0.05, 0.06]
+
+    // ---- mesh pipeline vs classic draw: 32x32 = 1024 quad meshlets ----
+    let nx = 32u64
+    let ny = 32u64
+    let n_meshlets = nx * ny
+    let classic = b23_grid_mesh(ctx, nx, ny, 2.0, 2.0)?
+    let pipe = ctx.mesh_pipeline(MeshPipelineOpts.default())?
+    let grid = MeshletGrid.new(nx, ny, 2.0, 2.0, 0.0)
+    let mesh_ok = ctx.mesh_supported()
+    // warm-ups
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(classic, cam, o)?
+    rt.end_frame()?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh_threadgroups(pipe, cam, o, grid, nx, ny, 1u64)?
+    rt.end_frame()?
+    let classic_min = 1.0e9
+    let mesh_min = 1.0e9
+    let i = 0u64
+    while i < B23_FRAMES {
+        let t0 = std.perf.now_ns()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(classic, cam, o)?
+        rt.end_frame()?
+        let cms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        let t1 = std.perf.now_ns()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_threadgroups(pipe, cam, o, grid, nx, ny, 1u64)?
+        rt.end_frame()?
+        let mms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+        if i >= B23_WARMUP {
+            if cms < classic_min { classic_min = cms }
+            if mms < mesh_min { mesh_min = mms }
+        }
+        i += 1u64
+    }
+
+    // ---- RT intersection functions vs plain: 320x220 cutout card ----
+    let rt_ok = ctx.rt_supports()
+    let r256_plain = 1.0e9
+    let r256_if = 1.0e9
+    let r512_plain = 1.0e9
+    let r512_if = 1.0e9
+    let rays = 0u64
+    let hits_plain = 0u64
+    let hits_if = 0u64
+    if rt_ok {
+        let out = ctx.target(320u64, 220u64)?
+        let quad = b23_quad(ctx)?
+        let atex = b23_alpha_tex(ctx)?
+        let mat = RtMaterial.with_alpha_cut(RtMaterial.mesh_uv(atex, 0.4), 500u32)
+        let parts = Vec.with_capacity<RtPart>(1u64)
+        parts.push(rt_part_material(quad, mat))
+        let plain = RtMaterialOpts.default()
+        let op_if = RtMaterialOpts.default()
+        op_if.intersection_functions = true
+        let hi_plain = RtMaterialOpts.hi_res()
+        let hi_if = RtMaterialOpts.hi_res()
+        hi_if.intersection_functions = true
+        let s_p = ctx.rt_scene_hits_opts(parts.view_of(), plain)?
+        let s_i = ctx.rt_scene_hits_opts(parts.view_of(), op_if)?
+        let s_hp = ctx.rt_scene_hits_opts(parts.view_of(), hi_plain)?
+        let s_hi = ctx.rt_scene_hits_opts(parts.view_of(), hi_if)?
+        let rig = MeshOpts.default()
+        rig.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        rig.sun_color = [0.0, 1.0, 0.0]
+        rig.ambient = [0.0, 0.0, 0.0]
+        let to = RtTraceOpts.default()
+        to.rig = rig
+        to.clear = [1.0, 0.0, 0.0, 1.0]
+        to.max_distance_m = 50.0
+        let j = 0u64
+        while j < B23_FRAMES {
+            let t0 = std.perf.now_ns()
+            let stp = ctx.rt_trace(out, cam, s_p, to)?
+            let d0 = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            let t1 = std.perf.now_ns()
+            let sti = ctx.rt_trace(out, cam, s_i, to)?
+            let d1 = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+            let t2 = std.perf.now_ns()
+            let _ = ctx.rt_trace(out, cam, s_hp, to)?
+            let d2 = (std.perf.now_ns() - t2).to_f64() / 1000000.0
+            let t3 = std.perf.now_ns()
+            let _ = ctx.rt_trace(out, cam, s_hi, to)?
+            let d3 = (std.perf.now_ns() - t3).to_f64() / 1000000.0
+            rays = stp.rays
+            hits_plain = stp.hits
+            hits_if = sti.hits
+            if j >= B23_WARMUP {
+                if d0 < r256_plain { r256_plain = d0 }
+                if d1 < r256_if { r256_if = d1 }
+                if d2 < r512_plain { r512_plain = d2 }
+                if d3 < r512_if { r512_if = d3 }
+            }
+            j += 1u64
+        }
+        s_p.release(ctx)?
+        s_i.release(ctx)?
+        s_hp.release(ctx)?
+        s_hi.release(ctx)?
+        out.release()?
+        quad.release(ctx)?
+        atex.release(ctx)?
+    }
+    let rpm256_plain = if r256_plain > 0.0 { rays.to_f64() / r256_plain } else { 0.0 }
+    let rpm256_if = if r256_if > 0.0 { rays.to_f64() / r256_if } else { 0.0 }
+    let rpm512_plain = if r512_plain > 0.0 { rays.to_f64() / r512_plain } else { 0.0 }
+    let rpm512_if = if r512_if > 0.0 { rays.to_f64() / r512_if } else { 0.0 }
+    let ok = mesh_ok && classic_min < 1.0e8 && mesh_min < 1.0e8 && (!rt_ok || (r256_plain < 1.0e8 && r256_if < 1.0e8 && r512_plain < 1.0e8 && r512_if < 1.0e8))
+    b23_out("v023 mesh meshlets=${n_meshlets} classic_ms=${classic_min} meshsh_ms=${mesh_min} rt256_plain_ms=${r256_plain} rt256_if_ms=${r256_if} rt512_plain_ms=${r512_plain} rt512_if_ms=${r512_if} rays=${rays} hits_plain=${hits_plain} hits_if=${hits_if} rays_per_ms_256_plain=${rpm256_plain} rays_per_ms_256_if=${rpm256_if} rays_per_ms_512_plain=${rpm512_plain} rays_per_ms_512_if=${rpm512_if} gate_ok=${ok}\n")
+    rt.release()?
+    tex.release(ctx)?
+    classic.release(ctx)?
+    ok
+}

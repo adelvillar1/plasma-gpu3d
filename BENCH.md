@@ -982,3 +982,30 @@ v022 bindless 256_draws_ms fixed=5.59625 bindless=6.177125 rt256_ms=0.0628749877
 - **View pool:** `MTLTextureViewPool` + view slot → `MTLResourceID` verified on
   this M4 (Metal 4 family, macOS 27.2.1); no classic-draw cost (not used by
   draws yet — hookup lands with the MTL4 encoder work A8).
+
+
+## v0.23.0 — mesh/object shaders + RT alpha-cutout intersection functions (loaded, annotated)
+
+Host: Apple M4, `blood test . --release -k "release bench" --show-output`, **host
+load average 3.75 / 2.97 / 2.94** (shared machine, single bench run; mesh scene
+and RT scenes min-of-5 after 2 warmups; RT timings are wall around the
+trace pass's commit+wait, matching the v0.18/v0.22 RT lines):
+
+```text
+v023 mesh meshlets=1024 classic_ms=0.370084 meshsh_ms=20.372833 rt256_plain_ms=0.266208 rt256_if_ms=0.296125 rt512_plain_ms=0.266583 rt512_if_ms=0.31575 rays=70400 hits_plain=66440 hits_if=33220 rays_per_ms_256_plain=264454.86236326484 rays_per_ms_256_if=237737.44195863232 rays_per_ms_512_plain=264082.85599606874 rays_per_ms_512_if=222961.20348376883 gate_ok=true
+```
+
+- **Mesh vs classic (1024 one-quad meshlets, 640×440):** classic indexed
+  draw 0.37 ms vs mesh pipeline 20.37 ms wall. The built-in meshlet is a
+  single quad per threadgroup (1 object thread + 4 mesh threads), so 1024
+  threadgroups pay per-group launch overhead rather than doing work — this is
+  an honest negative for one-quad meshlets; use cluster-sized meshlets before
+  expects throughput (KI-92). Correctness parity is byte-identical (max diff
+  0, same FNV) in `tests/wave23_tests.blood`.
+- **RT intersection functions vs plain (320×220, 70,400 rays, 8×8 alpha
+  cutout card; 512 of 1024 32² test rays culled by the mask):** 256² plain
+  0.266 ms vs IF 0.296 ms (0.264 M vs 0.238 M rays/ms, +11%), 512² plain
+  0.267 ms vs IF 0.316 ms (0.264 M vs 0.223 M rays/ms, +18%); hit counter
+  drops 66,440 → 33,220 (cutout rays become misses and fall through to the
+  clear/env). IF cost is per-trace overhead (function-table + argument-buffer
+  setup cached per scene, 2× intersection calls per ray) (KI-93).

@@ -1,0 +1,590 @@
+/// Wave 15 feature batch 2 — v0.23.0 (A4): mesh/object shader pipeline +
+/// binary-archive mesh PSOs + RT alpha-cutout intersection functions.
+///
+/// - Mesh pipeline: pure defaults/validation, deterministic meshlet grid
+///   rendered through the object/mesh/fragment stages vs a classic `draw_mesh`
+///   of the CPU-built same geometry (pixel parity), archive add/reload.
+/// - RT intersection functions: alpha-cutout card — rays through transparent
+///   texels MISS and opaque texels HIT (CPU expectation via
+///   `rt_alpha_cut_passes`), flat/off path unchanged, 512² slices compatible.
+///
+/// Defaults stay byte-identical to v0.22.0 (all prior pinned-hash tests run
+/// unchanged in the same suite).
+namespace gpu3d
+
+priv fn w23_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w23_absdiff(a: u8, b: u8) -> u64 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    if x > y { x - y } else { y - x }
+}
+
+priv fn w23_fnv(img: png.Image) -> u64 {
+    std.hash.fnv1a(img.rgba)
+}
+
+priv fn w23_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// 4x4 quadrant atlas: TL red, TR green, BL blue, BR white.
+priv fn w23_quad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(64u64)
+    let y = 0u64
+    while y < 4u64 {
+        let x = 0u64
+        while x < 4u64 {
+            let left = x < 2u64
+            let top = y < 2u64
+            if top && left {
+                v.push(255u8)
+                v.push(0u8)
+                v.push(0u8)
+            } else if top {
+                v.push(0u8)
+                v.push(255u8)
+                v.push(0u8)
+            } else if left {
+                v.push(0u8)
+                v.push(0u8)
+                v.push(255u8)
+            } else {
+                v.push(255u8)
+                v.push(255u8)
+                v.push(255u8)
+            }
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 4u64, 4u64, true)?
+}
+
+/// 8x8 white texture whose alpha is a cutout mask: mode 0 = left half alpha 0,
+/// right half alpha 255; mode 1 = every texel alpha 128.
+priv fn w23_alpha_tex(ctx: GpuContext, mode: u64) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    let y = 0u64
+    while y < 8u64 {
+        let x = 0u64
+        while x < 8u64 {
+            v.push(255u8)
+            v.push(255u8)
+            v.push(255u8)
+            if mode == 0u64 {
+                if x < 4u64 { v.push(0u8) } else { v.push(255u8) }
+            } else {
+                v.push(128u8)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 8u64, 8u64, true)?
+}
+
+/// One quad [-half, half]^2 at z, 2 CCW triangles (matches w22_quad).
+priv fn w23_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// CPU mirror of the built-in meshlet grid (same float expression order as the
+/// MSL object/mesh shaders) as one classic indexed mesh.
+priv fn w23_grid_mesh(ctx: GpuContext, nx: u64, ny: u64, hx: f32, hy: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let vcount = nx * ny * 4u64
+    let pos = Vec.with_capacity<f32>(vcount * 3u64)
+    let nrm = Vec.with_capacity<f32>(vcount * 3u64)
+    let uv = Vec.with_capacity<f32>(vcount * 2u64)
+    let idx = Vec.with_capacity<u32>(nx * ny * 6u64)
+    let j = 0u64
+    while j < ny {
+        let i = 0u64
+        while i < nx {
+            let cx = ((i.to_f32() + 0.5) / nx.to_f32() * 2.0 - 1.0) * hx
+            let cy = ((j.to_f32() + 0.5) / ny.to_f32() * 2.0 - 1.0) * hy
+            let qhx = hx / nx.to_f32()
+            let qhy = hy / ny.to_f32()
+            let base = (j * nx + i) * 4u64
+            // tid 0: (-,-) uv(0,1); tid 1: (+,-) uv(1,1); tid 2: (+,+) uv(1,0); tid 3: (-,+) uv(0,0)
+            let qxs: [f32; 4] = [-1.0, 1.0, 1.0, -1.0]
+            let qys: [f32; 4] = [-1.0, -1.0, 1.0, 1.0]
+            let uus: [f32; 4] = [0.0, 1.0, 1.0, 0.0]
+            let vvs: [f32; 4] = [1.0, 1.0, 0.0, 0.0]
+            let k = 0u64
+            while k < 4u64 {
+                pos.push(cx + qxs[k] * qhx)
+                pos.push(cy + qys[k] * qhy)
+                pos.push(z)
+                nrm.push(0.0)
+                nrm.push(0.0)
+                nrm.push(1.0)
+                uv.push(uus[k])
+                uv.push(vvs[k])
+                k += 1u64
+            }
+            let b32 = base.to_u32()
+            idx.push(b32)
+            idx.push(b32 + 1u32)
+            idx.push(b32 + 2u32)
+            idx.push(b32)
+            idx.push(b32 + 2u32)
+            idx.push(b32 + 3u32)
+            i += 1u64
+        }
+        j += 1u64
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w23_cam() -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+}
+
+priv fn w23_mesh_opts(tex: Texture) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.2, 0.3, 1.0)
+    o.sun_color = [1.0, 0.95, 0.9]
+    o.ambient = [0.05, 0.05, 0.06]
+    o
+}
+
+priv fn w23_rt_rig() -> MeshOpts {
+    let rig = MeshOpts.default()
+    rig.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    rig.sun_color = [0.0, 1.0, 0.0]
+    rig.ambient = [0.0, 0.0, 0.0]
+    rig
+}
+
+priv fn w23_trace_opts(green: bool) -> RtTraceOpts {
+    let to = RtTraceOpts.default()
+    to.rig = if green { w23_rt_rig() } else { MeshOpts.default() }
+    to.clear = [1.0, 0.0, 0.0, 1.0]
+    to.max_distance_m = 50.0
+    to
+}
+
+/// Traces a 32x32 card scene and checks left-half miss (red clear) / right-half
+/// hit (green). Returns (rays, hits).
+priv fn w23_trace_card(
+    ctx: GpuContext,
+    quad: Mesh,
+    mat: RtMaterial,
+    hopts: RtMaterialOpts,
+) -> (u64, u64) needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let parts = Vec.with_capacity<RtPart>(1u64)
+    parts.push(rt_part_material(quad, mat))
+    let scene = ctx.rt_scene_hits_opts(parts.view_of(), hopts)?
+    let out = ctx.target(32u64, 32u64)?
+    let st = ctx.rt_trace(out, w23_cam(), scene, w23_trace_opts(true))?
+    let img = out.readback_rgba8()?
+    let l = w23_px(img, 6u64, 16u64)
+    let r = w23_px(img, 25u64, 16u64)
+    // left = miss = red clear, right = hit = green albedo * green sun
+    w23_out("w23 rt if: left=(${l[0]},${l[1]},${l[2]}) right=(${r[0]},${r[1]},${r[2]}) rays=${st.rays} hits=${st.hits} if=${scene.intersection_functions}\n")
+    assert l[0] > 200u8 && l[1] < 80u8 && l[2] < 80u8
+    assert r[1] > 200u8 && r[0] < 80u8 && r[2] < 80u8
+    assert scene.intersection_functions
+    let rays = st.rays
+    let hits = st.hits
+    scene.release(ctx)?
+    out.release()?
+    (rays, hits)
+}
+
+test "wave15 v023 mesh pure: defaults, grid, supported, validation errors" {
+    provide { gpu3d.GpuMetal } {
+        let d = MeshPipelineOpts.default()
+        assert d.samples == 1u64
+        assert d.payload_floats == 4u64
+        assert d.object_fn.len() == 0u64
+        assert d.mesh_fn.len() == 0u64
+        assert d.fragment_fn.len() == 0u64
+        let g = MeshletGrid.new(8u64, 8u64, 2.0, 2.0, 0.0)
+        assert g.nx == 8u64 && g.ny == 8u64
+
+        let ctx = GpuContext.new()?
+        assert ctx.mesh_supported()
+        // bad samples -> BadInput
+        let o2 = MeshPipelineOpts.default()
+        o2.samples = 2u64
+        let e_s = try { let _ = ctx.mesh_pipeline(o2)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_s == 1u64
+        // 4x on Srgba8 -> UnsupportedFormat
+        let o4 = MeshPipelineOpts.default()
+        o4.samples = 4u64
+        let e_f = try { let _ = ctx.mesh_pipeline(o4)?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_f == 1u64
+        // payload 0 / 33 -> BadInput
+        let p0 = MeshPipelineOpts.default()
+        p0.payload_floats = 0u64
+        let e_p0 = try { let _ = ctx.mesh_pipeline(p0)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_p0 == 1u64
+        let p33 = MeshPipelineOpts.default()
+        p33.payload_floats = 33u64
+        let e_p33 = try { let _ = ctx.mesh_pipeline(p33)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_p33 == 1u64
+        // unknown function name -> Pipeline error
+        let bad = MeshPipelineOpts.default()
+        bad.mesh_fn = "no_such_mesh_fn"
+        let e_fn = try { let _ = ctx.mesh_pipeline(bad)?; 0u64 } catch {
+            GpuError.Pipeline { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fn == 1u64
+        ctx.drop()
+
+        // grid validation (draw errors)
+        let ctx2 = GpuContext.new()?
+        let pipe = ctx2.mesh_pipeline(MeshPipelineOpts.default())?
+        let rt = ctx2.target(32u64, 32u64)?
+        let tex = w23_quad_tex(ctx2)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let o = w23_mesh_opts(tex)
+        let gb = MeshletGrid.new(0u64, 4u64, 2.0, 2.0, 0.0)
+        let e_g = try { rt.draw_mesh_threadgroups(pipe, w23_cam(), o, gb, 1u64, 1u64, 1u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_g == 1u64
+        let e_grp = try { rt.draw_mesh_threadgroups(pipe, w23_cam(), o, MeshletGrid.new(1u64, 1u64, 2.0, 2.0, 0.0), 0u64, 1u64, 1u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_grp == 1u64
+        // bindless opts rejected on mesh path
+        let ob = w23_mesh_opts(tex)
+        ob.bindless_textures = true
+        let e_bl = try { rt.draw_mesh_threadgroups(pipe, w23_cam(), ob, MeshletGrid.new(1u64, 1u64, 2.0, 2.0, 0.0), 1u64, 1u64, 1u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_bl == 1u64
+        rt.end_frame()?
+        tex.release(ctx2)?
+        rt.release()?
+        ctx2.drop()
+    }
+}
+
+test "wave15 v023 mesh pipeline: meshlet grid matches classic draw_mesh; archive reload byte-identical" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        if !ctx.mesh_supported() {
+            ctx.drop()
+            return
+        }
+        let nx = 8u64
+        let ny = 8u64
+        let hx = 2.0
+        let hy = 2.0
+        let grid = MeshletGrid.new(nx, ny, hx, hy, 0.0)
+        let classic = w23_grid_mesh(ctx, nx, ny, hx, hy, 0.0)?
+        let tex = w23_quad_tex(ctx)?
+        let cam = w23_cam()
+
+        let rt_a = ctx.target(96u64, 96u64)?
+        let oa = w23_mesh_opts(tex)
+        rt_a.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_a.draw_mesh(classic, cam, oa)?
+        rt_a.end_frame()?
+        let img_a = rt_a.readback_rgba8()?
+
+        let pipe = ctx.mesh_pipeline(MeshPipelineOpts.default())?
+        let rt_b = ctx.target(96u64, 96u64)?
+        let ob = w23_mesh_opts(tex)
+        rt_b.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_b.draw_mesh_threadgroups(pipe, cam, ob, grid, nx, ny, 1u64)?
+        rt_b.end_frame()?
+        let img_b = rt_b.readback_rgba8()?
+
+        let maxd = 0u64
+        let ndiff = 0u64
+        let lit = 0u64
+        let i = 0u64
+        let bytes = img_a.rgba.len()
+        while i < bytes {
+            let d0 = w23_absdiff(img_a.rgba[i], img_b.rgba[i])
+            if d0 > maxd { maxd = d0 }
+            if d0 != 0u64 { ndiff += 1u64 }
+            if img_b.rgba[i] > 8u8 && (i % 4u64) == 0u64 {
+                // sample the centre pixel separately below; just count non-black pixels coarsely
+            }
+            i += 1u64
+        }
+        let c_a = w23_px(img_a, 48u64, 48u64)
+        let c_b = w23_px(img_b, 48u64, 48u64)
+        w23_out("wave15 v023 mesh meshlet 8x8: max_byte_diff=${maxd} diff_bytes=${ndiff} classic_centre=(${c_a[0]},${c_a[1]},${c_a[2]}) mesh_centre=(${c_b[0]},${c_b[1]},${c_b[2]}) classic_hash=${w23_fnv(img_a)} mesh_hash=${w23_fnv(img_b)}\n")
+        assert maxd <= 1u64
+        // the scene rendered something (not all black)
+        assert (c_a[0].to_u64() + c_a[1].to_u64() + c_a[2].to_u64()) > 10u64
+        assert w23_fnv(img_a) == w23_fnv(img_b)
+
+        // pipeline format mismatch -> BadInput on the draw
+        let pf = MeshPipelineOpts.default()
+        pf.format = .Rgba16f
+        let pipe_f = ctx.mesh_pipeline(pf)?
+        let rt_bad = ctx.target(32u64, 32u64)?
+        rt_bad.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let obad = w23_mesh_opts(tex)
+        let e_fmt = try { rt_bad.draw_mesh_threadgroups(pipe_f, cam, obad, grid, 1u64, 1u64, 1u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fmt == 1u64
+        rt_bad.end_frame()?
+        rt_bad.release()?
+
+        let h_ref = w23_fnv(img_b)
+        rt_a.release()?
+        rt_b.release()?
+        tex.release(ctx)?
+        classic.release(ctx)?
+        ctx.drop()
+
+        // binary archive: a fresh context enables the archive BEFORE the mesh
+        // pipeline is built, so the mesh PSO is added to the archive; a second
+        // context reloads the archive and renders the identical frame.
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let path = "tests/out/wave23_mesh_archive.bin"
+        let junk = Vec.with_capacity<u8>(16u64)
+        for _ in 0..16u64 { junk.push(0xCDu8) }
+        std.sys.Fs.write(path, junk)?
+        let ctxa = GpuContext.new()?
+        ctxa.archive_enable(path)?
+        let texa = w23_quad_tex(ctxa)?
+        let pipea = ctxa.mesh_pipeline(MeshPipelineOpts.default())?
+        let rta = ctxa.target(96u64, 96u64)?
+        let oa2 = w23_mesh_opts(texa)
+        rta.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rta.draw_mesh_threadgroups(pipea, cam, oa2, grid, nx, ny, 1u64)?
+        rta.end_frame()?
+        let imga = rta.readback_rgba8()?
+        assert w23_fnv(imga) == h_ref
+        let i1 = ctxa.archive_info()
+        w23_out("wave15 v023 mesh archive: entries_after_mesh=${i1.entries}\n")
+        assert i1.enabled && i1.entries >= 1u64
+        let saved = ctxa.archive_save()?
+        assert saved > 0u64
+        rta.release()?
+        texa.release(ctxa)?
+        ctxa.drop()
+
+        let ctx2 = GpuContext.new()?
+        ctx2.archive_enable(path)?
+        let i2 = ctx2.archive_info()
+        assert i2.enabled && i2.bytes == saved
+        let tex2 = w23_quad_tex(ctx2)?
+        let pipe2 = ctx2.mesh_pipeline(MeshPipelineOpts.default())?
+        let rt_c = ctx2.target(96u64, 96u64)?
+        let oc = w23_mesh_opts(tex2)
+        rt_c.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_c.draw_mesh_threadgroups(pipe2, cam, oc, grid, nx, ny, 1u64)?
+        rt_c.end_frame()?
+        let img_c = rt_c.readback_rgba8()?
+        let i2b = ctx2.archive_info()
+        assert i2b.entries >= 1u64
+        assert w23_fnv(img_c) == h_ref
+        rt_c.release()?
+        tex2.release(ctx2)?
+        ctx2.drop()
+    }
+}
+
+test "wave15 v023 rt intersect pure: cut records, validity, CPU alpha threshold mirror" {
+    provide { gpu3d.GpuMetal } {
+        let m = RtMaterial.flat()
+        assert m.alpha_cut_per_mille == 0u32
+        let c = RtMaterial.with_alpha_cut(m, 500u32)
+        assert c.alpha_cut_per_mille == 500u32
+        assert rt_material_valid(c)
+        assert !rt_material_valid(RtMaterial.with_alpha_cut(m, 1001u32))
+        assert rt_material_valid(RtMaterial.with_alpha_cut(m, 1000u32))
+        assert !rt_material_valid(RtMaterial.with_alpha_cut(m, 1001u32))
+        // CPU mirror of the intersection shader rule: a = byte/255; a*1000 >= cut
+        assert rt_alpha_cut_passes(0u8, 0u32)
+        assert rt_alpha_cut_passes(0u8, 1u32) == false
+        assert rt_alpha_cut_passes(255u8, 500u32)
+        assert rt_alpha_cut_passes(128u8, 500u32)
+        assert rt_alpha_cut_passes(128u8, 501u32)
+        assert rt_alpha_cut_passes(128u8, 502u32) == false
+        assert rt_alpha_cut_passes(255u8, 1000u32)
+        assert rt_alpha_cut_passes(254u8, 1000u32) == false
+        // packed record lane 11 carries the threshold (0 default)
+        let ctx = GpuContext.new()?
+        let tex = w23_alpha_tex(ctx, 0u64)?
+        let mesh = w23_quad(ctx, 1.0, 0.0)?
+        let parts = Vec.with_capacity<RtPart>(1u64)
+        parts.push(rt_part_material(mesh, RtMaterial.with_alpha_cut(RtMaterial.mesh_uv(tex, 0.4), 500u32)))
+        let recs = rt_material_records(parts.view_of())
+        assert recs.len() == 12u64
+        assert recs[10] == 500.0
+        let parts0 = Vec.with_capacity<RtPart>(1u64)
+        parts0.push(rt_part_material(mesh, RtMaterial.mesh_uv(tex, 0.4)))
+        let recs0 = rt_material_records(parts0.view_of())
+        assert recs0[10] == 0.0
+        tex.release(ctx)?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave15 v023 rt intersect: alpha-cutout card misses transparent texels, hits opaque; off path opaque; 512px compatible" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        if !ctx.rt_supports() {
+            ctx.drop()
+            return
+        }
+        let tex = w23_alpha_tex(ctx, 0u64)?
+        let quad = w23_quad(ctx, 2.0, 0.0)?
+        let mat = RtMaterial.with_alpha_cut(RtMaterial.mesh_uv(tex, 0.4), 500u32)
+
+        // 256 px slice path with intersection functions: left half MISS, right HIT
+        let o_if = RtMaterialOpts.default()
+        o_if.intersection_functions = true
+        let (rays_if, hits_if) = w23_trace_card(ctx, quad, mat, o_if)?
+        assert rays_if == 32u64 * 32u64
+        // columns 6..7 are left (transparent) and 25..26 right (opaque): hits are a minority
+        assert hits_if > 100u64 && hits_if < rays_if
+        let expect_hit = rt_alpha_cut_passes(255u8, 500u32)
+        assert expect_hit && !rt_alpha_cut_passes(0u8, 500u32)
+
+        // default (intersection functions off): the cutout is ignored -> all hits, left is opaque
+        let o_off = RtMaterialOpts.default()
+        let parts = Vec.with_capacity<RtPart>(1u64)
+        parts.push(rt_part_material(quad, mat))
+        let scene_off = ctx.rt_scene_hits_opts(parts.view_of(), o_off)?
+        assert !scene_off.intersection_functions
+        let out = ctx.target(32u64, 32u64)?
+        let st_off = ctx.rt_trace(out, w23_cam(), scene_off, w23_trace_opts(true))?
+        assert st_off.hits == st_off.rays
+        let img_off = out.readback_rgba8()?
+        let l_off = w23_px(img_off, 6u64, 16u64)
+        assert l_off[1] > 200u8 && l_off[0] < 80u8
+
+        // intersection functions on, threshold 0 -> opaque (all hits)
+        let parts0 = Vec.with_capacity<RtPart>(1u64)
+        parts0.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+        let scene0 = ctx.rt_scene_hits_opts(parts0.view_of(), o_if)?
+        assert !scene0.intersection_functions
+        let st0 = ctx.rt_trace(out, w23_cam(), scene0, w23_trace_opts(true))?
+        assert st0.hits == st0.rays
+        let img0 = out.readback_rgba8()?
+        let l0 = w23_px(img0, 6u64, 16u64)
+        assert l0[1] > 200u8 && l0[0] < 80u8
+
+        // uniform alpha 128: cutoff 501 passes (501.96 >= 501) -> all hit; 502 -> all miss
+        let tex128 = w23_alpha_tex(ctx, 1u64)?
+        let mat501 = RtMaterial.with_alpha_cut(RtMaterial.mesh_uv(tex128, 0.4), 501u32)
+        let parts128 = Vec.with_capacity<RtPart>(1u64)
+        parts128.push(rt_part_material(quad, mat501))
+        let s501 = ctx.rt_scene_hits_opts(parts128.view_of(), o_if)?
+        let st501 = ctx.rt_trace(out, w23_cam(), s501, w23_trace_opts(true))?
+        assert st501.hits == st501.rays
+        let img501 = out.readback_rgba8()?
+        let c501 = w23_px(img501, 16u64, 16u64)
+        assert c501[1] > 200u8 && c501[0] < 80u8
+        let mat502 = RtMaterial.with_alpha_cut(RtMaterial.mesh_uv(tex128, 0.4), 502u32)
+        let parts128b = Vec.with_capacity<RtPart>(1u64)
+        parts128b.push(rt_part_material(quad, mat502))
+        let s502 = ctx.rt_scene_hits_opts(parts128b.view_of(), o_if)?
+        let st502 = ctx.rt_trace(out, w23_cam(), s502, w23_trace_opts(true))?
+        assert st502.hits == 0u64
+        let img502 = out.readback_rgba8()?
+        let c502 = w23_px(img502, 16u64, 16u64)
+        assert c502[0] > 200u8 && c502[1] < 80u8 && c502[2] < 80u8
+
+        // 512 px slices path compatible: hi_res + intersection functions
+        let o_hi = RtMaterialOpts.hi_res()
+        o_hi.intersection_functions = true
+        let parts_hi = Vec.with_capacity<RtPart>(1u64)
+        parts_hi.push(rt_part_material(quad, mat))
+        let s_hi = ctx.rt_scene_hits_opts(parts_hi.view_of(), o_hi)?
+        assert s_hi.material_bytes == 1048576u64
+        assert s_hi.intersection_functions
+        let st_hi = ctx.rt_trace(out, w23_cam(), s_hi, w23_trace_opts(true))?
+        let img_hi = out.readback_rgba8()?
+        let lh = w23_px(img_hi, 6u64, 16u64)
+        let rh = w23_px(img_hi, 25u64, 16u64)
+        w23_out("w23 rt if 512: left=(${lh[0]},${lh[1]},${lh[2]}) right=(${rh[0]},${rh[1]},${rh[2]}) rays=${st_hi.rays} hits=${st_hi.hits}\n")
+        assert lh[0] > 200u8 && lh[1] < 80u8
+        assert rh[1] > 200u8 && rh[0] < 80u8
+        assert st_hi.hits > 100u64 && st_hi.hits < st_hi.rays
+        assert st_hi.hits > 100u64 && st_hi.hits < st_hi.rays
+
+        // invalid threshold rejected before GPU work
+        let bad_mat = RtMaterial.with_alpha_cut(RtMaterial.mesh_uv(tex, 0.4), 1001u32)
+        let pbad = Vec.with_capacity<RtPart>(1u64)
+        pbad.push(rt_part_material(quad, bad_mat))
+        let e_bad = try { let _ = ctx.rt_scene_hits_opts(pbad.view_of(), o_if)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_bad == 1u64
+
+        s_hi.release(ctx)?
+        s501.release(ctx)?
+        s502.release(ctx)?
+        scene0.release(ctx)?
+        scene_off.release(ctx)?
+        out.release()?
+        tex128.release(ctx)?
+        tex.release(ctx)?
+        quad.release(ctx)?
+        ctx.drop()
+    }
+}
