@@ -1,0 +1,206 @@
+/// Wave 15 batch 4 A9 (v0.29.0): MTLTensor wrapper, MSL `tensor<>` compute kernel proof and the
+/// ML pipeline descriptor research probe. Research-grade, opt-in; classic paths untouched.
+///
+/// - **Tensor2d** wraps `MTLTensor` + `MTLTensorDescriptor`: `GpuContext.tensor2d(w, h, dtype)`
+///   creates a 2-D tensor (`float32` or `float16`, `MTLTensorUsageCompute`, shared storage) with
+///   dimensions `{w, h}` and strides `{1, w}`. `info` reports shape/rank/element size;
+///   `write(bytes)` / `read() -> Vec<u8>` copy the full tensor through
+///   `replaceSliceOrigin:sliceDimensions:withBytes:strides:` and
+///   `getBytes:strides:fromSliceOrigin:sliceDimensions:` (shared storage, CPU memcpy).
+/// - **tensor<> kernel proof**: `Mtl4Cmd.blur_tensor3x3(src, dst)` encodes the MSL 4.0 kernel
+///   `g3d_tensor_blur3x3(tensor<device float, dextents<int,2>> tin [[buffer(0)]],
+///   tensor<device float, dextents<int,2>> tout [[buffer(1)]], constant int *dims [[buffer(2)]])`
+///   as an MTL4 compute pass: the MTL4 compiler builds the compute PSO from a separate MSL 4.0
+///   library (`g3d_tensor_blur3x3`), both tensors are bound by `MTL4ArgumentTable
+///   setResource:atBufferIndex:` with their `gpuResourceID`s, and the kernel reads/writes with
+///   `tin[array<int,2>{x, y}]`. It is a 3×3 box blur with edge clamping — deterministic, verified
+///   against a CPU reference (tolerance ≤ 1e-4; measured bit-exact on the M4). Both tensors must be
+///   2-D `F32` with identical dimensions (`.UnsupportedFormat` for `F16`, `.BadInput` on a shape
+///   mismatch). The compute pass adds one pass mark to the command's timings.
+/// - **ML pipeline (API-only)**: `GpuContext.ml_pipeline_probe()` instantiates
+///   `MTL4MachineLearningPipelineDescriptor`, sets an input-dimension `MTLTensorExtents`
+///   (rank 4 `{1, 16, 64, 64}`) at buffer 0 and reads it back (`MlPipelineProbe`). No pipeline
+///   state is built: `MTL4MachineLearningPipelineState` needs an ML function / converted network
+///   and no model, converter or weights tooling exists in this repo (README §MTLTensor and ML,
+///   KI-101). `pso_built` is always `false`.
+namespace gpu3d
+
+/// Element type of a `Tensor2d` (v0.29.0).
+@derive(Copy, Eq, Show)
+pub enum TensorDtype {
+    /// `MTLTensorDataTypeFloat32` (4 bytes/element).
+    F32
+    /// `MTLTensorDataTypeFloat16` (2 bytes/element).
+    F16
+}
+
+/// Snapshot of a `Tensor2d` (v0.29.0).
+@derive(Copy, Eq, Show)
+pub struct TensorInfo {
+    /// Width (dimension 0 extent).
+    pub w: u64
+    /// Height (dimension 1 extent).
+    pub h: u64
+    /// Tensor rank (`MTLTensor.dimensions.rank`, 2).
+    pub rank: u64
+    /// Bytes per element (4 for F32, 2 for F16).
+    pub elem_bytes: u64
+    /// Element-kind code: 0 = F32, 1 = F16.
+    pub kind: u64
+    /// True when the device/OS created the tensor.
+    pub supported: bool
+}
+
+/// A 2-D `MTLTensor` owned by a `GpuContext` (v0.29.0). Row-major, strides `{1, w}`, shared
+/// storage, `MTLTensorUsageCompute`. Create with `GpuContext.tensor2d`, release with `release`.
+@derive(Copy)
+pub struct Tensor2d {
+    /// Width (dimension 0 extent).
+    pub w: u64
+    /// Height (dimension 1 extent).
+    pub h: u64
+    /// Element type.
+    pub dtype: TensorDtype
+    priv ctx: GpuContext
+    priv id: u64
+}
+
+/// ML pipeline descriptor probe result (v0.29.0, API-only).
+@derive(Copy, Eq, Show)
+pub struct MlPipelineProbe {
+    /// True when `MTL4MachineLearningPipelineDescriptor` instantiated.
+    pub descriptor_ok: bool
+    /// Rank of the input-dimension extent read back (4).
+    pub input_rank: u64
+    /// Extent of dimension 0 (`1`).
+    pub input_d0: u64
+    /// Extent of dimension 1 (`16`).
+    pub input_d1: u64
+    /// Extent of dimension 2 (`64`).
+    pub input_d2: u64
+    /// Extent of dimension 3 (`64`).
+    pub input_d3: u64
+    /// True when an `MTL4MachineLearningPipelineState` was built — always false (no ML function /
+    /// model / converter exists in this repo; KI-101).
+    pub pso_built: bool
+}
+
+/// True when the device supports the Metal 4 API family / MTLTensor (`MTLGPUFamilyMetal4`,
+/// macOS 26+).
+pub fn GpuContext.tensor_supported(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_tensor_supported(ctx.handle) == 1i64
+}
+
+/// Creates a 2-D tensor `w × h` in `dtype` (`MTLTensorDescriptor`; usage Compute, shared
+/// storage, strides `{1, w}`; v0.29.0). Fails `.BadInput` for zero / oversize dimensions,
+/// `.UnsupportedFormat` when the device/OS cannot create `MTLTensor`s (non-Metal-4 or < macOS 26).
+pub fn GpuContext.tensor2d(ctx: GpuContext, w: u64, h: u64, dtype: TensorDtype) -> Tensor2d needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 || w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .BadInput
+    }
+    let kind: u64 = match dtype {
+        .F32 => 0u64
+        .F16 => 1u64
+    }
+    let rc = GpuMetal.gpu3d_tensor_new(ctx.handle, w, h, kind)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Tensor2d { w: w, h: h, dtype: dtype, ctx: ctx, id: rc.to_u64() }
+}
+
+/// Shape / rank / element-size snapshot.
+pub fn Tensor2d.info(t: Tensor2d) -> TensorInfo needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(6u64)
+    for _ in 0..6u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_tensor_info(t.ctx.handle, t.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    TensorInfo {
+        w: out[0].to_u64(),
+        h: out[1].to_u64(),
+        rank: out[2].to_u64(),
+        elem_bytes: out[3].to_u64(),
+        kind: out[4].to_u64(),
+        supported: out[5] > 0.5,
+    }
+}
+
+/// Copies `w * h * elem_bytes` host bytes into the tensor (row-major, `replaceSliceOrigin:` on
+/// shared storage — CPU memcpy, no blit). Fails `.BadInput` for a length mismatch.
+pub fn Tensor2d.write(t: Tensor2d, bytes: [u8]) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_tensor_write(t.ctx.handle, t.id, bytes)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Reads the whole tensor back into `w * h * elem_bytes` host bytes (`getBytes:` on shared
+/// storage — CPU memcpy, no blit).
+pub fn Tensor2d.read(t: Tensor2d) -> Vec<u8> needs { gpu3d.GpuMetal } fails { GpuError } {
+    let elem: u64 = match t.dtype {
+        .F32 => 4u64
+        .F16 => 2u64
+    }
+    let n = t.w * t.h * elem
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push(0u8)
+    }
+    let rc = GpuMetal.gpu3d_tensor_read(t.ctx.handle, t.id, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out
+}
+
+/// Releases the tensor handle.
+pub fn Tensor2d.release(t: Tensor2d) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_tensor_free(t.ctx.handle, t.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Encodes the MSL `tensor<>` 3×3 box-blur kernel as an MTL4 compute pass (v0.29.0): reads `src`
+/// and writes `dst` (`tensor<device float, dextents<int,2>>`, edge-clamped, `sum/9`), both 2-D
+/// `F32` tensors of identical shape. The compute PSO is compiled lazily on the queue's MTL4
+/// compiler from a separate MSL 4.0 library; binding is through `MTL4ArgumentTable`
+/// `setResource:t.gpuResourceID atBufferIndex:0/1` plus `setAddress` for the `int dims[2]`
+/// buffer at index 2. Adds one pass mark (per-pass GPU ms available from `Mtl4Queue.commit`).
+/// Fails `.UnsupportedFormat` for F16 tensors, `.BadInput` on a shape mismatch, `.FrameState`
+/// when the command buffer is not recording or a classic `FrameBatch` is open.
+pub fn Mtl4Cmd.blur_tensor3x3(cmd: Mtl4Cmd, src: Tensor2d, dst: Tensor2d) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_mtl4_blur_tensor(cmd.ctx.handle, cmd.id, src.id, dst.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// ML pipeline descriptor research probe (v0.29.0, API-only): instantiates
+/// `MTL4MachineLearningPipelineDescriptor`, sets input dimensions (rank 4 `{1, 16, 64, 64}`) at
+/// buffer 0, reads them back. `pso_built` is always false — a shipped denoiser/upscaler needs a
+/// trained network, MPSGraph/CoreML conversion and weights packaging that this repo does not
+/// have (README §MTLTensor and ML, KI-101). Fails `.UnsupportedFormat` on non-Metal-4 / < macOS 26.
+pub fn GpuContext.ml_pipeline_probe(ctx: GpuContext) -> MlPipelineProbe needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(7u64)
+    for _ in 0..7u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_ml_probe(ctx.handle, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    MlPipelineProbe {
+        descriptor_ok: out[0] > 0.5,
+        input_rank: out[1].to_u64(),
+        input_d0: out[2].to_u64(),
+        input_d1: out[3].to_u64(),
+        input_d2: out[4].to_u64(),
+        input_d3: out[5].to_u64(),
+        pso_built: out[6] > 0.5,
+    }
+}

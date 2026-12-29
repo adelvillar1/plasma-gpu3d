@@ -229,4 +229,13 @@ pub extern service GpuMetal {
     fn gpu3d_display_link_pause(ctx: u64, did: u64, paused: u64) -> i64 = "gpu3d_display_link_pause"
     fn gpu3d_display_link_set_rate(ctx: u64, did: u64, min_fps: f32, max_fps: f32, pref_fps: f32) -> i64 = "gpu3d_display_link_set_rate"
     fn gpu3d_display_link_free(ctx: u64, did: u64) -> i64 = "gpu3d_display_link_free"
+    // v0.29.0 A9: MTLTensor wrapper, tensor<> compute kernel, ML descriptor probe.
+    fn gpu3d_tensor_supported(ctx: u64) -> i64 = "gpu3d_tensor_supported"
+    fn gpu3d_tensor_new(ctx: u64, w: u64, h: u64, kind: u64) -> i64 = "gpu3d_tensor_new"
+    fn gpu3d_tensor_info(ctx: u64, tid: u64, mut out: [f32]) -> i64 = "gpu3d_tensor_info"
+    fn gpu3d_tensor_write(ctx: u64, tid: u64, data: [u8]) -> i64 = "gpu3d_tensor_write"
+    fn gpu3d_tensor_read(ctx: u64, tid: u64, mut out: [u8]) -> i64 = "gpu3d_tensor_read"
+    fn gpu3d_tensor_free(ctx: u64, tid: u64) -> i64 = "gpu3d_tensor_free"
+    fn gpu3d_mtl4_blur_tensor(ctx: u64, cid: u64, src: u64, dst: u64) -> i64 = "gpu3d_mtl4_blur_tensor"
+    fn gpu3d_ml_probe(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_ml_probe"
 }

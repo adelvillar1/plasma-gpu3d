@@ -1075,3 +1075,15 @@ v028 mtl4_vs_classic size=640x480 iters=24 queue_create_ms=0.781625 shader_compi
 - **Commit + wait (wall):** classic `end_frame` 0.253 ms vs MTL4 commit with feedback handler 0.271 ms (one semaphore round-trip). **GPU ms (min):** classic 0.017 ms, MTL4 feedback 0.030 ms, counter-heap pass span 0.0126 ms (boundary sampling at relaxed granularity; the heap span is smaller than the feedback window, which includes launch overhead).
 - **Timings cross-check** (`tests/wave28_tests.blood`): one command buffer with two 640×480 render passes — feedback 0.49 ms, heap span 0.48 ms, pass spans 0.19 + 0.29 ms (= heap span); 5 repeats all non-zero and sum ≤ total each time; 16-pass cap commit 1.39 ms; 64×48 single pass 0.32 / 0.31 ms; timestamp frequency 24 MHz.
 - Correctness: the MTL4 gradient is byte-identical to the classic `CustomShader` (maxdiff 0, ndiff 0 over 64×48, `Rgba16f` target non-zero). Limits: KI-99.
+
+## v0.29.0 — MSL tensor<> 3×3 box blur through the MTL4 compute encoder (loaded, annotated)
+
+Host: Apple M4, `blood test . --release -k "release bench" --show-output`, **host load average 2.65 2.92 2.99** (shared machine; 256×256 float32 tensors, 1 warm-up + 16 timed commit+wait iterations; GPU ms from `MTL4CommitFeedback` and the counter-heap pass mark):
+
+```text
+v029 tensor_blur size=256x256 iters=16 queue_ms=0.251625 warm_gpu_ms=0.01900002732872963 gpu_min_ms=0.01754169352352619 gpu_avg_ms=0.018505219602957368 pass_min_ms=0.01575000025331974 host_write_ms=0.145959 host_read_ms=0.21225 maxerr=0.0
+```
+
+- **Tensor op cost:** 3×3 edge-clamped box blur over a 256×256 float32 `MTLTensor` (65,536 elements, 256 KiB per tensor, 2 tensors bound through `MTL4ArgumentTable setResource:`): **0.0175 ms GPU min / 0.0185 ms avg** (feedback); first call 0.019 ms after the 0.25 ms queue + tensor-`<>`-library/PSO build; counter-heap pass mark 0.0158 ms. Host copies of the same tensor: write 0.146 ms, read 0.212 ms (CPU memcpy through `replaceSliceOrigin:` / `getBytes:`).
+- **Correctness:** output matches the CPU reference exactly (maxerr **0.0**; `tests/wave29_tests.blood` asserts ≤ 1e-4 at 64×48 and at 256×256); byte-identical repeat; a 64×48 run costs 0.021 ms.
+- **Residency note:** without the queue's tensor residency set, 256×256 output is all zeros (silent) — the bench and tests run through the bridge, which attaches the committed residency set each blur (KI-100).

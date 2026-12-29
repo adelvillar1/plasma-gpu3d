@@ -54,10 +54,17 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.28.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.29.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.29.0 adds the **Wave 15 batch 4 A9 MTLTensor data path** (`src/tensor.blood`) (research-grade, opt-in; no classic path is touched → byte-identical to v0.28.0, all 192 prior tests and pinned hashes unchanged; 194 tests):
+- **`Tensor2d` wrapper** over `MTLTensor` + `MTLTensorDescriptor`: `ctx.tensor_supported()` (Metal 4 family; true on this M4), `ctx.tensor2d(w, h, .F32 | .F16)` (2-D, default row-major strides `{1, w}`, `MTLTensorUsageCompute`, shared storage), `info()` → `TensorInfo { w, h, rank 2, elem_bytes 4/2, kind, supported }`, `write(bytes)` / `read() -> Vec<u8>` (`replaceSliceOrigin:sliceDimensions:withBytes:strides:` / `getBytes:strides:fromSliceOrigin:sliceDimensions:` — CPU memcpy, no blit), `release()`. f32 and f16 host round trips are byte-exact; typed errors for a length mismatch, zero/oversize dims and stale handles.
+- **MSL `tensor<>` kernel proof**: `Mtl4Cmd.blur_tensor3x3(src, dst)` compiles the MSL 4.0 kernel `g3d_tensor_blur3x3(tensor<device float, dextents<int,2>> tin [[buffer(0)]], tensor<device float, dextents<int,2>> tout [[buffer(1)]], constant int *dims [[buffer(2)]])` with the MTL4 compiler, builds a compute PSO (`maxTotalThreadsPerThreadgroup` 256), binds both tensors through `MTL4ArgumentTable setResource:tensor.gpuResourceID atBufferIndex:0/1` plus the `int dims[2]` shared buffer at index 2 (`setAddress`), dispatches `(w, h)` threads of 16×16 through `MTL4ComputeCommandEncoder`, and reads back with `Tensor2d.read()`. The kernel is a 3×3 edge-clamped box blur (`tout[x,y] = Σ tin[clamp(x+dx), clamp(y+dy)] / 9`, `tin[array<int,2>{x, y}]`). **Verified against a CPU reference: maxerr 0.0 at 64×48 and 256×256 (≤ 1e-4 asserted), byte-identical repeat**; the compute pass joins the command buffer's per-pass timings (mixed render+compute commit = 2 passes, both timed).
+- **Residency finding (KI-100):** MTLTensor argument-table bindings larger than **16 KiB** (4096 f32) silently read/write zeros unless the tensors are made resident — a committed `MTLResidencySet` attached with `useResidencySet:` (or `requestResidency`, or queue `addResidencySet`) fixes it; ≤ 16 KiB works without, and a set missing either tensor fails. The bridge keeps a queue-owned residency set and attaches it on every `blur_tensor3x3`, so small and 256×256 tensors are both correct (test pins 256×256).
+- **ML pipeline research probe** (`MlPipelineProbe`): `ctx.ml_pipeline_probe()` instantiates `MTL4MachineLearningPipelineDescriptor`, sets an input-dimension `MTLTensorExtents` rank 4 `{1, 16, 64, 64}` at buffer 0 and reads it back (`descriptor_ok`, `input_rank 4`, dims, `pso_built` always false). API-only: an `MTL4MachineLearningPipelineState` needs an ML function/model/converter this repo does not have — what a shipped denoiser/upscaler needs is in README §MTLTensor and ML (KI-101).
+- Bench (load 2.65): 256×256 f32 tensor 3×3 blur through MTL4 compute — **0.0175 ms GPU min / 0.0185 ms avg** (16 iters; counter-heap pass 0.0158 ms; first call 0.019 ms), host write 0.146 ms, host read 0.212 ms, CPU-reference maxerr 0.0; queue creation 0.25 ms. Limits/KIs: KI-100, KI-101.
 
 v0.28.0 adds the **Wave 15 batch 4 A8 Metal 4 command path** (`src/mtl4.blood`) (opt-in; no classic path is touched → byte-identical to v0.27.0, all 188 prior tests and pinned hashes unchanged; 192 tests):
 - **MTL4 command path** (`Mtl4Queue` / `Mtl4Cmd`): `ctx.mtl4_supported()` (Metal 4 family; true on this M4), `ctx.mtl4_queue()` wraps `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4Compiler`, its own `MTL4ArgumentTable` (4 buffer / 2 texture / 2 sampler binds), a 4-view `MTLTextureViewPool`, a linear-clamp sampler + 1×1 white texture and a 17-mark timestamp `MTL4CounterHeap`; `q.info()` → `Mtl4Info { supported, max_buffer_binds 31, max_texture_binds 128, max_sampler_binds 16, timestamp_hz, heap_capacity 17 }`. `q.begin()` → `Mtl4Cmd` (`beginCommandBufferWithAllocator` + start mark); `cmd.render_gradient(rt, tex, u, clear)` encodes the deterministic gradient scene as one MTL4 render pass (`MTL4RenderPassDescriptor` + `MTL4RenderCommandEncoder`: fullscreen triangle, 16-float `float4 U[4]` block in a persistent shared `MTLBuffer` bound with `setAddress` — no blit — texture 0 via the view pool `MTLResourceID` (`setTexture:atIndex:`), sampler 0 via `sampler.gpuResourceID` (`setSamplerState:atIndex:`), `setArgumentTable:atStages:`); `cmd.end()`; `q.commit(cmd)` commits through `MTL4CommitOptions` with a feedback handler and waits, marking the target `has_frame` (`gpu_ms_last` = feedback ms). **Byte-identity proof**: the MSL source is exported as `mtl4_gradient_msl()`; a classic `CustomShader` compiled from that exact string is the reference — the MTL4 render matches it **byte-identically (maxdiff 0, ndiff 0 over 64×48)**; `Rgba16f` targets render too and read back non-zero.
@@ -1638,6 +1645,17 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.29.0: MTLTensor wrapper, tensor<> compute kernel, ML pipeline probe (`src/tensor.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v29.blood`, `tests/wave29_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `TensorDtype { F32, F16 }`, `GpuContext.tensor_supported() -> bool` | Element type; Metal 4 / MTLTensor availability (macOS 26+). |
+| `GpuContext.tensor2d(w, h, dtype) -> Tensor2d`, `Tensor2d { w, h, dtype }`, `TensorInfo { w, h, rank, elem_bytes, kind, supported }` | 2-D `MTLTensor` (`dimensions {w, h}`, default row-major strides, `MTLTensorUsageCompute`, shared storage); `info()`, `write(bytes)` (`w*h*elem_bytes`), `read() -> Vec<u8>`, `release()`. |
+| `Mtl4Cmd.blur_tensor3x3(src, dst)` | Encodes the MSL `tensor<device float, dextents<int,2>>` 3×3 edge-clamped box-blur kernel as an MTL4 compute pass: lazy MSL 4.0 library + compute PSO, argument-table `setResource:tensor.gpuResourceID` (buffer 0/1) + `int dims[2]` shared buffer (buffer 2), residency set attach, one pass mark. F32 same-shape tensors only. |
+| `GpuContext.ml_pipeline_probe() -> MlPipelineProbe { descriptor_ok, input_rank, input_d0..d3, pso_built }` | API-only `MTL4MachineLearningPipelineDescriptor` input-dimension round trip (rank-4 `{1, 16, 64, 64}` at buffer 0); `pso_built` always false (no model/converter in repo). |
+
+FFI: `gpu3d_tensor_supported/new/info/write/read/free`, `gpu3d_mtl4_blur_tensor`, `gpu3d_ml_probe`.
+
 ### v0.28.0: Metal 4 command path, residency sets, MTL4 timings, display-link pacing (`src/mtl4.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v28.blood`, `tests/wave28_tests.blood`)
 
 | Signature | Meaning |
@@ -1684,6 +1702,7 @@ FFI: `gpu3d_heap_alias_new/info/use/end/free`, `gpu3d_sparse_supported/new/info/
 | `buf_new_shared` (v0.27.0) | **Shared** | CPU memcpy write → GPU fragment buffer read; **no blit** |
 | MTL4 gradient uniform block (`Mtl4Queue`, v0.28.0) | **Shared** (persistent 64-byte `MTLBuffer`) | CPU memcpy per draw → `MTL4ArgumentTable setAddress` (buffer 0); **no blit** |
 | MTL4 view-pool texture binding (v0.28.0) | texture's own storage (`Shared`/`Private`) | bound by `MTLResourceID` from a 4-view `MTLTextureViewPool` (`setTexture:atIndex:`) — no `useResource` call |
+| MTLTensor (`Tensor2d`, v0.29.0) | **Shared** | CPU `replaceSliceOrigin`/`getBytes` slice copy (memcpy, no blit); GPU compute via `MTL4ArgumentTable setResource:` with `gpuResourceID` — **needs residency for tensors > 16 KiB (KI-100)** |
 
 **Blit round-trips called out:** (1) `RenderTarget.readback_rgba8` on a **single-sample Shared colour target** still runs a texture→buffer blit into a Shared staging buffer even though the colour texture is itself Shared and CPU-visible — a direct `getBytes` copy could avoid the blit (left unchanged in v0.27.0 to keep every existing readback byte-identical; candidate for a later opt-in `readback_shared_direct`). (2) MSAA resolve, depth/velocity/G-buffer/fx readbacks and RGBA16F texture uploads require blits because those resources are Private (necessary). (3) Mesh/point/instance/texture uploads and bindless argument buffers are Shared one-way (no CPU readback blit). (4) Uniform blocks are passed inline via `setVertexBytes`/`setFragmentBytes` (no buffer object, no blit). (5) `readback_rt_hits`/`rt_stats` read Shared buffers directly by memcpy. Limits/KI: KI-97, KI-98.
 
@@ -2438,8 +2457,23 @@ while `capture_png` un-premultiplies for the PNG file (the spike's measured
 values). Opaque frames are identical; the bridge test compares opaque frames
 with `capture_frame` and half-alpha frames via `capture_png`.
 
+### MTLTensor and ML (v0.29.0 A9, research note)
+
+**What is verified (executes on this M4 / macOS 27.2.1):** `MTLTensor` creation for 2-D `float32` / `float16` (`MTLTensorUsageCompute`, shared storage, `newTensorWithDescriptor:error:` — `strides` must be nil there; strides are only accepted for buffer-backed creation), host slice copy (`replaceSliceOrigin:sliceDimensions:withBytes:strides:` / `getBytes:strides:fromSliceOrigin:sliceDimensions:`), MSL 4.0 `tensor<device float, dextents<int,2>>` kernel arguments, `MTL4ArgumentTable setResource:atBufferIndex:` with `MTLTensor.gpuResourceID`, dynamic-extent subscripts `tin[array<int,2>{x, y}]`, dispatch via the MTL4 compute encoder, and readback — a 3×3 box blur matches a CPU reference exactly (maxerr 0.0 at 64×48 and 256×256).
+
+**Platform finding — 16 KiB residency threshold (KI-100):** tensors whose total size exceeds 16 KiB (4096 float32 = 16,384 B) are silently non-functional through the argument table unless they are resident. Probed on 256×256: without residency the kernel's reads and writes are dropped (output stays zero, no error, feedback ms normal); a committed `MTLResidencySet` containing **both** tensors attached with `useResidencySet:` on the command buffer fixes it, as do `requestResidency` after commit or `MTL4CommandQueue addResidencySet:`; a set missing either tensor still yields zeros; ≤ 16 KiB (e.g. 64×48 = 12 KiB, 64×60 = 15 KiB) works without any residency, 64×64 (16 KiB) already needs it. `gpu3d`'s bridge handles this itself: `Mtl4Queue` keeps a tensor residency set (adds unseen tensors with `containsAllocation:` guard, commits on change) and attaches it on every `blur_tensor3x3`.
+
+**ML pipeline (`MTL4MachineLearningPipelineDescriptor` / `MTL4MachineLearningCommandEncoder.dispatchNetworkWithIntermediatesHeap:`) — API-only.** The descriptor instantiates and accepts `setInputDimensions:atBufferIndex:` (rank-4 `MTLTensorExtents` read back; `ctx.ml_pipeline_probe()`), but `newMachineLearningPipelineStateWithDescriptor:error:` returns nil (`Function (null) not found in library`) without an ML function — there is no ML model, converter or weights-packaging tooling in this repo, and no ML command encoder is wired. **What a shipped ML denoiser / learned upscaler would need (Wave 16+ research):**
+1. a trained network exported in CoreML (`.mlpackage`/`.mlmodel`) or a Metal-ML-compatible graph, plus a converter/tooling step that produces an ML function library the MTL4 compiler can resolve (nothing in the repo does this today);
+2. a weights-packaging and residency plan: weights as `MTLTensor`/`MTLBuffer` allocations in the queue's residency set (the same > 16 KiB residency rule applies to weight tensors), loaded at launch via MTLIO or `newBufferWithBytes`;
+3. `MTL4MachineLearningPipelineDescriptor` configured per input (`setInputDimensions:atBufferIndex:` — e.g. rank-4 `{1, C, H, W}` colour/depth/G-buffer tensors) plus `MTL4MachineLearningCommandEncoder.dispatchNetworkWithIntermediatesHeap:` with an intermediates heap sized from `intermediatesHeapSize`;
+4. frame-graph integration: MetalFX TemporalDenoised (v0.26.0) already covers the near-term denoise need; an in-house network would run as its own MTL4 command buffer/pass after the RT or G-buffer pass and feed history — no quality or cost claim here.
+
+`tensor<>` kernels currently see only 2-D float32 (`Tensor2d` F32 compute; F16 host round trip only), shared storage, one kernel in one queue-owned pipeline; no bf16/fp8/int8, no rank 1/3/4 wrappers, no tensors in classic render shaders, no tensor-to-texture bridge. Limits/KIs: KI-100, KI-101.
+
 ## Limits
 
+- **MTLTensor / tensor<> kernel (v0.29.0):** opt-in research path; no classic code reads it (defaults byte-identical to v0.28.0, all 192 prior tests green). `Tensor2d` is 2-D only, `float32` or `float16` (host round trip for f16; GPU compute only for f32), `MTLTensorUsageCompute` + shared storage, default row-major strides (no explicit strides, no buffer-backed tensors, no auxiliary/multi-plane tensors), dimensions bounded by `MAX_TARGET_DIM` / `MAX_TARGET_PIXELS`; host `write`/`read` copy the whole tensor (`w*h*elem` bytes; `.BadInput` on a length mismatch). `Mtl4Cmd.blur_tensor3x3` is the only tensor kernel (3×3 edge-clamped box blur, one fixed MSL library, `maxTotalThreadsPerThreadgroup` 256, 16×16 threadgroups, f32 same-shape tensors only; `.UnsupportedFormat` for f16, `.BadInput` on a shape mismatch, `.FrameState` on a non-recording or committed command). **Residency rule (KI-100):** `MTLTensor` argument-table bindings over 16 KiB (4096 f32) are silently dropped (zero reads/writes) unless the tensors are in a committed `MTLResidencySet` attached to the command buffer; the bridge keeps a queue-owned set and attaches it per blur encode — the set only grows (no eviction, freed with the queue) and the per-call attach cost is not measured. The ML probe is descriptor-only (`pso_built` always false; no ML function/model/converter and no ML command encoder). Limits/KIs: KI-100, KI-101.
 - **Metal 4 command path (v0.28.0):** opt-in; no classic path is touched (defaults byte-identical to v0.27.0). `Mtl4Queue` supports one render scene only — the fixed gradient fullscreen triangle (`mtl4_gradient_msl()`): no meshes/points/quads/custom MSL through MTL4, no depth attachment, no blending, single-sample plain targets only (4× MSAA / depth-only / G-buffer / velocity targets → `.UnsupportedFormat`; an open classic frame or open `FrameBatch` → `.FrameState`). One queue is single-threaded and synchronous (commit waits; 5 s feedback timeout → `.GpuFailure`), one command buffer per commit (no `commit:count:N`), at most `MTL4_MAX_PASSES` = 16 passes per command buffer; `render_gradient` reuses the queue's single 16-float shared uniform buffer and view-pool slot 0, and the queue owns its own view pool (the context `view_pool` stays app-owned). Each pass clears its whole target (`loadAction` Clear only) and stores; no suspending/resuming pass split (`MTL4RenderEncoderOptionSuspending/Resuming` not wired), no render-pipeline archive for MTL4 PSOs. After an MTL4 commit the target reports `has_frame` and `gpu_ms_last` = feedback ms; the classic `PassTimings` are unaffected. Timings: `gpu_ms` from commit feedback, `heap_ms`/`pass_ms` from `writeTimestampIntoHeap:` boundary marks (relaxed granularity) resolved on the CPU after the wait at `queryTimestampFrequency` (24 MHz on this M4) — boundary spans are approximate (single-pass 640×480 commits read 0.013–0.03 ms), a 0-pass command may report 0 ms, and no per-encoder `afterStage:` sampling is used. Residency sets: allocations are textures (via `add_texture`/`add_target`) or `SharedBuffer`s (`add_buffer`) only; `attach_cmd`/`attach_queue` require `commit` first (`.FrameState`) and any later `add_*` re-marks the set uncommitted; `allocated_bytes` is `MTLResidencySet.allocatedSize` reported verbatim; `end_residency` only sets the `ended` flag. `DisplayLink`: headless `CAMetalLayer` only — paused, never added to a run loop, no delegate/`update` callbacks, no drawable acquisition and no `presentedTime`/`targetTimestamp`; `set_paused(false)` toggles the flag only; `maximumDrawableCount` 3, `displaySyncEnabled` true, `framebufferOnly` true. Limits/KI: KI-99.
 - **Memory toolbox (v0.27.0):** every sub-feature opt-in, existing paths untouched. `HeapAlias`: placement heap textures share offset 0; only one heap texture may be in use at a time (guard `.FrameState`), the heap itself rounds 12,288 B textures to 32,768 B, `use` returns targets with a non-readable depth texture owned by the alias object and `end_use` only clears the guard (rendering after `end_use` or into two aliases concurrently is not prevented at the Metal level), views released with `RenderTarget.release` do not free heap textures. `SparseTexture`: RGBA8Unorm only, mip 0, 64×64 page assumption (16 KiB / 4 B = 4096 px), heap capped at 8 pages, no heap growth/reuse after `unmap`; **mapping is not visible**: mapped pages read back zero on this M4 / macOS 27.2.1 (legacy `MTLResourceStateCommandEncoder` debug-asserts "Placement sparse textures are not supported", `MTL4CommandQueue updateTextureMappings` completes without error but tiles stay empty) — creation/tier/page accounting/readback plumbing only (KI-97). `IoQueue`: file uploads only (`loadBuffer` into Shared `MTLBuffer`); no texture upload path, no `loadTexture`/compressed-file support, `poll` is a synchronous status query (callers spin), `bytes` requires Complete, max queue depth 64, each upload held in the queue dictionary until `release_upload`/`release`. `SharedBuffer`: Shared storage only, f32 GPU probe limited to the first four floats, no Private/shared switching. Storage audit: single-sample Shared colour readback still blits (unchanged for byte identity) (KI-98).
 - **MetalFX TemporalDenoised (v0.26.0):** opt-in, no existing path changes. Requires a `TargetOpts.gbuffer` target (`color`, `motion`, `gbuffer` must be separate targets — `gbuffer` and `velocity` cannot share one target), a readable-depth `color`/`depth` target, and a `metalfx_target` output at 1.0–3.0× proportional scale; all inputs 1× single-sample. Denoiser texture formats are fixed to our G-buffer: colour/diffuse/specular/normal/roughness/specularHitDistance `RGBA16Float`, depth `Depth32Float`, motion `RG16Float`; `spec_hit_distance` uses the G-buffer's zero `gb_ray` attachment unless another `Rgba16f` target is passed, so the hit-distance term is constant 0 today. `reactive_mask` and `strength` are validated but no reactive-mask or denoise-strength-mask texture is bound; auto exposure and transparency overlay are off; `worldToViewMatrix`/`viewToClipMatrix` come from `DenoisedOpts` (identity if the caller leaves defaults). One scaler is cached per context configuration and never evicted; `requiresSynchronousInitialization = YES` makes the first call pay the denoiser compile (bench first 8.01 ms vs 2.86 ms steady). The scaler runs on its own command buffer outside a `FrameBatch` (0 ms inside a batch). Limits/KI: KI-96.
@@ -3019,13 +3053,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 192 tests: 192 passed (dev)
+blood test .                                                # 194 tests: 194 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-192 tests, all headless (no window except the bridge tests' headless pkg/ui
+194 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -3400,9 +3434,21 @@ window):
   range, 3 drawables, display sync, typed errors` (paused true, 30–120/60,
   `max_drawable_count` 3, `display_sync` true, 640×480, pause/rate setters, `.BadInput`
   validation).
+- `tests/wave29_tests.blood` (2, v0.29.0, headless Metal): `wave29 tensor:
+  create f32/f16, shape/rank, host write/read round trip, ML descriptor probe,
+  typed errors` (TensorInfo w/h/rank 2/elem 4 & 2/kind 0 & 1; 64×48 f32 and 16×8 f16
+  byte-exact host round trips; `ml_pipeline_probe` descriptor ok, rank 4, dims
+  1×16×64×64, `pso_built` false; `.BadInput` short write / zero / oversize dims;
+  `.BadHandle` double release and stale read) and `wave29 tensor blur: tensor<>
+  3x3 box blur via MTL4 compute matches CPU reference <= 1e-4, deterministic,
+  typed errors` (64×48 maxerr 0.0; 256×256 maxerr 0.0 pinning the > 16 KiB
+  residency fix; byte-identical repeat; mixed render+compute command = 2 passes
+  both timed and summing to the heap span; `.BadInput` shape mismatch,
+  `.UnsupportedFormat` f16, `.FrameState` committed command).
 - Recent wave suites: `tests/wave20_tests.blood` (4, archive + RT warm) …
   `tests/wave27_tests.blood` (4, memory toolbox); `tests/wave28_tests.blood` (4, MTL4
-  path, residency, timings, display link). Each verified in a fresh workspace copy.
+  path, residency, timings, display link); `tests/wave29_tests.blood` (2, MTLTensor
+  wrapper + tensor<> kernel + ML probe). Each verified in a fresh workspace copy.
 
 Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 `tests/fixtures/NOTES.md`; `tests/out/` is written by the bridge test
@@ -3451,6 +3497,7 @@ gpu3d/
     bench_v15.blood        v0.15.0 SSR bilateral full-res vs half-res upsample, CustomShader 0/1/2 texture-slot cost bench scenes (called by bench())
     bench_v16.blood        v0.16.0 FrameBatch one-command-buffer vs unbatched, probe atlas, sky-sampled aerial, ORM-alpha discard, RtScene BLAS build/refit bench scenes (called by bench())
     mtl4.blood             v0.28.0 MTL4 command path: Mtl4Queue/Mtl4Cmd/Mtl4Commit, mtl4_gradient_msl, ResidencySet/ResidencyInfo, DisplayLink/DisplayLinkInfo (called by tests)
+    tensor.blood           v0.29.0 MTLTensor wrapper: TensorDtype, Tensor2d/TensorInfo, Mtl4Cmd.blur_tensor3x3, MlPipelineProbe/ml_pipeline_probe (called by tests)
     bench_v28.blood        v0.28.0 MTL4 vs classic CustomShader encode/commit/GPU cost bench scene (called by bench())
     bench_v29.blood        v0.29.0 tensor<> 3x3 box blur 256x256 GPU ms + CPU-reference error bench scene (called by bench())
   examples/
@@ -3471,6 +3518,7 @@ gpu3d/
     wave13_tests.blood     8 v0.16.0 tests (FrameBatch/PassTimings, probes, Aerial sky, alpha_from_orm, RtScene, batch refusals)
     wave14_tests.blood     4 v0.17.0 tests (depth_write, pane_sheen, point clamp/sanitise, shadow extent helpers)
     wave28_tests.blood     4 v0.28.0 tests (MTL4 render vs classic byte identity, timings, residency set, display link)
+    wave29_tests.blood     2 v0.29.0 tests (Tensor2d f32/f16 + ML probe, tensor<> 3x3 blur vs CPU reference + residency)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

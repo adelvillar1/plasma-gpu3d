@@ -1,0 +1,297 @@
+/// Wave 15 batch 4 A9 (v0.29.0): MTLTensor wrapper + MSL `tensor<>` 3x3 box-blur kernel proof
+/// through the MTL4 compute encoder + ML pipeline descriptor probe.
+namespace gpu3d
+
+priv fn w29_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w29_put_f32(mut v: Vec<u8>, x: f32) -> () {
+    let bits = std.f32.to_bits(x)
+    v.push((bits & 0xFFu32).to_u8())
+    v.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    v.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    v.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn w29_get_f32(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+test "wave29 tensor: create f32/f16, shape/rank, host write/read round trip, ML descriptor probe, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        assert ctx.tensor_supported()
+        // f32 tensor
+        let t = ctx.tensor2d(64u64, 48u64, .F32)?
+        let inf = t.info()?
+        assert inf.w == 64u64 && inf.h == 48u64 && inf.rank == 2u64
+        assert inf.elem_bytes == 4u64 && inf.kind == 0u64 && inf.supported
+        assert t.dtype is .F32
+        let n = 64u64 * 48u64
+        let bytes = Vec.with_capacity<u8>(n * 4u64)
+        for i in 0..n {
+            w29_put_f32(mut bytes, ((i * 13u64 + 7u64) % 97u64).to_f32() * 0.125)
+        }
+        t.write(bytes.view_of())?
+        let back = t.read()?
+        assert back.len() == n * 4u64
+        let same = 1u64
+        for i in 0..back.len() {
+            if back[i] != bytes[i] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        // wrong byte length -> BadInput
+        let short = Vec.with_capacity<u8>(16u64)
+        for _ in 0..16u64 {
+            short.push(0u8)
+        }
+        let e_len = try {
+            t.write(short.view_of())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_len == 1u64
+        // f16 tensor: host round trip
+        let h = ctx.tensor2d(16u64, 8u64, .F16)?
+        let hi = h.info()?
+        assert hi.elem_bytes == 2u64 && hi.kind == 1u64 && hi.w == 16u64 && hi.h == 8u64
+        let hb = Vec.with_capacity<u8>(16u64 * 8u64 * 2u64)
+        for i in 0..(16u64 * 8u64 * 2u64) {
+            hb.push(((i * 29u64 + 3u64) % 256u64).to_u8())
+        }
+        h.write(hb.view_of())?
+        let hback = h.read()?
+        assert hback.len() == hb.len()
+        let hsame = 1u64
+        for i in 0..hb.len() {
+            if hback[i] != hb[i] {
+                hsame = 0u64
+            }
+        }
+        assert hsame == 1u64
+        // ML pipeline descriptor probe (API-only)
+        let ml = ctx.ml_pipeline_probe()?
+        assert ml.descriptor_ok
+        assert ml.input_rank == 4u64
+        assert ml.input_d0 == 1u64 && ml.input_d1 == 16u64 && ml.input_d2 == 64u64 && ml.input_d3 == 64u64
+        assert !ml.pso_built
+        // typed errors: zero dims, oversize, stale handle
+        let e_z = try {
+            let _ = ctx.tensor2d(0u64, 8u64, .F32)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_z == 1u64
+        let e_big = try {
+            let _ = ctx.tensor2d(20000u64, 8u64, .F32)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_big == 1u64
+        t.release()?
+        let e_rel = try {
+            t.release()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_rel == 1u64
+        let e_stale = try {
+            let _ = t.read()?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_stale == 1u64
+        w29_out("w29 tensor f32 info=${inf.w}x${inf.h} rank=${inf.rank} elem=${inf.elem_bytes} roundtrip=${same} f16_roundtrip=${hsame} ml_desc=${ml.descriptor_ok} ml_dims=${ml.input_d0}x${ml.input_d1}x${ml.input_d2}x${ml.input_d3} pso=${ml.pso_built}\n")
+        h.release()?
+        ctx.drop()
+    }
+}
+
+test "wave29 tensor blur: tensor<> 3x3 box blur via MTL4 compute matches CPU reference <= 1e-4, deterministic, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let q = ctx.mtl4_queue()?
+        let w = 64u64
+        let h = 48u64
+        let n = w * h
+        let src = ctx.tensor2d(w, h, .F32)?
+        let dst = ctx.tensor2d(w, h, .F32)?
+        let vals = Vec.with_capacity<f32>(n)
+        let bytes = Vec.with_capacity<u8>(n * 4u64)
+        for y in 0..h {
+            for x in 0..w {
+                // exact binary values: k/4 with k in 0..16
+                let k = (x * 3u64 + y * 5u64) % 17u64
+                let f = (k.to_f64() * 0.25).to_f32()
+                vals.push(f)
+                w29_put_f32(mut bytes, f)
+            }
+        }
+        src.write(bytes.view_of())?
+        let cmd = q.begin()?
+        cmd.blur_tensor3x3(src, dst)?
+        cmd.end()?
+        let c = q.commit(cmd)?
+        assert c.passes == 1u64 && c.pass_ms.len() == 1u64
+        assert c.gpu_ms > 0.0 && c.heap_ms > 0.0 && c.pass_ms[0] > 0.0
+        let out = dst.read()?
+        assert out.len() == n * 4u64
+        // CPU reference: edge-clamped 3x3 mean, float32 division.
+        let maxerr = 0.0f32
+        for y in 0..h {
+            for x in 0..w {
+                let s = 0.0f32
+                for dy in 0..3u64 {
+                    for dx in 0..3u64 {
+                        let ox = x.to_i64() + dx.to_i64() - 1i64
+                        let oy = y.to_i64() + dy.to_i64() - 1i64
+                        let xx: u64 = if ox < 0i64 { 0u64 } else if ox > (w - 1u64).to_i64() { w - 1u64 } else { ox.to_u64() }
+                        let yy: u64 = if oy < 0i64 { 0u64 } else if oy > (h - 1u64).to_i64() { h - 1u64 } else { oy.to_u64() }
+                        s = s + vals[yy * w + xx]
+                    }
+                }
+                let rf = s / 9.0f32
+                let got = w29_get_f32(out.view_of(), (y * w + x) * 4u64)
+                let d = got - rf
+                let ad = if d < 0.0f32 { -d } else { d }
+                if ad > maxerr {
+                    maxerr = ad
+                }
+            }
+        }
+        assert maxerr <= 0.0001f32
+        // determinism: second run into dst2 gives byte-identical output.
+        let dst2 = ctx.tensor2d(w, h, .F32)?
+        let cmd2 = q.begin()?
+        cmd2.blur_tensor3x3(src, dst2)?
+        cmd2.end()?
+        let c2 = q.commit(cmd2)?
+        assert c2.gpu_ms > 0.0
+        cmd2.release()?
+        let out2 = dst2.read()?
+        let same = 1u64
+        for i in 0..out.len() {
+            if out[i] != out2[i] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        // 256x256 (256 KiB per tensor, > 16 KiB MTLTensor threshold): the bridge makes both
+        // tensors resident (KI-100); without residency a > 16 KiB tensor binding reads/writes zero.
+        let big = 256u64
+        let big_n = big * big
+        let big_src = ctx.tensor2d(big, big, .F32)?
+        let big_dst = ctx.tensor2d(big, big, .F32)?
+        let big_vals = Vec.with_capacity<f32>(big_n)
+        let big_bytes = Vec.with_capacity<u8>(big_n * 4u64)
+        for y in 0..big {
+            for x in 0..big {
+                let k = (x * 3u64 + y * 5u64) % 17u64
+                let f = (k.to_f64() * 0.25).to_f32()
+                big_vals.push(f)
+                w29_put_f32(mut big_bytes, f)
+            }
+        }
+        big_src.write(big_bytes.view_of())?
+        let bcmd = q.begin()?
+        bcmd.blur_tensor3x3(big_src, big_dst)?
+        bcmd.end()?
+        let bc = q.commit(bcmd)?
+        assert bc.gpu_ms > 0.0 && bc.pass_ms.len() == 1u64 && bc.pass_ms[0] > 0.0
+        bcmd.release()?
+        let big_out = big_dst.read()?
+        let big_maxerr = 0.0f32
+        for y in 0..big {
+            for x in 0..big {
+                let s = 0.0f32
+                for dy in 0..3u64 {
+                    for dx in 0..3u64 {
+                        let ox = x.to_i64() + dx.to_i64() - 1i64
+                        let oy = y.to_i64() + dy.to_i64() - 1i64
+                        let xx: u64 = if ox < 0i64 { 0u64 } else if ox > (big - 1u64).to_i64() { big - 1u64 } else { ox.to_u64() }
+                        let yy: u64 = if oy < 0i64 { 0u64 } else if oy > (big - 1u64).to_i64() { big - 1u64 } else { oy.to_u64() }
+                        s = s + big_vals[yy * big + xx]
+                    }
+                }
+                let rf = s / 9.0f32
+                let got = w29_get_f32(big_out.view_of(), (y * big + x) * 4u64)
+                let d = got - rf
+                let ad = if d < 0.0f32 { -d } else { d }
+                if ad > big_maxerr {
+                    big_maxerr = ad
+                }
+            }
+        }
+        assert big_maxerr <= 0.0001f32
+        big_src.release()?
+        big_dst.release()?
+        // mixed command buffer: render pass then compute pass -> 2 passes, both timed.
+        let rt = ctx.target(32u64, 32u64)?
+        let cm = q.begin()?
+        cm.render_gradient(rt, .None, [0.5, 0.5, 0.5, 0.0, 0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+        cm.blur_tensor3x3(src, dst2)?
+        cm.end()?
+        let cmix = q.commit(cm)?
+        assert cmix.passes == 2u64 && cmix.pass_ms.len() == 2u64
+        assert cmix.pass_ms[0] > 0.0 && cmix.pass_ms[1] > 0.0
+        assert (cmix.pass_ms[0] + cmix.pass_ms[1] - cmix.heap_ms) <= 0.0001 && (cmix.heap_ms - (cmix.pass_ms[0] + cmix.pass_ms[1])) <= 0.0001
+        cm.release()?
+        // typed errors: shape mismatch, f16 source, committed command.
+        let small = ctx.tensor2d(16u64, 16u64, .F32)?
+        let e_shape = try {
+            let ce = q.begin()?
+            ce.blur_tensor3x3(src, small)?
+            ce.end()?
+            let _ = q.commit(ce)?
+            ce.release()?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_shape == 1u64
+        let h16 = ctx.tensor2d(w, h, .F16)?
+        let e_f16 = try {
+            let ce2 = q.begin()?
+            ce2.blur_tensor3x3(h16, dst)?
+            ce2.end()?
+            ce2.release()?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_f16 == 1u64
+        let e_committed = try {
+            cmd.blur_tensor3x3(src, dst)?
+            0u64
+        } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_committed == 1u64
+        w29_out("w29 tensor_blur size=${w}x${h} maxerr=${maxerr} big256_maxerr=${big_maxerr} deterministic=${same} gpu_ms=${c.gpu_ms} pass_ms=${c.pass_ms[0]} repeat_gpu_ms=${c2.gpu_ms} mixed_passes=${cmix.passes} mixed_ms=${cmix.pass_ms[0]},${cmix.pass_ms[1]} big_gpu_ms=${bc.gpu_ms}\n")
+        cmd.release()?
+        h16.release()?
+        small.release()?
+        rt.release()?
+        src.release()?
+        dst.release()?
+        dst2.release()?
+        q.release()?
+        ctx.drop()
+    }
+}

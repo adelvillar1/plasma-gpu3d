@@ -1,0 +1,94 @@
+/// v0.29.0 feature bench (Wave 15 batch 4 A9): MSL `tensor<>` 3x3 box blur over a 256x256 float32
+/// MTLTensor through the MTL4 compute encoder — GPU ms (feedback + counter-heap pass span),
+/// host write/read wall ms and CPU-reference max error. Called from `bench_run` (src/bench.blood).
+namespace gpu3d
+
+const B29_ITERS: u64 = 16
+const B29_W: u64 = 256
+const B29_H: u64 = 256
+
+priv fn b29_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+pub fn bench_v29(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let w = B29_W
+    let h = B29_H
+    let n = w * h
+    let t0 = std.perf.now_ns()
+    let q = ctx.mtl4_queue()?
+    let q_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    let src = ctx.tensor2d(w, h, .F32)?
+    let dst = ctx.tensor2d(w, h, .F32)?
+    let vals = Vec.with_capacity<f32>(n)
+    let bytes = Vec.with_capacity<u8>(n * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let k = (x * 7u64 + y * 11u64) % 23u64
+            let f = (k.to_f64() * 0.125).to_f32()
+            vals.push(f)
+            let bits = std.f32.to_bits(f)
+            bytes.push((bits & 0xFFu32).to_u8())
+            bytes.push(((bits >> 8u32) & 0xFFu32).to_u8())
+            bytes.push(((bits >> 16u32) & 0xFFu32).to_u8())
+            bytes.push(((bits >> 24u32) & 0xFFu32).to_u8())
+        }
+    }
+    let tw0 = std.perf.now_ns()
+    src.write(bytes.view_of())?
+    let write_ms = (std.perf.now_ns() - tw0).to_f64() / 1000000.0
+    // warm-up (compiles the tensor<> library + PSO on first call)
+    let wc = q.begin()?
+    wc.blur_tensor3x3(src, dst)?
+    wc.end()?
+    let warm = q.commit(wc)?
+    wc.release()?
+    let g_min = 1.0e9
+    let p_min = 1.0e9
+    let g_sum = 0.0
+    for _ in 0..B29_ITERS {
+        let cmd = q.begin()?
+        cmd.blur_tensor3x3(src, dst)?
+        cmd.end()?
+        let c = q.commit(cmd)?
+        if c.gpu_ms > 0.0 && c.gpu_ms < g_min {
+            g_min = c.gpu_ms
+        }
+        if c.pass_ms.len() == 1u64 && c.pass_ms[0] > 0.0 && c.pass_ms[0] < p_min {
+            p_min = c.pass_ms[0]
+        }
+        g_sum += c.gpu_ms
+        cmd.release()?
+    }
+    let tr0 = std.perf.now_ns()
+    let out = dst.read()?
+    let read_ms = (std.perf.now_ns() - tr0).to_f64() / 1000000.0
+    let maxerr = 0.0f32
+    for y in 0..h {
+        for x in 0..w {
+            let s = 0.0f32
+            for dy in 0..3u64 {
+                for dx in 0..3u64 {
+                    let ox = x.to_i64() + dx.to_i64() - 1i64
+                    let oy = y.to_i64() + dy.to_i64() - 1i64
+                    let xx: u64 = if ox < 0i64 { 0u64 } else if ox > (w - 1u64).to_i64() { w - 1u64 } else { ox.to_u64() }
+                    let yy: u64 = if oy < 0i64 { 0u64 } else if oy > (h - 1u64).to_i64() { h - 1u64 } else { oy.to_u64() }
+                    s = s + vals[yy * w + xx]
+                }
+            }
+            let rf = s / 9.0f32
+            let got = std.f32.from_bits(std.bytes.load_u32_le(out.view_of(), (y * w + x) * 4u64))
+            let d = got - rf
+            let ad = if d < 0.0f32 { -d } else { d }
+            if ad > maxerr {
+                maxerr = ad
+            }
+        }
+    }
+    let ok = q_ms >= 0.0 && g_min < 1.0e8 && p_min < 1.0e8 && maxerr <= 0.0001f32
+    b29_out("v029 tensor_blur size=${w}x${h} iters=${B29_ITERS} queue_ms=${q_ms} warm_gpu_ms=${warm.gpu_ms} gpu_min_ms=${g_min} gpu_avg_ms=${g_sum / B29_ITERS.to_f64()} pass_min_ms=${p_min} host_write_ms=${write_ms} host_read_ms=${read_ms} maxerr=${maxerr}\n")
+    src.release()?
+    dst.release()?
+    q.release()?
+    ok
+}

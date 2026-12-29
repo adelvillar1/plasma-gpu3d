@@ -23,20 +23,25 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
-// v0.28.0 A8: Metal 4 command path, residency sets, counters, display-link pacing.
+// v0.28.0 A8 / v0.29.0 A9: Metal 4 command path, residency sets, counters, throttling,
+// MTLTensor + ML pipeline descriptors.
 #import <Metal/MTL4ArgumentTable.h>
 #import <Metal/MTL4CommandAllocator.h>
 #import <Metal/MTL4CommandBuffer.h>
 #import <Metal/MTL4CommandQueue.h>
 #import <Metal/MTL4CommitFeedback.h>
 #import <Metal/MTL4Compiler.h>
+#import <Metal/MTL4ComputeCommandEncoder.h>
+#import <Metal/MTL4ComputePipeline.h>
 #import <Metal/MTL4Counters.h>
 #import <Metal/MTL4LibraryDescriptor.h>
 #import <Metal/MTL4LibraryFunctionDescriptor.h>
+#import <Metal/MTL4MachineLearningPipeline.h>
 #import <Metal/MTL4RenderCommandEncoder.h>
 #import <Metal/MTL4RenderPass.h>
 #import <Metal/MTL4RenderPipeline.h>
 #import <Metal/MTLResidencySet.h>
+#import <Metal/MTLTensor.h>
 #import <Metal/MTLTextureViewPool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -9516,6 +9521,28 @@ static NSString *const kG3DMtl4GradMsl =
     "  return float4(g + t, 1.0);\n"
     "}\n";
 
+// v0.29.0 A9: MSL 4.0 tensor<> kernel — 3x3 box blur over a 2-D float32 MTLTensor, edge clamped.
+static NSString *const kG3DTensorBlurMsl =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void g3d_tensor_blur3x3(tensor<device float, dextents<int,2>> tin [[buffer(0)]],\n"
+    "                               tensor<device float, dextents<int,2>> tout [[buffer(1)]],\n"
+    "                               constant int *dims [[buffer(2)]],\n"
+    "                               uint2 gid [[thread_position_in_grid]]) {\n"
+    "  int w = dims[0], h = dims[1];\n"
+    "  int x = int(gid.x), y = int(gid.y);\n"
+    "  if (x >= w || y >= h) return;\n"
+    "  float s = 0.0;\n"
+    "  for (int dy = -1; dy <= 1; dy++) {\n"
+    "    for (int dx = -1; dx <= 1; dx++) {\n"
+    "      int xx = clamp(x + dx, 0, w - 1);\n"
+    "      int yy = clamp(y + dy, 0, h - 1);\n"
+    "      s += tin[array<int,2>{xx, yy}];\n"
+    "    }\n"
+    "  }\n"
+    "  tout[array<int,2>{x, y}] = s / 9.0;\n"
+    "}\n";
+
 @interface G3DMtl4Obj : NSObject {
 @public
     id<MTL4CommandQueue> queue;
@@ -9531,6 +9558,13 @@ static NSString *const kG3DMtl4GradMsl =
     id<MTL4CounterHeap> heap;
     uint64_t ts_freq;
     uint32_t outstanding;
+    // v0.29.0 tensor compute pipeline (lazily compiled from kG3DTensorBlurMsl).
+    id<MTLLibrary> tensor_lib;
+    id<MTLComputePipelineState> blur_pso;
+    id<MTL4ArgumentTable> compute_at;
+    id<MTLBuffer> dims_buf;
+    id<MTLResidencySet> tensor_res;   // tensor allocations (> 16 KiB) must be made resident
+    uint32_t tensor_checked;
 }
 @end
 
@@ -9573,6 +9607,18 @@ static NSString *const kG3DMtl4GradMsl =
 @end
 
 @implementation G3DDisplayLinkObj
+@end
+
+@interface G3DTensorObj : NSObject {
+@public
+    id<MTLTensor> tensor;
+    uint32_t w;
+    uint32_t h;
+    uint32_t kind; // 0 f32, 1 f16
+}
+@end
+
+@implementation G3DTensorObj
 @end
 
 static G3DMtl4Obj *g3d_mtl4_q(G3DContextObj *c, uint64_t qid) {
@@ -10191,4 +10237,266 @@ int64_t gpu3d_display_link_free(uint64_t ch, uint64_t did) {
     }
     [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:did]];
     return G3D_OK;
+}
+
+// =================================================================================================
+// v0.29.0 A9 — MTLTensor wrapper, tensor<> compute kernel proof (MTL4 compute encoder), ML pipeline
+// descriptor probe (API-only; no model/converter/weights in repo).
+// =================================================================================================
+
+int64_t gpu3d_tensor_supported(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 26.0, *)) {
+        return [c->device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
+    }
+    return 0;
+}
+
+static G3DTensorObj *g3d_tensor_get(G3DContextObj *c, uint64_t tid) {
+    id o = g3d_obj_get(c, tid);
+    if (![o isKindOfClass:[G3DTensorObj class]]) return nil;
+    return (G3DTensorObj *)o;
+}
+
+int64_t gpu3d_tensor_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t kind) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (kind > 1u) return G3D_E_INPUT;
+    if (w == 0u || h == 0u || w > G3D_MAX_DIM || h > G3D_MAX_DIM) return G3D_E_INPUT;
+    if (w > G3D_MAX_PIXELS / h) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            NSInteger dims[2] = {(NSInteger)w, (NSInteger)h};
+            MTLTensorDescriptor *d = [MTLTensorDescriptor new];
+            d.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dims];
+            d.dataType = (kind == 1u) ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32;
+            d.usage = MTLTensorUsageCompute;
+            d.storageMode = MTLStorageModeShared;
+            d.resourceOptions = MTLResourceStorageModeShared;
+            NSError *err = nil;
+            id<MTLTensor> t = [c->device newTensorWithDescriptor:d error:&err];
+            if (!t) {
+                fprintf(stderr, "gpu3d: MTLTensor create failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return G3D_E_FORMAT;
+            }
+            G3DTensorObj *o = [[G3DTensorObj alloc] init];
+            o->tensor = t;
+            o->w = (uint32_t)w;
+            o->h = (uint32_t)h;
+            o->kind = (uint32_t)kind;
+            return (int64_t)g3d_obj_put(c, o);
+        }
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_tensor_info(uint64_t ch, uint64_t tid, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DTensorObj *t = g3d_tensor_get(c, tid);
+    if (!t) return G3D_E_HANDLE;
+    if (!out || out_n < 6u) return G3D_E_INPUT;
+    out[0] = (float)t->w;
+    out[1] = (float)t->h;
+    out[2] = (float)t->tensor.dimensions.rank;
+    out[3] = (t->kind == 1u) ? 2.0f : 4.0f;
+    out[4] = (float)t->kind;
+    out[5] = 1.0f;
+    return G3D_OK;
+}
+
+int64_t gpu3d_tensor_write(uint64_t ch, uint64_t tid, const uint8_t *data, size_t n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DTensorObj *t = g3d_tensor_get(c, tid);
+    if (!t) return G3D_E_HANDLE;
+    uint64_t elem = (t->kind == 1u) ? 2u : 4u;
+    uint64_t need = (uint64_t)t->w * (uint64_t)t->h * elem;
+    if (!data || (uint64_t)n != need) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            NSInteger dims[2] = {(NSInteger)t->w, (NSInteger)t->h};
+            NSInteger strides[2] = {1, (NSInteger)t->w};
+            NSInteger zero[2] = {0, 0};
+            [t->tensor replaceSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:zero]
+                          sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:dims]
+                                withBytes:data
+                                  strides:[[MTLTensorExtents alloc] initWithRank:2 values:strides]];
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_tensor_read(uint64_t ch, uint64_t tid, uint8_t *out, size_t cap) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    G3DTensorObj *t = g3d_tensor_get(c, tid);
+    if (!t) return G3D_E_HANDLE;
+    uint64_t elem = (t->kind == 1u) ? 2u : 4u;
+    uint64_t need = (uint64_t)t->w * (uint64_t)t->h * elem;
+    if (!out || (uint64_t)cap < need) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            NSInteger dims[2] = {(NSInteger)t->w, (NSInteger)t->h};
+            NSInteger strides[2] = {1, (NSInteger)t->w};
+            NSInteger zero[2] = {0, 0};
+            [t->tensor getBytes:out
+                        strides:[[MTLTensorExtents alloc] initWithRank:2 values:strides]
+               fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:zero]
+                sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:dims]];
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+int64_t gpu3d_tensor_free(uint64_t ch, uint64_t tid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!g3d_tensor_get(c, tid)) return G3D_E_HANDLE;
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:tid]];
+    return G3D_OK;
+}
+
+// Lazily compiles the tensor<> blur kernel + PSO + argument table on the MTL4 queue.
+static int64_t g3d_mtl4_tensor_ready(G3DContextObj *c, G3DMtl4Obj *q) {
+    if (q->blur_pso != nil && q->compute_at != nil && q->dims_buf != nil) return G3D_OK;
+    if (q->tensor_checked != 0u) return G3D_E_PIPELINE;
+    q->tensor_checked = 1u;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            NSError *err = nil;
+            MTLCompileOptions *opt = [[MTLCompileOptions alloc] init];
+            opt.languageVersion = MTLLanguageVersion4_0;
+            if (@available(macOS 15.0, *)) { opt.mathMode = MTLMathModeSafe; }
+            MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+            ld.source = kG3DTensorBlurMsl;
+            ld.options = opt;
+            id<MTLLibrary> lib = [q->compiler newLibraryWithDescriptor:ld error:&err];
+            if (!lib) {
+                fprintf(stderr, "gpu3d: MTL4 tensor library compile failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return G3D_E_SHADER;
+            }
+            MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+            fd.name = @"g3d_tensor_blur3x3";
+            fd.library = lib;
+            MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+            cpd.computeFunctionDescriptor = fd;
+            cpd.maxTotalThreadsPerThreadgroup = 256;
+            id<MTLComputePipelineState> pso = [q->compiler newComputePipelineStateWithDescriptor:cpd
+                                                                          compilerTaskOptions:nil error:&err];
+            if (!pso) {
+                fprintf(stderr, "gpu3d: MTL4 tensor pipeline failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return G3D_E_PIPELINE;
+            }
+            MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+            atd.maxBufferBindCount = 8;
+            atd.initializeBindings = YES;
+            id<MTL4ArgumentTable> at = [c->device newArgumentTableWithDescriptor:atd error:&err];
+            if (!at) return G3D_E_PIPELINE;
+            id<MTLBuffer> db = [c->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            if (!db) return G3D_E_ALLOC;
+            // MTLTensor bindings > 16 KiB need explicit residency (KI-100): without a committed
+            // residency set attached to the command buffer the kernel reads/writes zeros.
+            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+            rd.initialCapacity = 16;
+            id<MTLResidencySet> tres = [c->device newResidencySetWithDescriptor:rd error:&err];
+            if (!tres) return G3D_E_FORMAT;
+            q->tensor_lib = lib;
+            q->blur_pso = pso;
+            q->compute_at = at;
+            q->dims_buf = db;
+            q->tensor_res = tres;
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+// Encodes the tensor<> 3x3 box blur as an MTL4 compute pass (src/dst 2-D f32 tensors, same dims).
+int64_t gpu3d_mtl4_blur_tensor(uint64_t ch, uint64_t cid, uint64_t src_id, uint64_t dst_id) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
+    id co = g3d_obj_get(c, cid);
+    if (![co isKindOfClass:[G3DMtl4CmdObj class]]) return G3D_E_HANDLE;
+    G3DMtl4CmdObj *cmd = (G3DMtl4CmdObj *)co;
+    G3DMtl4Obj *q = cmd->owner;
+    if (!q) return G3D_E_HANDLE;
+    if (cmd->state != 0u) return G3D_E_FRAME;
+    if (cmd->passes >= G3D_MTL4_MAX_PASSES) return G3D_E_INPUT;
+    G3DTensorObj *s = g3d_tensor_get(c, src_id);
+    G3DTensorObj *d = g3d_tensor_get(c, dst_id);
+    if (!s || !d) return G3D_E_HANDLE;
+    if (s->kind != 0u || d->kind != 0u) return G3D_E_FORMAT;
+    if (s->w != d->w || s->h != d->h) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            int64_t rd = g3d_mtl4_tensor_ready(c, q);
+            if (rd != G3D_OK) return rd;
+            int32_t dims[2] = {(int32_t)s->w, (int32_t)s->h};
+            memcpy(q->dims_buf.contents, dims, sizeof(dims));
+            if (q->tensor_res != nil) {
+                BOOL dirty = NO;
+                if (![q->tensor_res containsAllocation:s->tensor]) {
+                    [q->tensor_res addAllocation:s->tensor];
+                    dirty = YES;
+                }
+                if (![q->tensor_res containsAllocation:d->tensor]) {
+                    [q->tensor_res addAllocation:d->tensor];
+                    dirty = YES;
+                }
+                if (dirty) [q->tensor_res commit];
+                [cmd->cb useResidencySet:q->tensor_res];
+            }
+            [q->compute_at setResource:s->tensor.gpuResourceID atBufferIndex:0];
+            [q->compute_at setResource:d->tensor.gpuResourceID atBufferIndex:1];
+            [q->compute_at setAddress:q->dims_buf.gpuAddress atIndex:2];
+            id<MTL4ComputeCommandEncoder> enc = [cmd->cb computeCommandEncoder];
+            if (!enc) return G3D_E_GPU;
+            [enc setComputePipelineState:q->blur_pso];
+            [enc setArgumentTable:q->compute_at];
+            [enc dispatchThreads:MTLSizeMake((NSUInteger)s->w, (NSUInteger)s->h, 1)
+         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [enc endEncoding];
+            [cmd->cb writeTimestampIntoHeap:q->heap atIndex:cmd->marks];
+            cmd->marks += 1u;
+            cmd->passes += 1u;
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+// ML pipeline descriptor probe (API-only): instantiates MTL4MachineLearningPipelineDescriptor, sets
+// an input-dimension tensor extent (rank 4 {1,16,64,64}) at buffer 0, reads it back. No pipeline
+// state is built (it needs an ML function / model, which no repo tooling produces): out[6] = 0.
+int64_t gpu3d_ml_probe(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 7u) return G3D_E_INPUT;
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            MTL4MachineLearningPipelineDescriptor *d = [MTL4MachineLearningPipelineDescriptor new];
+            d.label = @"g3d ml probe";
+            NSInteger dims[4] = {1, 16, 64, 64};
+            MTLTensorExtents *e = [[MTLTensorExtents alloc] initWithRank:4 values:dims];
+            [d setInputDimensions:e atBufferIndex:0];
+            MTLTensorExtents *got = [d inputDimensionsAtBufferIndex:0];
+            out[0] = 1.0f;
+            out[1] = got ? (float)got.rank : 0.0f;
+            out[2] = (got && got.rank > 0u) ? (float)[got extentAtDimensionIndex:0] : 0.0f;
+            out[3] = (got && got.rank > 1u) ? (float)[got extentAtDimensionIndex:1] : 0.0f;
+            out[4] = (got && got.rank > 2u) ? (float)[got extentAtDimensionIndex:2] : 0.0f;
+            out[5] = (got && got.rank > 3u) ? (float)[got extentAtDimensionIndex:3] : 0.0f;
+            out[6] = 0.0f;
+        }
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
 }
