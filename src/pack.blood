@@ -454,12 +454,16 @@ pub fn mesh_uniform_floats(
         + (if mat.pane_sheen { 16384u64 } else { 0u64 })
         + (if mat.planar_reflect { 32768u64 } else { 0u64 })
         + (if mat.bindless_textures { 65536u64 } else { 0u64 })
+        + (if mat.decal_depth_equal { 131072u64 } else { 0u64 })
     // v0.16.0 extra-flag bits: 1024 = mesh samples the bound probe atlas
     // (`MeshOpts.probes`), 4096 = alpha-test discard reads ORM alpha
     // (`MeshOpts.alpha_from_orm`), 8192 = aerial in-scatter samples the sky
     // along the view direction (`Aerial.sky_sample`).
     // v0.17.0 bit: 16384 = pane sheen (`MeshOpts.pane_sheen`, Fresnel env
     // reflection masked by ORM alpha < 0.5, params in mat_params8.zw).
+    // v0.30.0 bit: 131072 = depth-equal decal draw (`MeshOpts.decal_depth_equal`;
+    // informational — the decal path is selected by draw flag 2048 and the
+    // separate decal fragment variant).
     // 512 is added at draw time by the SSR ReplaceEnv context mode; all other
     // bits are reserved.
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)

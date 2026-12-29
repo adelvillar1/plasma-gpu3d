@@ -1,0 +1,382 @@
+/// Wave 15 Phase L1 — gpu3d v0.30.0: single-pass G-buffer + velocity target,
+/// combined-target consumers (TAA / RT accumulate / MetalFX TemporalDenoised)
+/// and the depth-equal decal draw.
+namespace gpu3d
+
+priv fn w30_absdiff(a: f32, b: f32) -> f32 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn w30_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Quad in the plane z = `z`, half-size `half`, normal +Z, UV 0..1.
+priv fn w30_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w30_cam() -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, 4.0),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.9,
+        0.1,
+        200.0,
+    )
+}
+
+priv fn w30_combined_opts(w: u64, h: u64) -> TargetOpts {
+    TargetOpts {
+        w: w,
+        h: h,
+        format: .Rgba16f,
+        samples: 1u64,
+        depth_readable: true,
+        depth_only: false,
+        velocity: true,
+        gbuffer: true,
+    }
+}
+
+test "wave30 combined gbuffer+velocity: layout, bytes, attachment accessors, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target_opts(w30_combined_opts(32u64, 24u64))?
+        assert rt.gbuffer && rt.velocity
+        assert rt.gb_with_velocity()
+        assert rt.gb_bytes() == 32u64 * 24u64 * 40u64
+        assert rt.velocity_bytes() == 32u64 * 24u64 * 4u64
+        assert rt.mrt_bytes() == 32u64 * 24u64 * 44u64
+        let vt = rt.velocity_texture()?
+        assert vt.w == 32u64 && vt.h == 24u64
+        vt.release(ctx)?
+        let dt = rt.depth_texture()?
+        assert dt.w == 32u64 && dt.h == 24u64
+        dt.release(ctx)?
+        // plain sRGB target: no velocity/depth texture wrappers
+        let plain = ctx.target(16u64, 16u64)?
+        let e_v = try { let _ = plain.velocity_texture()?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_v == 1u64
+        let e_d = try { let _ = plain.depth_texture()?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_d == 1u64
+        // depth-only + velocity stays invalid; combined + MSAA stays invalid
+        let od = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: true, velocity: true, gbuffer: false }
+        let e1 = try { let _ = ctx.target_opts(od)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e1 == 1u64
+        let om = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 4u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: true }
+        let e2 = try { let _ = ctx.target_opts(om)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e2 == 1u64
+        // decal depth binding: typed validation + on/off state
+        assert !ctx.decal_depth_on()
+        let dtex = rt.depth_texture()?
+        ctx.set_decal_depth(.Some(dtex), 0.02)?
+        assert ctx.decal_depth_on()
+        ctx.clear_decal_depth()?
+        assert !ctx.decal_depth_on()
+        let e_eps = try {
+            ctx.set_decal_depth(.None, -0.1)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_eps == 1u64
+        dtex.release(ctx)?
+        plain.release()?
+        rt.release()?
+        ctx.drop()
+        w30_out("w30 combined mrt_bytes=${32u64 * 24u64 * 44u64} layout=gb[1..5]+vel[6]\n")
+    }
+}
+
+test "wave30 combined quad: 5 G-buffer values + nonzero velocity in one pass" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let rt = ctx.target_opts(w30_combined_opts(w, h))?
+        let mesh = w30_quad(ctx, 1.0, 0.0)?
+        let cam = w30_cam()
+        let prev_eye = geom.Vec3.new(0.1, 0.0, 4.0)
+        let cam_prev = Camera.new(prev_eye, geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 200.0)
+        let vp_prev = cam_prev.view_projection(w.to_f32() / h.to_f32())
+        let vz = velocity_uniform_floats(vp_prev, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(vz.view_of(), true)?
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.1, 0.1, 0.1]
+        o.roughness = 0.4
+        o.specular = 0.5
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        let nrm = rt.gb_normal()?
+        let rough = rt.gb_rough()?
+        let diff = rt.gb_diffuse()?
+        let spec = rt.gb_specular()?
+        let ray = rt.gb_ray()?
+        assert w30_absdiff(nrm[px + 2u64], 1.0) <= 0.01
+        assert w30_absdiff(rough[px], 0.4) <= 0.02
+        assert w30_absdiff(diff[px], 1.0) <= 0.02
+        assert w30_absdiff(spec[px], 0.02) <= 0.01
+        assert w30_absdiff(ray[px], 0.0) <= 0.001
+        let vel = rt.readback_velocity()?
+        assert vel.len() == w * h * 2u64
+        let idx = (h / 2u64) * w + (w / 2u64)
+        let moving = w30_absdiff(vel[idx * 2u64], 0.0) + w30_absdiff(vel[idx * 2u64 + 1u64], 0.0)
+        assert moving > 1.0e-5
+        let col = rt.readback_rgba16f()?
+        assert col[px] > 0.0
+        // defaults: a velocity-only target still writes attachment 1, no G-buffer
+        let vo = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false }
+        let vonly = ctx.target_opts(vo)?
+        assert vonly.velocity && !vonly.gbuffer && vonly.mrt_bytes() == 16u64 * 16u64 * 4u64
+        vonly.release()?
+        w30_out("w30 combined nz=${nrm[px + 2u64]} rough=${rough[px]} vel_du=${vel[idx * 2u64]} vel_dv=${vel[idx * 2u64 + 1u64]}\n")
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+priv fn w30_frame(rt: RenderTarget, mesh: Mesh, cam: Camera, o: MeshOpts) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(mesh, cam, o)?
+    rt.end_frame()?
+}
+
+test "wave30 process_taa on the combined target is byte-identical to the separate velocity path (static frame)" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let comb = ctx.target_opts(w30_combined_opts(w, h))?
+        let vonly_opts = TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false }
+        let vonly = ctx.target_opts(vonly_opts)?
+        let mesh = w30_quad(ctx, 1.0, 0.0)?
+        let cam = w30_cam()
+        let vp = cam.view_projection(w.to_f32() / h.to_f32())
+        let vz = velocity_uniform_floats(vp, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(vz.view_of(), true)?
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.1, 0.1, 0.1]
+        w30_frame(comb, mesh, cam, o)?
+        w30_frame(vonly, mesh, cam, o)?
+        let out_a = ctx.target(w, h)?
+        let out_b = ctx.target(w, h)?
+        let chain_a = ctx.post_chain()?
+        let chain_b = ctx.post_chain()?
+        let settings = PostSettings.new()
+        settings.bloom_enabled = false
+        let taa = Taa.new()
+        let ca = TaaCam { vp_cur: vp, vp_prev: vp, jitter_px: [0.0, 0.0], frame_index: 0u64, reset: true }
+        chain_a.process_taa(comb, comb, out_a, settings, taa, ca)?
+        chain_b.process_taa(vonly, vonly, out_b, settings, taa, ca)?
+        let c1 = TaaCam { vp_cur: vp, vp_prev: vp, jitter_px: [0.0, 0.0], frame_index: 1u64, reset: false }
+        chain_a.process_taa(comb, comb, out_a, settings, taa, c1)?
+        chain_b.process_taa(vonly, vonly, out_b, settings, taa, c1)?
+        let ia = out_a.readback_rgba8()?
+        let ib = out_b.readback_rgba8()?
+        assert ia.rgba.len() == ib.rgba.len()
+        let same = 1u64
+        for i in 0..ia.rgba.len() {
+            if ia.rgba[i] != ib.rgba[i] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        w30_out("w30 taa combined_vs_velocity identical=${same} bytes=${ia.rgba.len()}\n")
+        chain_a.release(ctx)?
+        chain_b.release(ctx)?
+        out_a.release()?
+        out_b.release()?
+        mesh.release(ctx)?
+        comb.release()?
+        vonly.release()?
+        ctx.drop()
+    }
+}
+
+test "wave30 decal depth-equal: coplanar within epsilon draws, 2*epsilon behind discarded, epsilon 0 exact only" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        // 1x depth prepass of the floor at z = 0.
+        let prepass = ctx.depth_target(w, h)?
+        let floor = w30_quad(ctx, 4.0, 0.0)?
+        let cam = w30_cam()
+        let o0 = MeshOpts.default()
+        prepass.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        prepass.draw_mesh_depth(floor, cam, o0)?
+        prepass.end_frame()?
+        let dt = prepass.depth_texture()?
+        let main = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 4u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let decal = MeshOpts.default()
+        decal.emissive = [1.0, 0.0, 0.0]
+        decal.sun_color = [0.0, 0.0, 0.0]
+        decal.ambient = [0.0, 0.0, 0.0]
+        decal.depth_write = false
+        decal.decal_depth_equal = true
+        ctx.set_decal_depth(.Some(dt), 0.05)?
+        let coplanar = w30_quad(ctx, 2.0, 0.0)?
+        let behind = w30_quad(ctx, 2.0, -0.2)?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        // (a) coplanar within epsilon -> drawn
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(coplanar, cam, decal)?
+        main.end_frame()?
+        let a = main.readback_rgba16f()?
+        assert a[px] > 0.5
+        // (b) 2*epsilon behind -> discarded
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(behind, cam, decal)?
+        main.end_frame()?
+        let b = main.readback_rgba16f()?
+        assert b[px] < 0.01
+        // (c) no gate (flag off) draws the same behind quad -> proves the gate
+        let plain = MeshOpts.default()
+        plain.emissive = [1.0, 0.0, 0.0]
+        plain.sun_color = [0.0, 0.0, 0.0]
+        plain.ambient = [0.0, 0.0, 0.0]
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(behind, cam, plain)?
+        main.end_frame()?
+        let c = main.readback_rgba16f()?
+        assert c[px] > 0.5
+        // (d) epsilon 0: the 2*epsilon-behind quad is discarded (exact match only)
+        ctx.set_decal_depth(.Some(dt), 0.0)?
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(behind, cam, decal)?
+        main.end_frame()?
+        let d = main.readback_rgba16f()?
+        assert d[px] < 0.01
+        // validation: decal needs depth_write = false (checked before any frame)
+        let bad = MeshOpts.default()
+        bad.decal_depth_equal = true
+        let e_bad = try {
+            main.draw_mesh(coplanar, cam, bad)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_bad == 1u64
+        w30_out("w30 decal coplanar=${a[px]} behind=${b[px]} ungated=${c[px]} eps0=${d[px]}\n")
+        ctx.clear_decal_depth()?
+        dt.release(ctx)?
+        coplanar.release(ctx)?
+        behind.release(ctx)?
+        floor.release(ctx)?
+        main.release()?
+        prepass.release()?
+        ctx.drop()
+    }
+}
+
+test "wave30 combined target feeds RT accumulation and MetalFX TemporalDenoised" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let cur = ctx.target_opts(w30_combined_opts(w, h))?
+        let hist = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
+        let out = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let mesh = w30_quad(ctx, 1.0, 0.0)?
+        let cam = w30_cam()
+        let vp = cam.view_projection(w.to_f32() / h.to_f32())
+        let cam_prev = Camera.new(geom.Vec3.new(0.1, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 200.0)
+        let vp_prev = cam_prev.view_projection(w.to_f32() / h.to_f32())
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.1, 0.1, 0.1]
+        // history frame (velocity off)
+        w30_frame(hist, mesh, cam, o)?
+        // current frame with velocity on
+        ctx.set_velocity(velocity_uniform_floats(vp_prev, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true).view_of(), true)?
+        w30_frame(cur, mesh, cam, o)?
+        let acc = RtAccumOpts.default()
+        acc.use_velocity = true
+        acc.use_depth = false
+        acc.frame_index = 1u64
+        acc.reset = false
+        acc.vp_prev = vp_prev
+        let inv = geom.Mat4.inverse(vp) ?? geom.Mat4.identity()
+        acc.inv_vp_cur = inv
+        process_rt_accumulate(hist, cur, cur, out, acc)?
+        let oc = out.readback_rgba16f()?
+        assert oc.len() == w * h * 4u64
+        // MetalFX TemporalDenoised with motion + gbuffer + depth + spec all on
+        // the combined target.
+        let dst = ctx.metalfx_target(w, h, .Rgba16f)?
+        if metalfx_denoised_supported(ctx) {
+            let dopts = DenoisedOpts.default()
+            dopts.reset = true
+            let ms = process_metalfx_temporal_denoised(ctx, cur, cur, cur, cur, cur, dst, dopts)?
+            assert ms >= 0.0
+            w30_out("w30 denoised combined_ok ms=${ms}\n")
+        } else {
+            w30_out("w30 denoised supported=false\n")
+        }
+        dst.release()?
+        out.release()?
+        hist.release()?
+        cur.release()?
+        mesh.release(ctx)?
+        ctx.drop()
+    }
+}

@@ -122,9 +122,14 @@ pub struct TargetOpts {
     /// draws into a G-buffer target use a variant fragment shader
     /// (`g3d_mesh_gb_fs`) that writes the lit colour plus all five G-buffers;
     /// other draws leave them cleared to 0. Requires `samples = 1`, is
-    /// incompatible with `depth_only` and `velocity` (`.BadInput`). Memory:
-    /// `w * h * 8 * 5` bytes (`RenderTarget.gb_bytes`). Full-res only (no
-    /// half-res variant; KI-96).
+    /// incompatible with `depth_only`; **v0.30.0** allows it together with
+    /// `velocity` (single-pass G-buffer + velocity): the five G-buffers stay at
+    /// `colorAttachments[1..5]` and the velocity `RG16F` attachment moves to
+    /// `colorAttachments[6]` (lit/instanced draws then use
+    /// `g3d_mesh_gb_vel_fs`). Memory: `w * h * 8 * 5` bytes
+    /// (`RenderTarget.gb_bytes`) plus `w * h * 4` for velocity
+    /// (`RenderTarget.velocity_bytes`). Full-res only (no half-res variant;
+    /// KI-96).
     pub gbuffer: bool
 }
 
@@ -325,7 +330,7 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
     if opts.depth_only && opts.velocity {
         fail .BadInput
     }
-    if opts.gbuffer && (opts.samples != TARGET_SAMPLES_1X || opts.depth_only || opts.velocity) {
+    if opts.gbuffer && (opts.samples != TARGET_SAMPLES_1X || opts.depth_only) {
         fail .BadInput
     }
     let kind: u64 = 0u64
@@ -971,5 +976,112 @@ pub fn RenderTarget.gb_specular(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuM
 /// Alias accessor for the ray-aux attachment (channel 4).
 pub fn RenderTarget.gb_ray(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
     rt.readback_gb(4u64)?
+}
+
+// --- v0.30.0: combined G-buffer + velocity, depth-as-texture, decal gate ------
+
+/// Total bytes of the target's MRT attachments (v0.30.0):
+/// `velocity_bytes + gb_bytes`. 0 for a plain colour target, `w*h*4` for a
+/// velocity-only target, `w*h*40` for a G-buffer target and `w*h*44` for the
+/// combined `gbuffer = true, velocity = true` target (velocity at
+/// `colorAttachments[6]`).
+pub fn RenderTarget.mrt_bytes(rt: RenderTarget) -> u64 {
+    rt.velocity_bytes() + rt.gb_bytes()
+}
+
+/// True when the target carries both the G-buffer-lite attachments and the
+/// velocity attachment (v0.30.0 combined single-pass target).
+pub fn RenderTarget.gb_with_velocity(rt: RenderTarget) -> bool {
+    rt.gbuffer && rt.velocity
+}
+
+/// Wraps the target's velocity attachment as a `Texture` handle (v0.30.0):
+/// the combined/velocity target's `RG16F` texture, usable wherever a
+/// `Texture` is accepted. The wrapper shares the target's texture and does not
+/// own it — releasing the wrapper never frees the target's attachment. Fails
+/// `.UnsupportedFormat` when the target has no velocity attachment,
+/// `.BadHandle` for a stale target.
+pub fn RenderTarget.velocity_texture(rt: RenderTarget) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !rt.velocity {
+        fail .UnsupportedFormat
+    }
+    let rc = GpuMetal.gpu3d_target_velocity_texture(rt.ctx.handle, rt.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Texture {
+        id: rc.to_u64(),
+        w: rt.w,
+        h: rt.h,
+        srgb: false,
+        mip_levels: 1u64,
+        mip_mode: .None,
+    }
+}
+
+/// Wraps the target's depth attachment as a `Texture` handle (v0.30.0): for a
+/// 1× `depth_readable` / `depth_only` target that is the `Depth32Float`
+/// texture itself; for a 4× MSAA target with `depth_readable` it is the
+/// resolved single-sample depth. Feed it to `GpuContext.set_decal_depth` for a
+/// `MeshOpts.decal_depth_equal` marking pass. The wrapper shares the target's
+/// texture and never frees it. Fails `.UnsupportedFormat` when the depth is
+/// not readable (`TargetOpts.depth_readable = false` on a 4× target), and
+/// `.BadHandle` for a stale target.
+pub fn RenderTarget.depth_texture(rt: RenderTarget) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !rt.depth_readable && !rt.depth_only {
+        fail .UnsupportedFormat
+    }
+    let rc = GpuMetal.gpu3d_target_depth_texture(rt.ctx.handle, rt.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Texture {
+        id: rc.to_u64(),
+        w: rt.w,
+        h: rt.h,
+        srgb: false,
+        mip_levels: 1u64,
+        mip_mode: .None,
+    }
+}
+
+/// Binds a 1× scene-depth texture as the decal gate (v0.30.0; default none).
+/// A `RenderTarget.draw_mesh` with `MeshOpts.decal_depth_equal = true` then
+/// samples `tex` at each fragment's screen position, reconstructs the scene
+/// view-space z from the depth (perspective `view_proj` third row) and
+/// discards fragments whose own view z differs by more than `epsilon_m`
+/// metres — a depth-equal decal that works on 4× MSAA colour targets (where a
+/// hardware `Equal` compare is unreliable; 0R3 finding) and on 1× targets.
+/// Depth compare stays `less_equal` with no depth write. `epsilon_m` must be
+/// finite and `>= 0` (`0` = exact match only). Pass `.None` (or call
+/// `clear_decal_depth`) to unbind. `tex` typically comes from
+/// `RenderTarget.depth_texture` on a depth-only prepass target; the context
+/// retains it while bound. Fails `.BadInput` for a negative/NaN epsilon,
+/// `.BadHandle` on a stale context.
+pub fn GpuContext.set_decal_depth(ctx: GpuContext, tex: Option<Texture>, epsilon_m: f32) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if epsilon_m - epsilon_m != 0.0 || epsilon_m < 0.0 {
+        fail .BadInput
+    }
+    let tid: u64 = match tex {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_decal_depth(ctx.handle, tid, epsilon_m)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Clears the decal depth gate (`set_decal_depth(.None, 0)`).
+pub fn GpuContext.clear_decal_depth(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ctx_set_decal_depth(ctx.handle, 0u64, 0.0)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// True when a decal depth texture is bound (`set_decal_depth(.Some(..))`).
+pub fn GpuContext.decal_depth_on(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ctx_decal_on(ctx.handle) == 1i64
 }
 

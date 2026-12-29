@@ -154,12 +154,14 @@ test "wave25 gbuffer pure + validation: info/bytes, typed errors, defaults off" 
             _ => 2u64
         }
         assert e1 == 1u64
+        // v0.30.0: gbuffer + velocity is now the combined single-pass target
+        // (velocity at colorAttachments[6]); gbuffer still rejects MSAA and
+        // depth-only.
         let o2 = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: true }
-        let e2 = try { let _ = ctx.target_opts(o2)?; 0u64 } catch {
-            GpuError.BadInput { .. } => 1u64
-            _ => 2u64
-        }
-        assert e2 == 1u64
+        let comb = ctx.target_opts(o2)?
+        assert comb.gbuffer && comb.velocity && comb.gb_with_velocity()
+        assert comb.mrt_bytes() == 16u64 * 16u64 * 44u64
+        comb.release()?
         let o3 = TargetOpts { w: 16u64, h: 16u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: true, velocity: false, gbuffer: true }
         let e3 = try { let _ = ctx.target_opts(o3)?; 0u64 } catch {
             GpuError.BadInput { .. } => 1u64

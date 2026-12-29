@@ -1087,3 +1087,15 @@ v029 tensor_blur size=256x256 iters=16 queue_ms=0.251625 warm_gpu_ms=0.019000027
 - **Tensor op cost:** 3×3 edge-clamped box blur over a 256×256 float32 `MTLTensor` (65,536 elements, 256 KiB per tensor, 2 tensors bound through `MTL4ArgumentTable setResource:`): **0.0175 ms GPU min / 0.0185 ms avg** (feedback); first call 0.019 ms after the 0.25 ms queue + tensor-`<>`-library/PSO build; counter-heap pass mark 0.0158 ms. Host copies of the same tensor: write 0.146 ms, read 0.212 ms (CPU memcpy through `replaceSliceOrigin:` / `getBytes:`).
 - **Correctness:** output matches the CPU reference exactly (maxerr **0.0**; `tests/wave29_tests.blood` asserts ≤ 1e-4 at 64×48 and at 256×256); byte-identical repeat; a 64×48 run costs 0.021 ms.
 - **Residency note:** without the queue's tensor residency set, 256×256 output is all zeros (silent) — the bench and tests run through the bridge, which attaches the committed residency set each blur (KI-100).
+
+## v0.30.0 — combined G-buffer + velocity target and the depth-equal decal pass (loaded, annotated)
+
+Host: Apple M4, `blood run --release gpu3d.main -- --bench` (only the `bench_v30` scene; the full bench was not re-run this round), **host load average 78.56 42.69 23.57** (shared machine, other agents active — treat these as an upper bound). 1280×880 `Rgba16f`, 1 warm-up + 5 frames, 6 overdraw draws per frame; GPU ms from `RenderTarget.gpu_ms_last()` (`GPUStartTime → GPUEndTime`); decal = 1× depth prepass (outside the measured frame) + one depth-equal decal draw into a 4× MSAA `Rgba16f` target:
+
+```text
+v030 gb_vel plain=0.7787500508129597/1.2443166924640536 gb=1.3511666329577565/3.322241664864123 gb_vel=1.5529165975749493/2.4234249722212553 delta_vs_gb=0.20174996461719275 delta_vs_plain=0.7741665467619896 decal=0.3375833621248603/0.35051668528467417 draws=6 size=1280x880
+```
+
+- **Combined target cost:** G-buffer + velocity in one pass is **+0.20 ms min vs the G-buffer-only target** (+0.77 ms vs the plain colour target) at 6 overdraw draws; the v0.25 G-buffer baseline row measured +0.027 ms for the five attachments alone on its lighter scene, so the extra `RG16F` attachment plus the velocity vertex path is the +0.2 ms. Absolute minima (1.55 ms) move with host load (avg columns are 1.6–2.5× the minima under load 78).
+- **Decal pass:** one depth-equal decal draw = **0.34 ms min / 0.35 ms avg** at 1280×880 into a 4× MSAA target, including the per-fragment depth sample + view-z reconstruction (the 1× prepass that produces the gate depth is not counted).
+- Determinism: the decal test draws the same frame twice and reads identical RGBA16F; combined-target TAA output is byte-identical to the separate velocity path (12,288 bytes) in `tests/wave30_tests.blood`.

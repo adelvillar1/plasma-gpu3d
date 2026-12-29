@@ -545,6 +545,20 @@ pub struct MeshOpts {
     /// Bindless table slot sampled when `bindless_textures` is `true`
     /// (v0.22.0; default `0`).
     pub bindless_slot: u64
+    /// Depth-equal decal draw (v0.30.0; default `false` = exact v0.29 path).
+    /// When `true`, the lit-mesh draw uses the decal fragment variant: it
+    /// samples the context's bound scene depth (`GpuContext.set_decal_depth`,
+    /// typically a `depth_only` prepass target wrapped with
+    /// `RenderTarget.depth_texture`) at its screen position, reconstructs the
+    /// scene view-space z and **discards** fragments whose own view z differs
+    /// by more than the bound `epsilon_m` — a depth-equal marking decal that
+    /// works on a 4× MSAA colour target (a hardware `Equal` compare is
+    /// unreliable there; 0R3 finding). Depth compare is `less_equal` with no
+    /// depth write. Requires `depth_test = true`, `depth_write = false`,
+    /// `depth_func = .LessEqualWrite` and a bound decal depth texture
+    /// (`.BadInput` otherwise). Extra-flag bit **131072**, draw flag bit
+    /// **2048**. Not combined with the bindless/velocity/G-buffer variants.
+    pub decal_depth_equal: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -667,6 +681,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         planar_reflect: false,
         bindless_textures: false,
         bindless_slot: 0u64,
+        decal_depth_equal: false,
     }
 }
 
@@ -690,6 +705,12 @@ pub fn mat_params_valid(opts: MeshOpts) -> bool {
         .Always => !opts.depth_write,
         .EqualNoWrite => !opts.depth_write,
     }
+    // v0.30.0: a depth-equal decal draw is a less_equal test without a write.
+    let ok = ok && (!opts.decal_depth_equal || (opts.depth_test && !opts.depth_write))
+    let ok = ok && (!opts.decal_depth_equal || match opts.depth_func {
+        .LessEqualWrite => true,
+        _ => false,
+    })
     let ok = ok && opts.normal_strength >= 0.0
     let ok = ok && opts.roughness >= 0.0 && opts.roughness <= 1.0
     let ok = ok && opts.specular >= 0.0 && opts.specular <= 1.0
@@ -1052,6 +1073,7 @@ pub fn RenderTarget.draw_mesh(
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
         + (if opts.bindless_textures { 1024u64 } else { 0u64 })
+        + (if opts.decal_depth_equal { 2048u64 } else { 0u64 })
         + (match opts.depth_func {
             .LessEqualWrite => 0u64
             .Always => 512u64
@@ -1153,6 +1175,7 @@ pub fn RenderTarget.draw_mesh_instanced(
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
         + (if opts.bindless_textures { 1024u64 } else { 0u64 })
+        + (if opts.decal_depth_equal { 2048u64 } else { 0u64 })
         + (match opts.depth_func {
             .LessEqualWrite => 0u64
             .Always => 512u64

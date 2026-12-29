@@ -1,0 +1,155 @@
+/// v0.30.0 feature bench (Wave 15 Phase L1): combined G-buffer + velocity
+/// target overhead vs the G-buffer-only and plain paths, and the depth-equal
+/// decal draw at 1280×880. Min/avg GPU ms after warm-ups via
+/// `RenderTarget.gpu_ms_last()`. Called from `bench_run`.
+namespace gpu3d
+
+const B30_FRAMES: u64 = 5
+const B30_WARMUP: u64 = 1
+const B30_DRAWS: u64 = 6
+
+priv fn b30_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b30_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b30_opts(gbuffer: bool, velocity: bool, samples: u64, depth_readable: bool) -> TargetOpts {
+    TargetOpts { w: 1280u64, h: 880u64, format: .Rgba16f, samples: samples, depth_readable: depth_readable, depth_only: false, velocity: velocity, gbuffer: gbuffer }
+}
+
+priv fn b30_frame(rt: RenderTarget, quad: Mesh, cam: Camera, o: MeshOpts) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    let k = 0u64
+    while k < B30_DRAWS {
+        rt.draw_mesh(quad, cam, o)?
+        k += 1u64
+    }
+    rt.end_frame()?
+}
+
+priv fn b30_min_avg(rt: RenderTarget, quad: Mesh, cam: Camera, o: MeshOpts) -> (f64, f64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let w = 0u64
+    while w < B30_WARMUP {
+        b30_frame(rt, quad, cam, o)?
+        w += 1u64
+    }
+    let mn = 1.0e9
+    let sum = 0.0
+    let n = 0u64
+    for _ in 0..B30_FRAMES {
+        b30_frame(rt, quad, cam, o)?
+        let ms = rt.gpu_ms_last()
+        if ms > 0.0 && ms < mn {
+            mn = ms
+        }
+        sum += ms
+        n += 1u64
+    }
+    (mn, sum / n.to_f64())
+}
+
+pub fn bench_v30(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let quad = b30_quad(ctx, 3.0, 0.0)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let o = MeshOpts.default()
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.2, 0.2, 0.2]
+    o.roughness = 0.35
+    o.specular = 0.5
+    o.depth_write = false
+    o.depth_func = .Always
+    let plain = ctx.target_opts(b30_opts(false, false, 1u64, false))?
+    let gb_only = ctx.target_opts(b30_opts(true, false, 1u64, false))?
+    let combined = ctx.target_opts(b30_opts(true, true, 1u64, true))?
+    let vp = cam.view_projection(1280.0 / 880.0)
+    ctx.set_velocity(velocity_uniform_floats(vp, 0.0, 0.0, 0.0, 0.0, 1.0 / 1280.0, 1.0 / 880.0, true).view_of(), true)?
+    let (p_min, p_avg) = b30_min_avg(plain, quad, cam, o)?
+    let (g_min, g_avg) = b30_min_avg(gb_only, quad, cam, o)?
+    let (c_min, c_avg) = b30_min_avg(combined, quad, cam, o)?
+    // Decal pass: 1x depth prepass + one depth-equal decal draw into a 4x target.
+    let prepass = ctx.depth_target(1280u64, 880u64)?
+    let dm = ctx.target_opts(b30_opts(false, false, 4u64, false))?
+    let floor = b30_quad(ctx, 6.0, 0.0)?
+    let pd = MeshOpts.default()
+    prepass.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    prepass.draw_mesh_depth(floor, cam, pd)?
+    prepass.end_frame()?
+    let dt = prepass.depth_texture()?
+    let dopts = MeshOpts.default()
+    dopts.emissive = [1.0, 0.0, 0.0]
+    dopts.sun_color = [0.0, 0.0, 0.0]
+    dopts.ambient = [0.0, 0.0, 0.0]
+    dopts.depth_write = false
+    dopts.decal_depth_equal = true
+    ctx.set_decal_depth(.Some(dt), 0.02)?
+    let w = 0u64
+    while w < B30_WARMUP {
+        dm.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        dm.draw_mesh(quad, cam, dopts)?
+        dm.end_frame()?
+        w += 1u64
+    }
+    let d_min = 1.0e9
+    let d_sum = 0.0
+    for _ in 0..B30_FRAMES {
+        dm.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        dm.draw_mesh(quad, cam, dopts)?
+        dm.end_frame()?
+        let ms = dm.gpu_ms_last()
+        if ms > 0.0 && ms < d_min {
+            d_min = ms
+        }
+        d_sum += ms
+    }
+    let d_avg = d_sum / B30_FRAMES.to_f64()
+    b30_out("v030 gb_vel plain=${p_min}/${p_avg} gb=${g_min}/${g_avg} gb_vel=${c_min}/${c_avg} delta_vs_gb=${c_min - g_min} delta_vs_plain=${c_min - p_min} decal=${d_min}/${d_avg} draws=${B30_DRAWS} size=1280x880\n")
+    ctx.clear_decal_depth()?
+    dt.release(ctx)?
+    prepass.release()?
+    dm.release()?
+    floor.release(ctx)?
+    quad.release(ctx)?
+    plain.release()?
+    gb_only.release()?
+    combined.release()?
+    c_min < 1000.0 && d_min < 1000.0
+}

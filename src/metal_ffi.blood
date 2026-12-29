@@ -140,6 +140,12 @@ pub extern service GpuMetal {
     fn gpu3d_rt_accumulate(ctx: u64, hist: u64, cur: u64, depth_tid: u64, out: u64, params: [f32]) -> i64 = "gpu3d_rt_accumulate"
     // v0.19.0: decode the RG16F velocity attachment into 2*w*h floats (UV units).
     fn gpu3d_target_readback_velocity(ctx: u64, id: u64, mut out: [f32]) -> i64 = "gpu3d_target_readback_velocity"
+    // v0.30.0: wrap a target's velocity/depth attachment as a Texture object.
+    fn gpu3d_target_velocity_texture(ctx: u64, id: u64) -> i64 = "gpu3d_target_velocity_texture"
+    fn gpu3d_target_depth_texture(ctx: u64, id: u64) -> i64 = "gpu3d_target_depth_texture"
+    // v0.30.0: decal depth-equal gate (1x scene depth + epsilon metres).
+    fn gpu3d_ctx_set_decal_depth(ctx: u64, tex_id: u64, epsilon_m: f32) -> i64 = "gpu3d_ctx_set_decal_depth"
+    fn gpu3d_ctx_decal_on(ctx: u64) -> i64 = "gpu3d_ctx_decal_on"
 
     fn gpu3d_points_new(ctx: u64, data: [f32], count: u64) -> i64 = "gpu3d_points_new"
     fn gpu3d_points_free(ctx: u64, id: u64) -> i64 = "gpu3d_points_free"
