@@ -21,6 +21,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -188,6 +189,8 @@ int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_l
     id<MTLRenderPipelineState> warm_pso_slice;
     id<MTLRenderPipelineState> warm_pso_rt0;
     id<MTLRenderPipelineState> warm_pso_rt1;
+    // v0.21.0: MetalFX scaler cache (keyed by kind/formats/dims/options).
+    NSMutableDictionary<NSString *, id> *mfx_scalers;
 }
 @end
 
@@ -229,6 +232,8 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
     BOOL open;
     BOOL has_frame;
     double gpu_ms;
+    // v0.21.0: MetalFX output target (private storage, ShaderRead|ShaderWrite|RenderTarget).
+    BOOL fx_output;
 }
 @end
 
@@ -3391,6 +3396,7 @@ uint64_t gpu3d_ctx_new(void) {
         c->objects = [NSMutableDictionary dictionary];
         c->pipelines = [NSMutableDictionary dictionary];
         c->lod_samplers = [NSMutableDictionary dictionary];
+        c->mfx_scalers = [NSMutableDictionary dictionary];
         c->next_id = 1;
         if (g_ctxs == nil) g_ctxs = [NSMutableDictionary dictionary];
         uint64_t h = g_next_ctx;
@@ -4709,6 +4715,253 @@ int64_t gpu3d_target_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind,
         t->fmt_kind = (uint32_t)fmt_kind;
         return (int64_t)g3d_obj_put(c, t);
     }
+}
+
+// v0.21.0: MetalFX output target — 1x single-sample private texture with
+// ShaderRead | ShaderWrite | RenderTarget usage (required for a MetalFX output
+// texture). Readback, begin/end_frame and present work like any 1x target.
+int64_t gpu3d_target_new_fx(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (fmt_kind > 1u) return G3D_E_FORMAT;
+    if (w == 0 || h == 0) return G3D_E_INPUT;
+    if (w > G3D_MAX_DIM || h > G3D_MAX_DIM || w * h > G3D_MAX_PIXELS) return G3D_E_INPUT;
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:g3d_pixel_format((uint32_t)fmt_kind)
+                                                                                     width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [c->device newTextureWithDescriptor:td];
+        if (!tex) return G3D_E_ALLOC;
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                     width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> depth = [c->device newTextureWithDescriptor:dd];
+        if (!depth) return G3D_E_ALLOC;
+        G3DTargetObj *t = [[G3DTargetObj alloc] init];
+        t->tex = tex;
+        t->depth = depth;
+        t->samples = 1u;
+        t->depth_readable = NO;
+        t->w = (uint32_t)w;
+        t->h = (uint32_t)h;
+        t->fmt_kind = (uint32_t)fmt_kind;
+        t->fx_output = YES;
+        return (int64_t)g3d_obj_put(c, t);
+    }
+}
+
+// --- v0.21.0: MetalFX Spatial / Temporal scalers -----------------------------------------------
+
+int64_t gpu3d_mfx_spatial_supported(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 13.0, *)) {
+        return [MTLFXSpatialScalerDescriptor supportsDevice:c->device] ? 1 : 0;
+    }
+    return 0;
+}
+
+int64_t gpu3d_mfx_temporal_supported(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (@available(macOS 13.0, *)) {
+        return [MTLFXTemporalScalerDescriptor supportsDevice:c->device] ? 1 : 0;
+    }
+    return 0;
+}
+
+// out[0] = min scale, out[1] = max scale
+int64_t gpu3d_mfx_temporal_scale_range(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 2u) return G3D_E_INPUT;
+    if (@available(macOS 14.0, *)) {
+        out[0] = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:c->device];
+        out[1] = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:c->device];
+        return G3D_OK;
+    }
+    out[0] = 1.0f;
+    out[1] = 3.0f;
+    return G3D_OK;
+}
+
+static BOOL g3d_scale_ok(uint64_t in_w, uint64_t in_h, uint64_t out_w, uint64_t out_h, double min_s, double max_s) {
+    if (in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0) return NO;
+    double sw = (double)out_w / (double)in_w;
+    double sh = (double)out_h / (double)in_h;
+    if (sw < min_s - 1e-3 || sw > max_s + 1e-3) return NO;
+    if (sh < min_s - 1e-3 || sh > max_s + 1e-3) return NO;
+    if (fabs(sw - sh) > 0.01 * fmax(sw, sh)) return NO;
+    return YES;
+}
+
+// Spatial scaler: colour-only upscale. params: [0] proc (0 perceptual, 1
+// linear), [1] content_w, [2] content_h (0 = full input).
+// Validates same-format 1x targets (Srgba8->Srgba8 or Rgba16f->Rgba16f), a
+// MetalFX output target (`g3d_target_new_fx`), scale in [1, 2], proportional
+// aspect and content dims <= input. `out[0] = GPU ms`.
+int64_t gpu3d_mfx_spatial_run(uint64_t ch, uint64_t src_tid, uint64_t dst_tid,
+                              const float *params, size_t param_n, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 1u || !params || param_n < 3u) return G3D_E_INPUT;
+    uint64_t proc = (uint64_t)(params[0] + 0.5f);
+    uint64_t cw = (uint64_t)(params[1] + 0.5f);
+    uint64_t ch_ = (uint64_t)(params[2] + 0.5f);
+    for (size_t i = 0; i < 3u; i++) {
+        if (!isfinite(params[i]) || params[i] < 0.0f) return G3D_E_INPUT;
+    }
+    if (proc > 1u) return G3D_E_INPUT;
+    id so = g3d_obj_get(c, src_tid);
+    id do_ = g3d_obj_get(c, dst_tid);
+    if (![so isKindOfClass:[G3DTargetObj class]] || ![do_ isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *src = (G3DTargetObj *)so;
+    G3DTargetObj *dst = (G3DTargetObj *)do_;
+    if (src->open || dst->open) return G3D_E_FRAME;
+    if (src->samples != 1u || dst->samples != 1u) return G3D_E_INPUT;
+    if (src->fmt_kind > 1u || dst->fmt_kind > 1u) return G3D_E_INPUT;
+    if (src->fmt_kind != dst->fmt_kind) return G3D_E_INPUT;
+    if (!dst->fx_output) return G3D_E_INPUT;
+    if (!g3d_scale_ok(src->w, src->h, dst->w, dst->h, 1.0, 2.0)) return G3D_E_INPUT;
+    NSUInteger icw = cw > 0 ? (NSUInteger)cw : (NSUInteger)src->w;
+    NSUInteger ich = ch_ > 0 ? (NSUInteger)ch_ : (NSUInteger)src->h;
+    if (icw == 0 || ich == 0 || icw > src->w || ich > src->h) return G3D_E_INPUT;
+    if (@available(macOS 13.0, *)) {
+        if (!src->tex || !dst->tex) return G3D_E_ALLOC;
+        NSString *key = [NSString stringWithFormat:@"sp:%u:%u:%u:%u:%u:%u",
+                         src->fmt_kind, src->w, src->h, dst->w, dst->h, (unsigned)proc];
+        id<MTLFXSpatialScaler> sc = nil;
+        @synchronized(c) { sc = (id<MTLFXSpatialScaler>)c->mfx_scalers[key]; }
+        if (!sc) {
+            MTLFXSpatialScalerDescriptor *sd = [[MTLFXSpatialScalerDescriptor alloc] init];
+            sd.colorTextureFormat = src->tex.pixelFormat;
+            sd.outputTextureFormat = dst->tex.pixelFormat;
+            sd.inputWidth = src->w;
+            sd.inputHeight = src->h;
+            sd.outputWidth = dst->w;
+            sd.outputHeight = dst->h;
+            sd.colorProcessingMode = proc == 1u ? MTLFXSpatialScalerColorProcessingModeLinear
+                                                : MTLFXSpatialScalerColorProcessingModePerceptual;
+            sc = [sd newSpatialScalerWithDevice:c->device];
+            if (!sc) return G3D_E_FORMAT;
+            @synchronized(c) { c->mfx_scalers[key] = sc; }
+        }
+        sc.colorTexture = src->tex;
+        sc.outputTexture = dst->tex;
+        sc.inputContentWidth = icw;
+        sc.inputContentHeight = ich;
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
+        if (!cb) return G3D_E_GPU;
+        [sc encodeToCommandBuffer:cb];
+        double ms = 0.0;
+        int64_t fin = g3d_cb_finish(c, cb, "MetalFX spatial", &ms);
+        if (fin < 0) return fin;
+        dst->has_frame = YES; // finished output pixels are readable now
+        out[0] = (float)ms;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
+}
+
+// Temporal scaler: colour (Rgba16f, 1x, depth_readable) + depth (the colour
+// target's depth texture) + motion (a velocity target's RG16F texture) ->
+// `dst` (MetalFX output target, Rgba16f or Srgba8). params: [0] reset, [1] jx,
+// [2] jy, [3] motion_scale_x (0 = auto -input_w), [4] motion_scale_y (0 = auto
+// -input_h), [5] pre_exposure, [6] depth_reversed, [7] content_w, [8]
+// content_h. Default motion scale is (-input_w, -input_h): gpu3d velocity is
+// (cur - prev) in UV units while MetalFX expects previous-minus-current pixel
+// displacement. `out[0] = GPU ms`.
+int64_t gpu3d_mfx_temporal_run(uint64_t ch, uint64_t color_tid, uint64_t motion_tid, uint64_t dst_tid,
+                               const float *params, size_t param_n, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 1u || !params || param_n < 9u) return G3D_E_INPUT;
+    for (size_t i = 0; i < 9u; i++) {
+        if (!isfinite(params[i])) return G3D_E_INPUT;
+    }
+    uint64_t reset = params[0] > 0.5f ? 1u : 0u;
+    float jx = params[1];
+    float jy = params[2];
+    float mvx = params[3];
+    float mvy = params[4];
+    float pre_exposure = params[5];
+    uint64_t depth_reversed = params[6] > 0.5f ? 1u : 0u;
+    uint64_t cw = params[7] > 0.0f ? (uint64_t)(params[7] + 0.5f) : 0u;
+    uint64_t ch_ = params[8] > 0.0f ? (uint64_t)(params[8] + 0.5f) : 0u;
+    if (!(pre_exposure > 0.0f)) return G3D_E_INPUT;
+    id co = g3d_obj_get(c, color_tid);
+    id mo = g3d_obj_get(c, motion_tid);
+    id do_ = g3d_obj_get(c, dst_tid);
+    if (![co isKindOfClass:[G3DTargetObj class]] || ![mo isKindOfClass:[G3DTargetObj class]] ||
+        ![do_ isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *color = (G3DTargetObj *)co;
+    G3DTargetObj *motion = (G3DTargetObj *)mo;
+    G3DTargetObj *dst = (G3DTargetObj *)do_;
+    if (color->open || motion->open || dst->open) return G3D_E_FRAME;
+    if (color->samples != 1u || motion->samples != 1u || dst->samples != 1u) return G3D_E_INPUT;
+    if (color->fmt_kind != 1u) return G3D_E_FORMAT; // RGBA16Float colour input
+    if (!color->depth_readable || !color->depth) return G3D_E_FORMAT;
+    if (!motion->has_velocity || !motion->velocity) return G3D_E_FORMAT;
+    if (motion->w != color->w || motion->h != color->h) return G3D_E_INPUT;
+    if (dst->fmt_kind > 1u) return G3D_E_INPUT;
+    if (!dst->fx_output) return G3D_E_INPUT;
+    NSUInteger icw = cw > 0 ? (NSUInteger)cw : (NSUInteger)color->w;
+    NSUInteger ich = ch_ > 0 ? (NSUInteger)ch_ : (NSUInteger)color->h;
+    if (icw == 0 || ich == 0 || icw > color->w || ich > color->h) return G3D_E_INPUT;
+    if (@available(macOS 13.0, *)) {
+        if (!color->tex || !dst->tex || !color->depth || !motion->velocity) return G3D_E_ALLOC;
+        double min_s = 1.0, max_s = 3.0;
+        if (@available(macOS 14.0, *)) {
+            min_s = (double)[MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:c->device];
+            max_s = (double)[MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:c->device];
+        }
+        if (!g3d_scale_ok(color->w, color->h, dst->w, dst->h, min_s, max_s)) return G3D_E_INPUT;
+        NSString *key = [NSString stringWithFormat:@"tp:%u:%u:%u:%u:%u:%u",
+                         dst->fmt_kind, color->w, color->h, dst->w, dst->h, dst->fmt_kind];
+        id<MTLFXTemporalScaler> ts = nil;
+        @synchronized(c) { ts = (id<MTLFXTemporalScaler>)c->mfx_scalers[key]; }
+        if (!ts) {
+            MTLFXTemporalScalerDescriptor *td = [[MTLFXTemporalScalerDescriptor alloc] init];
+            td.colorTextureFormat = MTLPixelFormatRGBA16Float;
+            td.depthTextureFormat = MTLPixelFormatDepth32Float;
+            td.motionTextureFormat = MTLPixelFormatRG16Float;
+            td.outputTextureFormat = dst->tex.pixelFormat;
+            td.inputWidth = color->w;
+            td.inputHeight = color->h;
+            td.outputWidth = dst->w;
+            td.outputHeight = dst->h;
+            td.inputContentMinScale = (float)min_s;
+            td.inputContentMaxScale = (float)max_s;
+            ts = [td newTemporalScalerWithDevice:c->device];
+            if (!ts) return G3D_E_FORMAT;
+            @synchronized(c) { c->mfx_scalers[key] = ts; }
+        }
+        ts.colorTexture = color->tex;
+        ts.depthTexture = color->depth;
+        ts.motionTexture = motion->velocity;
+        ts.outputTexture = dst->tex;
+        ts.inputContentWidth = icw;
+        ts.inputContentHeight = ich;
+        ts.motionVectorScaleX = mvx != 0.0f ? mvx : -(float)color->w;
+        ts.motionVectorScaleY = mvy != 0.0f ? mvy : -(float)color->h;
+        ts.jitterOffsetX = jx;
+        ts.jitterOffsetY = jy;
+        ts.preExposure = pre_exposure;
+        ts.depthReversed = depth_reversed != 0u ? YES : NO;
+        ts.reset = reset != 0u ? YES : NO;
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
+        if (!cb) return G3D_E_GPU;
+        [ts encodeToCommandBuffer:cb];
+        double ms = 0.0;
+        int64_t fin = g3d_cb_finish(c, cb, "MetalFX temporal", &ms);
+        if (fin < 0) return fin;
+        dst->has_frame = YES; // finished output pixels are readable now
+        out[0] = (float)ms;
+        return G3D_OK;
+    }
+    return G3D_E_FORMAT;
 }
 
 int64_t gpu3d_target_free(uint64_t ch, uint64_t tid) {

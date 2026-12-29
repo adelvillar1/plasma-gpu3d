@@ -941,3 +941,21 @@ v020 archive entries=2 archive_bytes=92432 seed_first_rt_ms=1.648 fresh_first_rt
   poll `Ready` → `rt_trace` hash `10090080778212372813`, identical to the sync
   path. On a cold compile the same path moves the 252–835 ms library compile
   off the first frame by construction (`newLibraryWithSource:completionHandler:`).
+
+## v0.21.0 — MetalFX Spatial / Temporal scalers (loaded, annotated)
+
+Host: Apple M4, `blood run --release gpu3d.main -- --bench`, **host load
+average 3.06 / 3.14 / 3.39** (shared machine, min-of-5 after 2 warmups, GPU ms
+from each scaler encode's command buffer):
+
+```text
+v021 metalfx src=640x440 dst=1280x880 spatial_ms=0.24975 temporal_ms=0.29175 spatial_supported=true temporal_supported=true gate_ok=true
+```
+
+- **Spatial 2× upscale** (640×440 Srgba8 → 1280×880): **0.25 ms** GPU.
+- **Temporal 2× upscale** (640×440 Rgba16f + depth + RG16F velocity →
+  1280×880 Srgba8): **0.29 ms** GPU per frame (no reactive mask; auto-exposure
+  off). Both are an order of magnitude under the 16.7 ms 1× gate.
+- Memory: inputs are the existing scene targets; the output `metalfx_target` is
+  1280×880 RGBA8 sRGB ≈ 4.3 MiB (+ 4.3 MiB private Depth32Float, unused by the
+  scalers — allocation kept uniform with other targets).

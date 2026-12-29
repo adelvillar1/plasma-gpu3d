@@ -66,6 +66,13 @@ pub extern service GpuMetal {
     fn gpu3d_rt_warm_begin(ctx: u64) -> i64 = "gpu3d_rt_warm_begin"
     fn gpu3d_rt_warm_poll(ctx: u64) -> i64 = "gpu3d_rt_warm_poll"
     fn gpu3d_rt_warm_ms(ctx: u64) -> f64 = "gpu3d_rt_warm_ms"
+    // v0.21.0: MetalFX Spatial / Temporal scalers + private FX output targets.
+    fn gpu3d_target_new_fx(ctx: u64, w: u64, h: u64, format: u64) -> i64 = "gpu3d_target_new_fx"
+    fn gpu3d_mfx_spatial_supported(ctx: u64) -> i64 = "gpu3d_mfx_spatial_supported"
+    fn gpu3d_mfx_temporal_supported(ctx: u64) -> i64 = "gpu3d_mfx_temporal_supported"
+    fn gpu3d_mfx_temporal_scale_range(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_mfx_temporal_scale_range"
+    fn gpu3d_mfx_spatial_run(ctx: u64, src: u64, dst: u64, params: [f32], mut out: [f32]) -> i64 = "gpu3d_mfx_spatial_run"
+    fn gpu3d_mfx_temporal_run(ctx: u64, color: u64, motion: u64, dst: u64, params: [f32], mut out: [f32]) -> i64 = "gpu3d_mfx_temporal_run"
 
     fn gpu3d_target_new(ctx: u64, w: u64, h: u64, format: u64, samples: u64, depth_readable: u64, velocity: u64) -> i64 = "gpu3d_target_new"
     fn gpu3d_target_free(ctx: u64, id: u64) -> i64 = "gpu3d_target_free"

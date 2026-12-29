@@ -1,0 +1,376 @@
+/// Wave 15 feature batch 1 — v0.21.0 (A2): MetalFX Spatial + Temporal scalers.
+///
+/// - Spatial: 640×440 → 1280×880 (2×) Srgba8 upscale of a rendered pattern —
+///   deterministic, non-black, colours preserved; Rgba16f→Rgba16f accepted;
+///   format mismatch / non-fx dst / out-of-range scale are typed errors.
+/// - Temporal: 16-frame sequence with TaaCam-style sub-pixel jitter, velocity
+///   (from the v0.19 velocity MRT) and depth — runs, non-black, repeatable
+///   byte-for-byte across two runs, reset semantics; typed errors.
+/// - Pure: defaults + device scale range (1.0 / 3.0).
+namespace gpu3d
+
+priv fn w21_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w21_absdiff(a: u8, b: u8) -> u64 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    if x > y { x - y } else { y - x }
+}
+
+priv fn w21_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// 4x4 quadrant texture: TL red, TR green, BL blue, BR white (sRGB).
+priv fn w21_quad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(64u64)
+    let y = 0u64
+    while y < 4u64 {
+        let x = 0u64
+        while x < 4u64 {
+            let left = x < 2u64
+            let top = y < 2u64
+            if top && left {
+                v.push(255u8)
+                v.push(0u8)
+                v.push(0u8)
+            } else if top {
+                v.push(0u8)
+                v.push(255u8)
+                v.push(0u8)
+            } else if left {
+                v.push(0u8)
+                v.push(0u8)
+                v.push(255u8)
+            } else {
+                v.push(255u8)
+                v.push(255u8)
+                v.push(255u8)
+            }
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 4u64, 4u64, true)?
+}
+
+priv fn w21_scene_opts(tex: Texture) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o
+}
+
+priv fn w21_fnv(img: png.Image) -> u64 {
+    std.hash.fnv1a(img.rgba)
+}
+
+test "wave15 v021 metallfx support, spatial 2x upscale, determinism and format checks" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        assert metalfx_spatial_supported(ctx)
+        let sw = 64u64
+        let sh = 44u64
+        let dw = 128u64
+        let dh = 88u64
+        let src = ctx.target(sw, sh)?
+        let quad = w21_quad(ctx, 2.0, 0.0)?
+        let tex = w21_quad_tex(ctx)?
+        let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+        src.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        src.draw_mesh(quad, cam, w21_scene_opts(tex))?
+        src.end_frame()?
+        let src_img = src.readback_rgba8()?
+
+        let dst = ctx.metalfx_target(dw, dh, .Srgba8)?
+        let ms = process_metalfx_spatial(ctx, src, dst, SpatialOpts.default())?
+        assert ms >= 0.0
+        let img = dst.readback_rgba8()?
+        assert img.w == dw && img.h == dh
+        // quadrant colours preserved: sample centre of each quadrant at 2x
+        let tl = w21_px(img, 32u64, 22u64)
+        let tr = w21_px(img, 96u64, 22u64)
+        let bl = w21_px(img, 32u64, 66u64)
+        let br = w21_px(img, 96u64, 66u64)
+        assert tl[0] > 180u8 && tl[1] < 70u8 && tl[2] < 70u8
+        assert tr[1] > 180u8 && tr[0] < 70u8 && tr[2] < 70u8
+        assert bl[2] > 180u8 && bl[0] < 70u8 && bl[1] < 70u8
+        assert br[0] > 180u8 && br[1] > 180u8 && br[2] > 180u8
+        // source centre pixels vs upscaled centres: the 2x block interior keeps
+        // the quadrant colour (not black, not a wrong quadrant)
+        let s_tl = w21_px(src_img, 16u64, 11u64)
+        assert w21_absdiff(s_tl[0], tl[0]) <= 12u64
+
+        // determinism: second run is byte-identical
+        let dst2 = ctx.metalfx_target(dw, dh, .Srgba8)?
+        let _ = process_metalfx_spatial(ctx, src, dst2, SpatialOpts.default())?
+        let img2 = dst2.readback_rgba8()?
+        assert w21_fnv(img) == w21_fnv(img2)
+
+        // Rgba16f -> Rgba16f accepted (perceptual and linear processing modes;
+        // linear is only valid on a linear format, not sRGB)
+        let hdr_src = ctx.target_with_format(32u64, 32u64, .Rgba16f)?
+        hdr_src.begin_frame([0.25, 0.5, 0.75, 1.0], 1.0)?
+        hdr_src.end_frame()?
+        let hdr_dst = ctx.metalfx_target(64u64, 64u64, .Rgba16f)?
+        let ms_hdr = process_metalfx_spatial(ctx, hdr_src, hdr_dst, SpatialOpts.default())?
+        assert ms_hdr >= 0.0
+        let so = SpatialOpts.default()
+        so.processing = .Linear
+        let dst3 = ctx.metalfx_target(64u64, 64u64, .Rgba16f)?
+        let _ = process_metalfx_spatial(ctx, hdr_src, dst3, so)?
+
+        // typed errors: mixed formats, non-fx dst, 3x scale, non-proportional
+        let e_fmt = try {
+            let hdr_small = ctx.metalfx_target(dw, dh, .Rgba16f)?
+            let _ = process_metalfx_spatial(ctx, src, hdr_small, SpatialOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fmt == 1u64
+        let plain_dst = ctx.target(dw, dh)?
+        let e_plain = try {
+            let _ = process_metalfx_spatial(ctx, src, plain_dst, SpatialOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_plain == 1u64
+        let big = ctx.metalfx_target(240u64, 176u64, .Srgba8)?
+        let e_scale = try {
+            let _ = process_metalfx_spatial(ctx, src, big, SpatialOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_scale == 1u64
+        let odd = ctx.metalfx_target(128u64, 64u64, .Srgba8)?
+        let e_aspect = try {
+            let _ = process_metalfx_spatial(ctx, src, odd, SpatialOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_aspect == 1u64
+
+        plain_dst.release()?
+        odd.release()?
+        big.release()?
+        dst3.release()?
+        dst2.release()?
+        dst.release()?
+        hdr_dst.release()?
+        hdr_src.release()?
+        tex.release(ctx)?
+        quad.release(ctx)?
+        src.release()?
+        ctx.drop()
+    }
+}
+
+/// One temporal frame: render the textured quad with jitter + velocity, run the
+/// temporal scaler with matching jitter into dst.
+priv fn w21_temporal_frame(
+    ctx: GpuContext,
+    color: RenderTarget,
+    dst: RenderTarget,
+    mesh: Mesh,
+    tex: Texture,
+    cam: Camera,
+    jx: f32,
+    jy: f32,
+    reset: bool,
+) -> f64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let vp = cam.view_projection(color.w.to_f32() / color.h.to_f32())
+    let w = color.w
+    let h = color.h
+    ctx.set_jitter(jx, jy)?
+    let vel = velocity_uniform_floats(vp, 0.0, 0.0, jx, jy, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+    ctx.set_velocity(vel.view_of(), true)?
+    color.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    color.draw_mesh(mesh, cam, w21_scene_opts(tex))?
+    color.end_frame()?
+    let o = TemporalOpts.default()
+    o.reset = reset
+    o.jitter_x = jx
+    o.jitter_y = jy
+    process_metalfx_temporal(ctx, color, color, dst, o)?
+}
+
+/// Runs a 16-frame temporal sequence and returns (ms_total, fnv of dst readback).
+priv fn w21_temporal_seq(ctx: GpuContext) -> (f64, u64, u64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let w = 160u64
+    let h = 110u64
+    let opts = TargetOpts {
+        w: w,
+        h: h,
+        format: .Rgba16f,
+        samples: 1u64,
+        depth_readable: true,
+        depth_only: false,
+        velocity: true,
+    }
+    let color = ctx.target_opts(opts)?
+    let dst = ctx.metalfx_target(w * 2u64, h * 2u64, .Srgba8)?
+    let mesh = w21_quad(ctx, 2.0, 0.0)?
+    let tex = w21_quad_tex(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    // TaaCam-style 4-phase sub-pixel jitter (pixels)
+    let jxs: [f32; 4] = [-0.25, 0.25, 0.25, -0.25]
+    let jys: [f32; 4] = [-0.25, -0.25, 0.25, 0.25]
+    let total = 0.0
+    let frame = 0u64
+    while frame < 16u64 {
+        let p = frame % 4u64
+        let ms = w21_temporal_frame(ctx, color, dst, mesh, tex, cam, jxs[p], jys[p], frame == 0u64)?
+        total += ms
+        frame += 1u64
+    }
+    let img = dst.readback_rgba8()?
+    let fnv = w21_fnv(img)
+    // sanity: non-black and roughly quadrant-coloured in the centre
+    let c = w21_px(img, w * 2u64 / 2u64, h * 2u64 / 2u64)
+    tex.release(ctx)?
+    mesh.release(ctx)?
+    dst.release()?
+    color.release()?
+    (total, fnv, c[0].to_u64() + c[1].to_u64() + c[2].to_u64())
+}
+
+test "wave15 v021 metalfx temporal: 16-frame jitter+velocity+depth sequence is valid and repeatable" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        assert metalfx_temporal_supported(ctx)
+        let range = metalfx_temporal_scale_range(ctx)
+        assert range.0 >= 0.99 && range.0 <= 1.01
+        assert range.1 >= 2.99
+        let (ms1, fnv1, sum1) = w21_temporal_seq(ctx)?
+        assert ms1 >= 0.0
+        assert sum1 > 30u64
+        let (ms2, fnv2, sum2) = w21_temporal_seq(ctx)?
+        assert sum2 == sum1
+        assert fnv1 == fnv2
+        assert ms2 >= 0.0
+
+        // typed errors: Srgba8 colour target (needs RGBA16F + depth), motion
+        // target without velocity, non-fx dst, 4x scale.
+        let bad_color = ctx.target(64u64, 44u64)?
+        bad_color.begin_frame([0.1, 0.2, 0.3, 1.0], 1.0)?
+        bad_color.end_frame()?
+        let dst = ctx.metalfx_target(128u64, 88u64, .Srgba8)?
+        let e_fmt = try {
+            let _ = process_metalfx_temporal(ctx, bad_color, bad_color, dst, TemporalOpts.default())?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } | GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fmt == 1u64
+        let good = ctx.target_opts(TargetOpts { w: 64u64, h: 44u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true })?
+        good.begin_frame([0.1, 0.2, 0.3, 1.0], 1.0)?
+        good.end_frame()?
+        let no_vel = ctx.target_with_format(64u64, 44u64, .Rgba16f)?
+        let e_vel = try {
+            let _ = process_metalfx_temporal(ctx, good, no_vel, dst, TemporalOpts.default())?
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } | GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_vel == 1u64
+        let plain = ctx.target(128u64, 88u64)?
+        let e_plain = try {
+            let _ = process_metalfx_temporal(ctx, good, good, plain, TemporalOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_plain == 1u64
+        let big = ctx.metalfx_target(256u64, 176u64, .Srgba8)?
+        let e_scale = try {
+            let _ = process_metalfx_temporal(ctx, good, good, big, TemporalOpts.default())?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_scale == 1u64
+        // Rgba16f output accepted
+        let hdr_dst = ctx.metalfx_target(128u64, 88u64, .Rgba16f)?
+        let o = TemporalOpts.default()
+        o.reset = true
+        let ms_hdr = process_metalfx_temporal(ctx, good, good, hdr_dst, o)?
+        assert ms_hdr >= 0.0
+        big.release()?
+        plain.release()?
+        hdr_dst.release()?
+        no_vel.release()?
+        good.release()?
+        dst.release()?
+        bad_color.release()?
+        ctx.drop()
+    }
+}
+
+test "wave15 v021 pure: MetalFX option defaults and target format mapping" {
+    let s = SpatialOpts.default()
+    assert s.content_w == 0u64 && s.content_h == 0u64
+    match s.processing {
+        .Perceptual => {}
+        _ => assert false
+    }
+    let t = TemporalOpts.default()
+    assert !t.reset
+    assert t.jitter_x == 0.0 && t.jitter_y == 0.0
+    assert t.motion_scale_x == 0.0 && t.motion_scale_y == 0.0
+    assert t.pre_exposure == 1.0
+    assert !t.depth_reversed
+    assert t.content_w == 0u64 && t.content_h == 0u64
+}

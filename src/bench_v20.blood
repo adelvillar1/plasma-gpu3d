@@ -127,3 +127,63 @@ pub fn bench_v20(ctx: GpuContext) -> bool needs { std.sys.Stdio, std.sys.Env, st
     b20_out("v020 archive entries=${entries} archive_bytes=${saved} seed_first_rt_ms=${seed_ms} fresh_first_rt_min3_ms=${fresh_min} loaded_first_rt_min3_ms=${loaded_min} rays=${rays} hits=${hits} gate_ok=${ok}\n")
     ok
 }
+
+/// v0.21.0: MetalFX Spatial / Temporal scaler cost at 1280×880 output from a
+/// 640×440 scene (min-of-5 GPU ms from the encode command buffer).
+pub fn bench_v21(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let ok_sp = metalfx_spatial_supported(ctx)
+    let ok_tp = metalfx_temporal_supported(ctx)
+    let sw = 640u64
+    let sh = 440u64
+    let dw = 1280u64
+    let dh = 880u64
+    let src = ctx.target(sw, sh)?
+    let quad = b20_quad(ctx)?
+    let tex = b20_tex(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    src.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    src.draw_mesh(quad, cam, o)?
+    src.end_frame()?
+    let sp_ms = 1.0e9
+    if ok_sp {
+        let dst = ctx.metalfx_target(dw, dh, .Srgba8)?
+        let i = 0u64
+        while i < 7u64 {
+            let ms = process_metalfx_spatial(ctx, src, dst, SpatialOpts.default())?
+            if i >= 2u64 && ms < sp_ms { sp_ms = ms }
+            i += 1u64
+        }
+        dst.release()?
+    }
+    let tp_ms = 1.0e9
+    if ok_tp {
+        let color = ctx.target_opts(TargetOpts { w: sw, h: sh, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true })?
+        let vel = velocity_uniform_floats(cam.view_projection(sw.to_f32() / sh.to_f32()), 0.0, 0.0, 0.0, 0.0, 1.0 / sw.to_f32(), 1.0 / sh.to_f32(), true)
+        ctx.set_velocity(vel.view_of(), true)?
+        color.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        color.draw_mesh(quad, cam, o)?
+        color.end_frame()?
+        let t_dst = ctx.metalfx_target(dw, dh, .Srgba8)?
+        let i2 = 0u64
+        while i2 < 7u64 {
+            let to = TemporalOpts.default()
+            to.reset = i2 == 0u64
+            let ms = process_metalfx_temporal(ctx, color, color, t_dst, to)?
+            if i2 >= 2u64 && ms < tp_ms { tp_ms = ms }
+            i2 += 1u64
+        }
+        color.release()?
+        t_dst.release()?
+    }
+    tex.release(ctx)?
+    quad.release(ctx)?
+    src.release()?
+    let ok = ok_sp && ok_tp && sp_ms < 1.0e8 && tp_ms < 1.0e8
+    b20_out("v021 metalfx src=${sw}x${sh} dst=${dw}x${dh} spatial_ms=${sp_ms} temporal_ms=${tp_ms} spatial_supported=${ok_sp} temporal_supported=${ok_tp} gate_ok=${ok}\n")
+    ok
+}

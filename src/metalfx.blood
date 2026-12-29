@@ -1,0 +1,226 @@
+/// MetalFX Spatial / Temporal upscalers for gpu3d (v0.21.0, Wave 15 A2).
+///
+/// Thin wrappers over `MTLFXSpatialScaler` / `MTLFXTemporalScaler` with
+/// gpu3d `RenderTarget` inputs/outputs. Both are **opt-in** and default off
+/// (no existing path changes; prior tests and pinned hashes stay identical).
+///
+/// - **Spatial** (`process_metalfx_spatial`): colour-only upscale of a 1×
+///   single-sample target — `Srgba8 → Srgba8` or `Rgba16f → Rgba16f` (MetalFX
+///   rejects mixed sRGB/linear formats; verified) to a `metalfx_target` output,
+///   scale factor 1.0–2.0 per axis (proportional).
+/// - **Temporal** (`process_metalfx_temporal`): colour (`Rgba16f`, 1×,
+///   `depth_readable = true`) + depth (that target's `Depth32Float` depth
+///   texture) + motion (a `TargetOpts.velocity = true` target's `RG16F` texture)
+///   → `metalfx_target`, scale 1.0–3.0. The caller must render the colour frame
+///   with `opts.jitter_x/y` jitter applied (MetalFX does **not** jitter the
+///   frame itself; it uses `jitterOffsetX/Y` to un-jitter reprojection) and
+///   supply the packed velocity uniform via `GpuContext.set_velocity` with the
+///   matching previous VP. gpu3d velocity is `(cur - prev)` UV displacement;
+///   MetalFX expects previous-minus-current pixel displacement, so the default
+///   motion vector scale is `(-input_w, -input_h)` (override with
+///   `TemporalOpts.motion_scale_x/y`). `reset = true` on the first frame or
+///   after a cut; `reset = false` afterwards accumulates history inside the
+///   scaler object.
+///
+/// Limits: no reactive mask input (`MTLFXTemporalScaler.reactiveMaskTexture`
+/// stays nil), no exposure texture (auto exposure off, `pre_exposure` fixed),
+/// no Metal 4 FX variant (classic encoder), no frame interpolator/denoised
+/// scaler, and no multi-scaler cache eviction (one cached scaler per
+/// dimensions/formats/processing mode). The scaler output target is private
+/// `ShaderRead|ShaderWrite|RenderTarget`; a plain `ctx.target(...)` is rejected
+/// as a MetalFX destination. Inputs/outputs must have no frame open.
+namespace gpu3d
+
+/// Colour processing space for the spatial scaler (`colorProcessingMode`).
+@derive(Copy, Eq, Show)
+pub enum MfxProcessing {
+    /// Perceptual (sRGB-encoded) input/output — the MetalFX default.
+    Perceptual
+    /// Linear input/output.
+    Linear
+}
+
+/// Options for `process_metalfx_spatial` (v0.21.0).
+@derive(Copy)
+pub struct SpatialOpts {
+    /// Colour processing mode (`Perceptual` default).
+    pub processing: MfxProcessing
+    /// Input content width in pixels (`0` = full `src.w`).
+    pub content_w: u64
+    /// Input content height in pixels (`0` = full `src.h`).
+    pub content_h: u64
+}
+
+/// Default spatial options: perceptual processing, full input content.
+pub fn SpatialOpts.default() -> SpatialOpts {
+    SpatialOpts { processing: .Perceptual, content_w: 0u64, content_h: 0u64 }
+}
+
+/// Options for `process_metalfx_temporal` (v0.21.0).
+@derive(Copy)
+pub struct TemporalOpts {
+    /// Discard history (first frame / after a cut).
+    pub reset: bool
+    /// Sub-pixel projection jitter applied to the colour frame, in input pixels.
+    pub jitter_x: f32
+    /// Sub-pixel projection jitter applied to the colour frame, in input pixels.
+    pub jitter_y: f32
+    /// Motion vector X scale in pixels per motion-vector unit (`0` = auto
+    /// `-input_w`, which converts gpu3d's `(cur - prev)` UV velocity to MetalFX's
+    /// previous-minus-current pixel motion).
+    pub motion_scale_x: f32
+    /// Motion vector Y scale (`0` = auto `-input_h`).
+    pub motion_scale_y: f32
+    /// Pre-exposure multiplier (`> 0`, default `1.0`).
+    pub pre_exposure: f32
+    /// True when the depth buffer is reversed (`1` near, `0` far). gpu3d depth
+    /// is standard (`0` near, `1` far) → `false`.
+    pub depth_reversed: bool
+    /// Input content width (`0` = full `color.w`).
+    pub content_w: u64
+    /// Input content height (`0` = full `color.h`).
+    pub content_h: u64
+}
+
+/// Default temporal options: no reset, zero jitter, automatic motion scale,
+/// pre-exposure 1.0, standard depth, full input content.
+pub fn TemporalOpts.default() -> TemporalOpts {
+    TemporalOpts {
+        reset: false,
+        jitter_x: 0.0,
+        jitter_y: 0.0,
+        motion_scale_x: 0.0,
+        motion_scale_y: 0.0,
+        pre_exposure: 1.0,
+        depth_reversed: false,
+        content_w: 0u64,
+        content_h: 0u64,
+    }
+}
+
+/// True when the device supports `MTLFXSpatialScaler` (probed on this M4: YES).
+pub fn metalfx_spatial_supported(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_mfx_spatial_supported(ctx.handle) != 0i64
+}
+
+/// True when the device supports `MTLFXTemporalScaler` (probed on this M4: YES).
+pub fn metalfx_temporal_supported(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_mfx_temporal_supported(ctx.handle) != 0i64
+}
+
+/// `(min_scale, max_scale)` the device supports for the temporal scaler
+/// (1.0 / 3.0 on this M4).
+pub fn metalfx_temporal_scale_range(ctx: GpuContext) -> (f32, f32) needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(2u64)
+    out.push(1.0)
+    out.push(3.0)
+    let rc = GpuMetal.gpu3d_mfx_temporal_scale_range(ctx.handle, mut out)
+    if rc != 1i64 {
+        return (1.0, 3.0)
+    }
+    (out[0], out[1])
+}
+
+/// Creates a 1× single-sample private **MetalFX output target** (`Srgba8` or
+/// `Rgba16f`, `ShaderRead|ShaderWrite|RenderTarget`, depth `RenderTarget`).
+/// Use it as the `dst` of `process_metalfx_spatial` / `process_metalfx_temporal`;
+/// it can be read back (`readback_rgba8`), drawn into (`begin_frame`/`end_frame`)
+/// and presented like a normal 1× target. Fails `.BadInput` for zero/large
+/// dimensions.
+pub fn GpuContext.metalfx_target(ctx: GpuContext, w: u64, h: u64, format: TargetFormat) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
+    if w == 0u64 || h == 0u64 {
+        fail .BadInput
+    }
+    if w > MAX_TARGET_DIM || h > MAX_TARGET_DIM || w > MAX_TARGET_PIXELS / h {
+        fail .TooLarge { w: w, h: h }
+    }
+    let kind: u64 = match format {
+        .Srgba8 => 0u64
+        .Rgba16f => 1u64
+    }
+    let rc = GpuMetal.gpu3d_target_new_fx(ctx.handle, w, h, kind)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    RenderTarget {
+        w: w,
+        h: h,
+        format: format,
+        samples: 1u64,
+        depth_readable: false,
+        depth_only: false,
+        velocity: false,
+        ctx: ctx,
+        id: rc.to_u64(),
+    }
+}
+
+/// Upscales `src` into `dst` with MetalFX Spatial (colour only, v0.21.0).
+///
+/// `src` is a 1× single-sample `Srgba8` or `Rgba16f` target; `dst` is a
+/// `metalfx_target` with the same colour format and 1.0–2.0× the dimensions
+/// (proportional). Returns the pass's GPU time in milliseconds. Fails
+/// `.BadInput` for mismatched formats, non-fx `dst`, scale outside [1, 2],
+/// non-proportional output, content outside input, or an open frame;
+/// `.UnsupportedFormat` when the device has no spatial scaler.
+pub fn process_metalfx_spatial(
+    ctx: GpuContext,
+    src: RenderTarget,
+    dst: RenderTarget,
+    opts: SpatialOpts,
+) -> f64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let params = Vec.with_capacity<f32>(3u64)
+    let proc: f32 = match opts.processing {
+        .Perceptual => 0.0
+        .Linear => 1.0
+    }
+    params.push(proc)
+    params.push(opts.content_w.to_f32())
+    params.push(opts.content_h.to_f32())
+    let out = Vec.with_capacity<f32>(1u64)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_mfx_spatial_run(ctx.handle, src.id, dst.id, params.view_of(), mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out[0].to_f64()
+}
+
+/// Upscales/reprojects `color` into `dst` with MetalFX Temporal (v0.21.0),
+/// using `color`'s depth texture and `motion`'s velocity texture.
+///
+/// `color`: 1× `Rgba16f` with `depth_readable = true` (depth is read from that
+/// target). `motion`: 1× target with `TargetOpts.velocity = true` and the same
+/// dimensions as `color` (its `RG16F` velocity texture is the motion input;
+/// gpu3d writes `(cur - prev)` UV displacement, so default scale is
+/// `-input_w, -input_h`). `dst`: `metalfx_target` (`Rgba16f` or `Srgba8`),
+/// 1.0–3.0× the input (proportional). Returns the pass's GPU time in ms.
+/// Fails `.BadInput` for a non-`Rgba16f` colour target, mismatched motion size,
+/// non-fx `dst`, scale outside the device range, non-proportional output,
+/// open frames or invalid options; `.UnsupportedFormat` when the device has no
+/// temporal scaler or `color` lacks a readable depth texture.
+pub fn process_metalfx_temporal(
+    ctx: GpuContext,
+    color: RenderTarget,
+    motion: RenderTarget,
+    dst: RenderTarget,
+    opts: TemporalOpts,
+) -> f64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let params = Vec.with_capacity<f32>(9u64)
+    params.push(if opts.reset { 1.0 } else { 0.0 })
+    params.push(opts.jitter_x)
+    params.push(opts.jitter_y)
+    params.push(opts.motion_scale_x)
+    params.push(opts.motion_scale_y)
+    params.push(opts.pre_exposure)
+    params.push(if opts.depth_reversed { 1.0 } else { 0.0 })
+    params.push(opts.content_w.to_f32())
+    params.push(opts.content_h.to_f32())
+    let out = Vec.with_capacity<f32>(1u64)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_mfx_temporal_run(ctx.handle, color.id, motion.id, dst.id, params.view_of(), mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    out[0].to_f64()
+}

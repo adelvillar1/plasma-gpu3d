@@ -38,7 +38,9 @@ neighbourhood clip, Catmull-Rom history, reset rules; display-only
 `oblique_clip` Lengyel near-plane); v0.20.0: offline compile — classic
 `MTLBinaryArchive` pipeline cache (`archive_enable`/`archive_save`/
 `archive_info`, `G3D_SHADER_CACHE_DIR` auto-cache) and async RT MSL prewarm
-(`rt_warm_begin`/`rt_warm_poll`); instanced
+(`rt_warm_begin`/`rt_warm_poll`); v0.21.0: MetalFX
+Spatial/Temporal upscaler wrappers (`metalfx_target`, `process_metalfx_spatial`,
+`process_metalfx_temporal`, `metalfx_*_supported`, `TemporalOpts`); instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -48,10 +50,37 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.20.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.21.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.21.0 adds the **Wave 15 A2 MetalFX wrappers** (opt-in; defaults untouched,
+all 165 prior tests and pinned hashes unchanged):
+- **Spatial scaler** (`process_metalfx_spatial(ctx, src, dst, opts)`): colour-only
+  upscale of a 1× `Srgba8` or `Rgba16f` target to a `metalfx_target` output,
+  scale 1.0–2.0 per axis, `SpatialOpts { processing: Perceptual|Linear,
+  content_w, content_h }`. Input/output formats must match (MetalFX rejects
+  mixed sRGB/linear).
+- **Temporal scaler** (`process_metalfx_temporal(ctx, color, motion, dst, opts)`):
+  colour `Rgba16f` 1× with `depth_readable = true` + its depth texture + a
+  `TargetOpts.velocity = true` target's `RG16F` velocity texture (may be the
+  colour target itself) → `metalfx_target` (`Rgba16f` or `Srgba8`), scale
+  1.0–3.0. `TemporalOpts { reset, jitter_x, jitter_y, motion_scale_x/y,
+  pre_exposure, depth_reversed, content_w, content_h }`; default motion scale
+  `-input_w, -input_h` converts gpu3d `(cur - prev)` UV velocity to MetalFX's
+  previous-minus-current pixel displacement. MetalFX does not jitter the frame
+  itself: the caller renders with `jitter_x/y` (e.g. `Camera.projection_jitter`
+  + `ctx.set_jitter`) and passes the matching jitter to the scaler.
+- **Output targets** `ctx.metalfx_target(w, h, format)` are 1× private
+  `ShaderRead|ShaderWrite|RenderTarget` targets (plain `ctx.target(...)` is
+  rejected as a MetalFX destination); they read back (`readback_rgba8` after a
+  scaler run) and can be presented. `metalfx_spatial_supported` /
+  `metalfx_temporal_supported` / `metalfx_temporal_scale_range` probe the device
+  (YES / YES / 1.0–3.0 on this M4). Each call returns the pass's GPU ms.
+- Bench: spatial 0.25 ms, temporal 0.29 ms at 1280×880 output from 640×440 input
+  (BENCH.md). Limits (no reactive mask / exposure texture / MTL4FX variants) in
+  README Limits + KI-89. 3 new tests in `tests/wave21_tests.blood` (168 total).
 
 v0.20.0 adds the **Wave 15 A1 offline compile + shader cache** (all opt-in;
 archive off = exact v0.19.0 pipeline path, all 161 prior tests unchanged):
@@ -1516,6 +1545,19 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.21.0: MetalFX Spatial / Temporal wrappers (`src/metalfx.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `tests/wave21_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `MfxProcessing { Perceptual, Linear }`, `SpatialOpts { processing, content_w, content_h }`, `SpatialOpts.default()` | Spatial scaler options: colour processing space (default perceptual), input content rect (`0` = full input). |
+| `TemporalOpts { reset, jitter_x, jitter_y, motion_scale_x, motion_scale_y, pre_exposure, depth_reversed, content_w, content_h }`, `TemporalOpts.default()` | Temporal scaler options: history reset, sub-pixel jitter passed to the scaler in input pixels (match the jitter used to render `color`), motion scale in px per motion unit (`0` = auto `-input_w/-input_h`), pre-exposure (`> 0`), reversed-depth flag, input content rect. |
+| `metalfx_spatial_supported(ctx) -> bool`, `metalfx_temporal_supported(ctx) -> bool`, `metalfx_temporal_scale_range(ctx) -> (f32, f32)` | Device capability probes (`supportsDevice`; scale range 1.0/3.0 on this M4). |
+| `GpuContext.metalfx_target(ctx, w, h, format) -> RenderTarget fails { GpuError }` | 1× single-sample private MetalFX **output** target (`Srgba8` or `Rgba16f`, usage `RenderTarget|ShaderRead|ShaderWrite`). Required as the `dst` of both scalers; readable (`readback_rgba8`, needs a completed scaler run) and drawable. |
+| `process_metalfx_spatial(ctx, src, dst, opts) -> f64 fails { GpuError }` | Colour-only upscale of a 1× `Srgba8`/`Rgba16f` target into a same-format `metalfx_target`, 1.0–2.0× proportional. Returns GPU ms. `.BadInput` for format mismatch, non-fx dst, scale out of range, non-proportional output, content outside input, open frames; `.UnsupportedFormat` without a spatial scaler. |
+| `process_metalfx_temporal(ctx, color, motion, dst, opts) -> f64 fails { GpuError }` | Temporal upscale of `color` (1× `Rgba16f`, `depth_readable = true`) using its depth texture and `motion`'s velocity texture (1× velocity target, same size as `color`; passing `color` itself works when it carries `TargetOpts.velocity`) into a `metalfx_target` (`Rgba16f`/`Srgba8`), 1.0–3.0× proportional. Returns GPU ms. `.BadInput`/`.UnsupportedFormat` for the cases listed in Limits. |
+
+FFI: `gpu3d_target_new_fx`, `gpu3d_mfx_spatial_supported`, `gpu3d_mfx_temporal_supported`, `gpu3d_mfx_temporal_scale_range`, `gpu3d_mfx_spatial_run` (`params = [processing, content_w, content_h]`), `gpu3d_mfx_temporal_run` (`params = [reset, jitter_x, jitter_y, motion_scale_x, motion_scale_y, pre_exposure, depth_reversed, content_w, content_h]`); both run calls write GPU ms to `out[0]`.
+
 ### v0.20.0: binary pipeline archive + async RT prewarm (`src/cache.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `tests/wave20_tests.blood`)
 
 | Signature | Meaning |
@@ -2182,6 +2224,29 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **MetalFX (v0.21.0):** only the classic `MTLFXSpatialScaler` and
+  `MTLFXTemporalScaler` (no `MTL4FX` variants, frame interpolator or temporal
+  denoised scaler). No reactive mask input (`reactiveMaskTexture` stays nil),
+  no exposure texture / auto exposure (`pre_exposure` fixed), no output colour
+  offset, no dynamic content properties (the scale is fixed per scaler object,
+  cached per dimensions/formats/processing). Spatial requires matching
+  input/output colour formats (`Srgba8`↔`Srgba8` or `Rgba16f`↔`Rgba16f`;
+  linear processing mode only on linear formats) and scale 1.0–2.0; temporal
+  requires an `Rgba16f` colour target with `depth_readable = true` (depth is
+  taken from that target — no separate depth target, MSAA targets, or
+  `depth_only` target), a same-size velocity target for motion (`motion` may be
+  `color` itself), scale 1.0–3.0, and inputs/outputs with no open frame. MetalFX
+  performs its own internal jitter handling via the `jitterOffsetX/Y` you pass —
+  it does not jitter the rendered colour texture, so the caller must render
+  with the same jitter (there is no automatic link to `TaaCam`). The colour
+  target's depth must be a 1× `Depth32Float` written in the same frame as the
+  colour; velocity must be the v0.19 `RG16F` per-vertex velocity (no
+  per-object CPU motion in either the velocity buffer or the scaler). Output is
+  read back only after the scaler's `commit+wait`; inside a `FrameBatch` the
+  call encodes into the open buffer and returns 0 ms. Scaler objects are cached
+  per context configuration and never evicted; the run calls use their own
+  command buffer when no batch is open, so they serialise (not overlap) with
+  surrounding frames.
 - **Binary archive (v0.20.0):** caches **render pipeline states** only — not
   compute/mesh pipelines, not the base/velocity/RT MSL libraries (those are
   compiled from source per context; macOS's system shader cache makes repeat
