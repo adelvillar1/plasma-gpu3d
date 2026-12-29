@@ -726,7 +726,9 @@ priv fn bench_cards(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMet
         bloom_radius: 0.8,
         bloom_threshold: 0.85,
         alpha_mode: .SceneAlpha,
-        look: .None
+        look: .None,
+        tone_curve: .AcesR160,
+        tone_look: .None
     }
     let rgba = card_leaf_tex(256u64)
     let t_nomip = ctx.texture(rgba.view_of(), 256u64, 256u64, true)?

@@ -176,13 +176,15 @@ pub extern service GpuMetal {
     fn gpu3d_target_set_shadow(ctx: u64, target: u64, shadow: u64) -> i64 = "gpu3d_target_set_shadow"
     fn gpu3d_target_shadow_info(ctx: u64, target: u64, mut out: [f32]) -> i64 = "gpu3d_target_shadow_info"
 
-    fn gpu3d_shadow_new(ctx: u64, lvp: [f32], size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf_wide: u64, cutout_lod_max: f32, softness: f32) -> i64 = "gpu3d_shadow_new"
+    fn gpu3d_shadow_new(ctx: u64, lvp: [f32], size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf_wide: u64, cutout_lod_max: f32, softness: f32, cascades: u64, cascade_split_m: f32) -> i64 = "gpu3d_shadow_new"
     fn gpu3d_shadow_free(ctx: u64, id: u64) -> i64 = "gpu3d_shadow_free"
     fn gpu3d_shadow_begin(ctx: u64, id: u64) -> i64 = "gpu3d_shadow_begin"
     fn gpu3d_shadow_draw(ctx: u64, id: u64, mesh: u64, albedo: u64, uniforms: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_shadow_draw"
     fn gpu3d_shadow_draw_inst(ctx: u64, id: u64, mesh: u64, inst: u64, albedo: u64, uniforms: [f32], flags: u64, alpha_cutoff: f32) -> i64 = "gpu3d_shadow_draw_inst"
     fn gpu3d_shadow_end(ctx: u64, id: u64) -> i64 = "gpu3d_shadow_end"
     fn gpu3d_shadow_ms(ctx: u64, id: u64) -> f64 = "gpu3d_shadow_ms"
+    // v0.32.0: wrap the near-cascade depth texture of a two-cascade map.
+    fn gpu3d_shadow_near_tex(ctx: u64, id: u64) -> i64 = "gpu3d_shadow_near_tex"
 
     fn gpu3d_custom_new(ctx: u64, src: [u8], uniform_floats: u64, mut msg: [u8]) -> i64 = "gpu3d_custom_new"
     fn gpu3d_custom_free(ctx: u64, id: u64) -> i64 = "gpu3d_custom_free"
@@ -190,13 +192,13 @@ pub extern service GpuMetal {
 
     fn gpu3d_post_new(ctx: u64) -> i64 = "gpu3d_post_new"
     fn gpu3d_post_free(ctx: u64, id: u64) -> i64 = "gpu3d_post_free"
-    fn gpu3d_post_process(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64, look_on: u64, contrast: f32, saturation: f32, split_tone: f32, vignette: f32, shoulder: f32) -> i64 = "gpu3d_post_process"
-    fn gpu3d_post_process_ssr(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64, look_on: u64, contrast: f32, saturation: f32, split_tone: f32, vignette: f32, shoulder: f32, ssr: u64) -> i64 = "gpu3d_post_process_ssr"
+    fn gpu3d_post_process(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64, look_on: u64, contrast: f32, saturation: f32, split_tone: f32, vignette: f32, shoulder: f32, tone: [f32]) -> i64 = "gpu3d_post_process"
+    fn gpu3d_post_process_ssr(ctx: u64, id: u64, hdr: u64, out: u64, exposure: f32, strength: f32, radius: f32, threshold: f32, bloom: u64, halo: u64, look_on: u64, contrast: f32, saturation: f32, split_tone: f32, vignette: f32, shoulder: f32, ssr: u64, tone: [f32]) -> i64 = "gpu3d_post_process_ssr"
     // v0.18.0: linear-HDR downsample (mode 0 = Box2x2, 1 = Lanczos2).
     fn gpu3d_post_downsample(ctx: u64, id: u64, src: u64, dst: u64, mode: u64, kx: u64, ky: u64) -> i64 = "gpu3d_post_downsample"
     // v0.19.0: TAA v3 resolve + tonemap (one packed 64-float params array) and
     // the display-only 5-tap unsharp pass.
-    fn gpu3d_post_process_taa(ctx: u64, id: u64, hdr: u64, vel: u64, out: u64, params: [f32]) -> i64 = "gpu3d_post_process_taa"
+    fn gpu3d_post_process_taa(ctx: u64, id: u64, hdr: u64, vel: u64, out: u64, params: [f32], tone: [f32]) -> i64 = "gpu3d_post_process_taa"
     fn gpu3d_post_sharpen(ctx: u64, id: u64, src: u64, dst: u64, amount: f32) -> i64 = "gpu3d_post_sharpen"
 
     fn gpu3d_ssr_new(ctx: u64) -> i64 = "gpu3d_ssr_new"

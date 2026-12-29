@@ -930,7 +930,7 @@ test "wave11 foliage transmission + wind flutter/normals: A/B ratio, determinism
         )
         let sc = ShadowConfig {
             light_view_proj: lvp, map_size: 256u64, bias: -0.0004, normal_bias: 0.05,
-            slope_bias: 0.0003, pcf: .Normal, cutout_lod_max: -1.0, softness: 1.0,
+            slope_bias: 0.0003, pcf: .Normal, cutout_lod_max: -1.0, softness: 1.0, cascades: 1u64, cascade_split_m: 0.0,
         }
         let sm = ctx.shadow_map(sc)?
         let gopts = MeshOpts.default()
@@ -1184,7 +1184,7 @@ test "wave11 shadow cutout LOD clamp: dapple variance under crowns with/without 
                 let contact = cti == 1u64
                 let sc = ShadowConfig {
                     light_view_proj: lvp, map_size: 512u64, bias: -0.0006, normal_bias: 0.05,
-                    slope_bias: 0.0004, pcf: .Normal, cutout_lod_max: cl, softness: 1.0,
+                    slope_bias: 0.0004, pcf: .Normal, cutout_lod_max: cl, softness: 1.0, cascades: 1u64, cascade_split_m: 0.0,
                 }
                 let sm = ctx.shadow_map(sc)?
                 sm.begin(ctx)?
@@ -1325,11 +1325,11 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
         // ShadowConfig.cutout_lod_max: NaN / > 8 fail BadInput; -1 / 1.0 accepted.
         let sc_nan = ShadowConfig {
             light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
-            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: std.f32.NAN, softness: 1.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: std.f32.NAN, softness: 1.0, cascades: 1u64, cascade_split_m: 0.0,
         }
         let sc_hi = ShadowConfig {
             light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
-            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 9.0, softness: 1.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 9.0, softness: 1.0, cascades: 1u64, cascade_split_m: 0.0,
         }
         let bad_sc1 = try {
             let _ = ctx.shadow_map(sc_nan)?
@@ -1349,7 +1349,7 @@ test "wave11 validation: SSR/detail2/parallax/flutter/cutout clamp fail typed er
         assert bad_sc2 == 1u64
         let sc_ok = ShadowConfig {
             light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
-            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 1.0, softness: 1.0,
+            slope_bias: 0.0, pcf: .Normal, cutout_lod_max: 1.0, softness: 1.0, cascades: 1u64, cascade_split_m: 0.0,
         }
         let sm = ctx.shadow_map(sc_ok)?
         assert sm.cfg.cutout_lod_max == 1.0

@@ -894,7 +894,7 @@ test "wind sway: all VS paths, t determinism, shadow and AO depth follow" {
             slope_bias: 0.0003,
             pcf: .Normal,
         cutout_lod_max: -1.0,
-        softness: 1.0
+        softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
     }
         let sm = ctx.shadow_map(sc)?
         let gopts = MeshOpts.default()
@@ -1076,7 +1076,7 @@ test "backlight floor keeps shadowed translucency above the floor and is a no-op
             slope_bias: 0.0003,
             pcf: .Normal,
         cutout_lod_max: -1.0,
-        softness: 1.0
+        softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
     }
         let sm = ctx.shadow_map(sc)?
         let copts = MeshOpts.default()
@@ -1663,7 +1663,7 @@ test "v0.13 validation: invalid wind/aerial/detail/backlight/time fail typed err
             slope_bias: 0.0003,
             pcf: .Normal,
         cutout_lod_max: -1.0,
-        softness: 1.0
+        softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
     }
         let sm = ctx.shadow_map(sc)?
 

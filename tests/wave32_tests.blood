@@ -1,0 +1,321 @@
+/// Wave 15 Phase L3 — gpu3d v0.32.0: two-cascade shadows (near + far, blend
+/// band) and the ToneCurve / ToneLook post options.
+namespace gpu3d
+
+priv fn w32_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w32_quad_y(mut pos: Vec<f32>, mut nrm: Vec<f32>, mut uv: Vec<f32>, mut idx: Vec<u32>, cx: f32, cz: f32, half: f32, y: f32) {
+    let base = (pos.len() / 3u64).to_u32()
+    pos.push(cx - half); pos.push(y); pos.push(cz - half)
+    pos.push(cx - half); pos.push(y); pos.push(cz + half)
+    pos.push(cx + half); pos.push(y); pos.push(cz + half)
+    pos.push(cx + half); pos.push(y); pos.push(cz - half)
+    for _ in 0..4u64 {
+        nrm.push(0.0); nrm.push(1.0); nrm.push(0.0)
+    }
+    uv.push(0.0); uv.push(0.0)
+    uv.push(0.0); uv.push(1.0)
+    uv.push(1.0); uv.push(1.0)
+    uv.push(1.0); uv.push(0.0)
+    idx.push(base); idx.push(base + 1u32); idx.push(base + 2u32)
+    idx.push(base); idx.push(base + 2u32); idx.push(base + 3u32)
+}
+
+/// Ground (40x40 at y=0) + two 1 m casters at y=1, x = 0 and x = 8.
+priv fn w32_scene(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(60u64)
+    let nrm = Vec.with_capacity<f32>(60u64)
+    let uv = Vec.with_capacity<f32>(24u64)
+    let idx = Vec.with_capacity<u32>(18u64)
+    w32_quad_y(mut pos, mut nrm, mut uv, mut idx, 0.0, 0.0, 20.0, 0.0)
+    w32_quad_y(mut pos, mut nrm, mut uv, mut idx, 0.0, 0.0, 0.5, 1.0)
+    w32_quad_y(mut pos, mut nrm, mut uv, mut idx, 8.0, 0.0, 0.5, 1.0)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w32_ground(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    let uv = Vec.with_capacity<f32>(8u64)
+    let idx = Vec.with_capacity<u32>(6u64)
+    w32_quad_y(mut pos, mut nrm, mut uv, mut idx, 0.0, 0.0, 20.0, 0.0)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w32_cam() -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 12.0, 14.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 200.0)
+}
+
+priv fn w32_light_lvp(half: f32) -> geom.Mat4 {
+    w32_ortho(half)
+}
+
+/// Ortho light from +Y with `half` extent (same recipe as the shadow tests).
+priv fn w32_ortho(half: f32) -> geom.Mat4 {
+    let view = geom.Mat4.look_at(geom.Vec3.new(0.0, 20.0, 0.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0))
+    geom.Mat4.mul(ortho_projection(half, half, 0.5, 60.0), view)
+}
+
+priv fn w32_scaled_lvp(lvp: geom.Mat4, k: f32) -> geom.Mat4 {
+    geom.Mat4 { m: [
+        lvp.m[0] * k, lvp.m[1] * k, lvp.m[2], lvp.m[3],
+        lvp.m[4] * k, lvp.m[5] * k, lvp.m[6], lvp.m[7],
+        lvp.m[8] * k, lvp.m[9] * k, lvp.m[10], lvp.m[11],
+        lvp.m[12] * k, lvp.m[13] * k, lvp.m[14], lvp.m[15]
+    ] }
+}
+
+priv fn w32_cfg(lvp: geom.Mat4, cascades: u64, split: f64) -> ShadowConfig {
+    let cfg = ShadowConfig {
+        light_view_proj: lvp, map_size: 256u64, bias: -0.0004, normal_bias: 0.05,
+        slope_bias: 0.0003, pcf: .Normal, cutout_lod_max: -1.0, softness: 1.0,
+        cascades: cascades, cascade_split_m: split
+    }
+    cfg
+}
+
+/// Renders ground + casters into an Srgba8 target with `sm` bound.
+priv fn w32_render(
+    ctx: GpuContext,
+    scene: Mesh,
+    sm: ShadowMap,
+) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(128u64, 96u64)?
+    let o = MeshOpts.default()
+    o.sun_dir = geom.Vec3.new(0.0, 1.0, 0.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.25, 0.25, 0.25]
+    o.cast_shadow = true
+    rt.set_shadow(.Some(sm))?
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(scene, w32_cam(), o)?
+    rt.end_frame()?
+    let img = rt.readback_rgba8()?
+    rt.release()?
+    img
+}
+
+test "wave32 shadows: cascade config/near texture, typed validation" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let lvp = w32_light_lvp(20.0)
+        let one = ctx.shadow_map(w32_cfg(lvp, 1u64, 0.0))?
+        assert !one.near.is_some()
+        assert one.map_size == 256u64
+        let two = ctx.shadow_map(w32_cfg(lvp, 2u64, 5.0))?
+        assert two.near.is_some()
+        let .Some(nt) = two.near else { fail GpuError.BadHandle }
+        assert nt.w == 256u64 && nt.h == 256u64 && Texture.bytes(nt) == 256u64 * 256u64 * 4u64
+        nt.release(ctx)?
+        // invalid cascade counts and split
+        let e3 = try { let _ = ctx.shadow_map(w32_cfg(lvp, 3u64, 5.0))?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e3 == 1u64
+        let e0 = try { let _ = ctx.shadow_map(w32_cfg(lvp, 2u64, 0.0))?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e0 == 1u64
+        w32_out("w32 cascades near=${two.near.is_some()} size=${nt.w} e3=${e3} e0=${e0}\n")
+        one.release(ctx)?
+        two.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave32 cascade selection: inside the near footprint matches the near map, outside matches the far map" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let scene = w32_scene(ctx)?
+        let ground = w32_ground(ctx)?
+        let lvp = w32_light_lvp(20.0)
+        let split = 5.0
+        let k = 20.0 / split
+        let near_lvp = w32_scaled_lvp(lvp, k)
+        let sm_far = ctx.shadow_map(w32_cfg(lvp, 1u64, 0.0))?
+        let sm_near = ctx.shadow_map(w32_cfg(near_lvp, 1u64, 0.0))?
+        let sm_two = ctx.shadow_map(w32_cfg(lvp, 2u64, 5.0))?
+        // Render the caster scene into each shadow map.
+        let o = MeshOpts.default()
+        o.cast_shadow = true
+        let go = MeshOpts.default()
+        sm_far.begin(ctx)?
+        sm_far.draw_mesh(ctx, scene, o)?
+        sm_far.end(ctx)?
+        sm_near.begin(ctx)?
+        sm_near.draw_mesh(ctx, scene, o)?
+        sm_near.end(ctx)?
+        sm_two.begin(ctx)?
+        sm_two.draw_mesh(ctx, scene, o)?
+        sm_two.end(ctx)?
+        let a = w32_render(ctx, ground, sm_two)?
+        let b = w32_render(ctx, ground, sm_far)?
+        let c = w32_render(ctx, ground, sm_near)?
+        // Project the two receiver points to pixels.
+        let cam = w32_cam()
+        let vp = cam.view_projection(128.0 / 96.0)
+        let p0 = vp.transform_homogeneous([0.0, 0.001, 0.0, 1.0])
+        let p8 = vp.transform_homogeneous([8.0, 0.001, 0.0, 1.0])
+        let x0 = ((p0[0] / p0[3] * 0.5 + 0.5) * 128.0).to_u64()
+        let y0 = ((0.5 - p0[1] / p0[3] * 0.5) * 96.0).to_u64()
+        let x8 = ((p8[0] / p8[3] * 0.5 + 0.5) * 128.0).to_u64()
+        let y8 = ((0.5 - p8[1] / p8[3] * 0.5) * 96.0).to_u64()
+        let i0 = (y0 * 128u64 + x0) * 4u64
+        let i8 = (y8 * 128u64 + x8) * 4u64
+        // inside near (x=0): two-cascade == near-only; outside (x=8): == far-only
+        let in_same = a.rgba[i0] == c.rgba[i0] && a.rgba[i0 + 1u64] == c.rgba[i0 + 1u64]
+        let out_same = a.rgba[i8] == b.rgba[i8] && a.rgba[i8 + 1u64] == b.rgba[i8 + 1u64]
+        assert in_same
+        assert out_same
+        // the two maps really differ around the near caster (resolution)
+        let diff = 0u64
+        let yy = if y0 > 4u64 { y0 - 4u64 } else { 0u64 }
+        let xx = if x0 > 4u64 { x0 - 4u64 } else { 0u64 }
+        for j in 0..9u64 {
+            for i in 0..9u64 {
+                let ii = ((yy + j) * 128u64 + (xx + i)) * 4u64
+                if c.rgba[ii] != b.rgba[ii] {
+                    diff += 1u64
+                }
+            }
+        }
+        assert diff > 0u64
+        // shadows appear under the near caster (darker than unshadowed ground)
+        assert c.rgba[i0].to_u64() + 8u64 < 255u64
+        w32_out("w32 cascade in_same=${in_same} out_same=${out_same} map_diff_px=${diff} shadow_dn=${c.rgba[i0]}\n")
+        ground.release(ctx)?
+        scene.release(ctx)?
+        sm_far.release(ctx)?
+        sm_near.release(ctx)?
+        sm_two.release(ctx)?
+        ctx.drop()
+    }
+}
+
+/// Horizontal linear ramp 64x1 (values 5..255) as an albedo/emissive tile.
+priv fn w32_ramp(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(64u64 * 4u64)
+    for x in 0..64u64 {
+        let val = 5u64 + x * 250u64 / 63u64
+        v.push(val.to_u8())
+        v.push(val.to_u8())
+        v.push(val.to_u8())
+        v.push(255u8)
+    }
+    ctx.texture(v.view_of(), 64u64, 1u64, false)?
+}
+
+priv fn w32_ramp_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-1.0); pos.push(1.0); pos.push(0.0)
+    pos.push(-1.0); pos.push(-1.0); pos.push(0.0)
+    pos.push(1.0); pos.push(1.0); pos.push(0.0)
+    pos.push(1.0); pos.push(-1.0); pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0); nrm.push(0.0); nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0); uv.push(0.0)
+    uv.push(0.0); uv.push(1.0)
+    uv.push(1.0); uv.push(0.0)
+    uv.push(1.0); uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32); idx.push(1u32); idx.push(3u32)
+    idx.push(0u32); idx.push(3u32); idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+test "wave32 tone curve: ACES default byte-identical, AgX monotone with no 255 / no crush at exposure 1" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let hdr = ctx.target_opts(TargetOpts { w: 64u64, h: 64u64, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let quad = w32_ramp_quad(ctx)?
+        let tex = w32_ramp(ctx)?
+        let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 2.066), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 200.0)
+        let o = MeshOpts.default()
+        o.albedo = .None
+        o.emissive_map = .Some(tex)
+        o.emissive_strength = 1.0
+        o.sun_color = [0.0, 0.0, 0.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_mesh(quad, cam, o)?
+        hdr.end_frame()?
+        let out = ctx.target(64u64, 64u64)?
+        let chain = ctx.post_chain()?
+        let s_aces = PostSettings.new()
+        s_aces.bloom_enabled = false
+        let s_aces2 = PostSettings.new()
+        s_aces2.bloom_enabled = false
+        s_aces2.tone_curve = .AcesR160
+        s_aces2.tone_look = .None
+        chain.process(hdr, out, s_aces)?
+        let a1 = out.readback_rgba8()?
+        chain.process(hdr, out, s_aces2)?
+        let a2 = out.readback_rgba8()?
+        let same = 1u64
+        for i in 0..a1.rgba.len() {
+            if a1.rgba[i] != a2.rgba[i] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        let s_agx = PostSettings.new()
+        s_agx.bloom_enabled = false
+        s_agx.tone_curve = .Agx
+        chain.process(hdr, out, s_agx)?
+        let g = out.readback_rgba8()?
+        let row = 32u64 * 64u64
+        let mono = 1u64
+        let mx = 0u64
+        let mn = 255u64
+        let prev = 0u64
+        for x in 0..64u64 {
+            let v = g.rgba[(row + x) * 4u64].to_u64()
+            if v < prev {
+                mono = 0u64
+            }
+            if v > mx { mx = v }
+            if v < mn { mn = v }
+            prev = v
+        }
+        assert mono == 1u64
+        assert mx < 255u64
+        assert mn > 0u64
+        // ToneLook: identity is neutral (±1 DN), a non-identity look changes pixels
+        let s_id = PostSettings.new()
+        s_id.bloom_enabled = false
+        s_id.tone_look = .Some(ToneLook.identity())
+        chain.process(hdr, out, s_id)?
+        let gid = out.readback_rgba8()?
+        let max_id = 0u64
+        for i in 0..a1.rgba.len() {
+            let d = if a1.rgba[i] > gid.rgba[i] { a1.rgba[i] - gid.rgba[i] } else { gid.rgba[i] - a1.rgba[i] }
+            if d.to_u64() > max_id { max_id = d.to_u64() }
+        }
+        assert max_id <= 2u64
+        let s_look = PostSettings.new()
+        s_look.bloom_enabled = false
+        s_look.tone_look = .Some(ToneLook { toe_lift: 0.25, highlight_desat: 0.3, saturation: 1.15 })
+        chain.process(hdr, out, s_look)?
+        let gl = out.readback_rgba8()?
+        let max_look = 0u64
+        for i in 0..a1.rgba.len() {
+            let d = if a1.rgba[i] > gl.rgba[i] { a1.rgba[i] - gl.rgba[i] } else { gl.rgba[i] - a1.rgba[i] }
+            if d.to_u64() > max_look { max_look = d.to_u64() }
+        }
+        assert max_look >= 3u64
+        w32_out("w32 tone aces_identical=${same} agx_mono=${mono} agx_min=${mn} agx_max=${mx} look_identity_maxdiff=${max_id} look_maxdiff=${max_look}\n")
+        chain.release(ctx)?
+        out.release()?
+        hdr.release()?
+        tex.release(ctx)?
+        quad.release(ctx)?
+        ctx.drop()
+    }
+}

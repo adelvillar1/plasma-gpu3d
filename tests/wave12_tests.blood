@@ -746,12 +746,12 @@ test "wave12 shadow softness: default byte-identical, 2.0 widens PCF.Wide penumb
         )
         let cfg_def = ShadowConfig {
             light_view_proj: lvp, map_size: 512u64, bias: -0.0004, normal_bias: 0.05,
-            slope_bias: 0.0003, pcf: .Wide, cutout_lod_max: -1.0, softness: 1.0
+            slope_bias: 0.0003, pcf: .Wide, cutout_lod_max: -1.0, softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
         }
         let cfg_one = cfg_def
         let cfg_two = ShadowConfig {
             light_view_proj: lvp, map_size: 512u64, bias: -0.0004, normal_bias: 0.05,
-            slope_bias: 0.0003, pcf: .Wide, cutout_lod_max: -1.0, softness: 2.0
+            slope_bias: 0.0003, pcf: .Wide, cutout_lod_max: -1.0, softness: 2.0, cascades: 1u64, cascade_split_m: 0.0
         }
         let cfg_norm_new = ShadowConfig.new(lvp)
         assert cfg_norm_new.softness == 1.0
@@ -799,7 +799,7 @@ test "wave12 shadow softness: default byte-identical, 2.0 widens PCF.Wide penumb
         for bi in 0..4u64 {
             let cfg_bad = ShadowConfig {
                 light_view_proj: lvp, map_size: 64u64, bias: 0.0, normal_bias: 0.0,
-                slope_bias: 0.0, pcf: .Wide, cutout_lod_max: -1.0, softness: bads[bi]
+                slope_bias: 0.0, pcf: .Wide, cutout_lod_max: -1.0, softness: bads[bi], cascades: 1u64, cascade_split_m: 0.0
             }
             let rc = try {
                 let _ = ctx.shadow_map(cfg_bad)?
@@ -840,11 +840,13 @@ test "wave12 post look: None byte-identical, Look.wave12 grade differs, shoulder
         hdr.end_frame()?
         let off = PostSettings {
             exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
-            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .None
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .None,
+            tone_curve: .AcesR160, tone_look: .None
         }
         let on = PostSettings {
             exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
-            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.wave12())
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.wave12()),
+            tone_curve: .AcesR160, tone_look: .None
         }
         chain.process(hdr, out, off)?
         let img_off = out.readback_rgba8()?
@@ -871,7 +873,8 @@ test "wave12 post look: None byte-identical, Look.wave12 grade differs, shoulder
         // Identity look is visually a no-op (sRGB roundtrip only, <= 2 DN).
         let idn = PostSettings {
             exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
-            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.identity())
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.identity()),
+            tone_curve: .AcesR160, tone_look: .None
         }
         chain.process(hdr, out, idn)?
         let img_id = out.readback_rgba8()?
@@ -996,7 +999,8 @@ test "wave12 SSR: full-res bilateral upsample on/off, ReplaceEnv replaces env re
         // Look grade also flows through process_ssr (FFI _ssr signature).
         let look_ps = PostSettings {
             exposure: 1.0, bloom_enabled: false, bloom_strength: 0.0, bloom_radius: 0.8,
-            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.wave12())
+            bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .Some(Look.wave12()),
+            tone_curve: .AcesR160, tone_look: .None
         }
         sp.compute(hdr, cam, s_rep)?
         chain.process_ssr(hdr, out, look_ps, sp)?

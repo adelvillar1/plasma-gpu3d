@@ -383,6 +383,13 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
     uint32_t pcf_wide; // v0.7.0: 1 = Pcf.Wide (5x5 rotated-tap PCF)
     float cutout_lod_max; // v0.14.0: < 0 = off (shipped sampler), else sampler lodMaxClamp
     float softness; // v0.15.0: Pcf.Wide tap-spread scale (1.0 default)
+    // v0.32.0: second (near) cascade map + its light view-projection and the
+    // clip-space scale factor k = far_half_extent / cascade_split_m.
+    id<MTLTexture> near_tex;
+    float near_lvp[16];
+    float near_k;
+    id<MTLCommandBuffer> near_cb;
+    id<MTLRenderCommandEncoder> near_enc;
     id<MTLCommandBuffer> cb;
     id<MTLRenderCommandEncoder> enc;
     BOOL open;
@@ -1055,15 +1062,48 @@ static NSString *const kG3DMslSource =
     "    float w = clamp(c0.a, 0.0, 1.0) * fade * clamp(u.probe_origin.w, 0.0, 1.0);\n"
     "    return float4(max(e, float3(0.0)), w);\n"
     "}\n"
+    "// v0.32.0: PCF tap loop factored out so the cascade path can sample two maps.\n"
+    "static inline float g3d_shadow_taps(texture2d<float> st, sampler ss, float2 uv0, float cmp,\n"
+    "                                    constant G3DMeshUniforms &u) {\n"
+    "    float texel = 1.0 / float(st.get_width());\n"
+    "    float lit = 0.0;\n"
+    "    if (u.params.w > 0.5) {\n"
+    "        // v0.7.0 Pcf.Wide: 5x5 rotated-tap PCF (25 taps, 26 shadow levels).\n"
+    "        const float rr = 0.70710678;\n"
+    "        float spread = u.params.w;\n"
+    "        for (int j = -2; j <= 2; j++) {\n"
+    "            for (int i = -2; i <= 2; i++) {\n"
+    "                float2 off = float2(float(i - j) * rr, float(i + j) * rr);\n"
+    "                float2 tap = clamp(uv0 + off * texel * spread, 0.0, 1.0);\n"
+    "                float sd = st.sample(ss, tap).r;\n"
+    "                lit += (sd >= cmp) ? 1.0 : 0.0;\n"
+    "            }\n"
+    "        }\n"
+    "        return lit / 25.0;\n"
+    "    }\n"
+    "    for (int dy = -1; dy <= 1; dy++) {\n"
+    "        for (int dx = -1; dx <= 1; dx++) {\n"
+    "            float2 tap = clamp(uv0 + float2(float(dx), float(dy)) * texel, 0.0, 1.0);\n"
+    "            float sd = st.sample(ss, tap).r;\n"
+    "            lit += (sd >= cmp) ? 1.0 : 0.0;\n"
+    "        }\n"
+    "    }\n"
+    "    return lit / 9.0;\n"
+    "}\n"
+    "// v0.32.0: two-cascade selection. probe_pad1.y = k (near clip scale, 0 =\n"
+    "// single map), probe_pad1.z = blend band (5% of the near map). The near map\n"
+    "// covers the same light view with its clip x/y scaled by k; a receiver inside\n"
+    "// that footprint samples the near map, blended against the far map over the\n"
+    "// band at the near border. k = 0 takes the exact v0.31 far-only path.\n"
     "float g3d_shadow_visibility(float3 wpos, float3 n, constant G3DMeshUniforms &u,\n"
-    "                            texture2d<float> shadow_tex, sampler shadow_samp) {\n"
+    "                            texture2d<float> shadow_tex, sampler shadow_samp,\n"
+    "                            texture2d<float> shadow_near_tex, sampler shadow_near_samp) {\n"
     "    float3 p = wpos + n * u.shadow_params.z;\n"
     "    float4 lc = u.light_view_proj * float4(p, 1.0);\n"
     "    if (lc.w <= 0.0) { return 1.0; }\n"
     "    float3 sc = lc.xyz / lc.w;\n"
     "    float2 uv = float2(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);\n"
     "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || sc.z < 0.0 || sc.z > 1.0) { return 1.0; }\n"
-    "    float texel = 1.0 / float(shadow_tex.get_width());\n"
     "    // Slope-scaled bias: grazing receivers (small ndl) get a larger depth\n"
     "    // pull toward the light so the 3x3 nearest-texel taps cannot self-shadow\n"
     "    // a flat surface (acne); sun-facing receivers add almost nothing, so\n"
@@ -1072,31 +1112,19 @@ static NSString *const kG3DMslSource =
     "    float ndl_s = max(dot(n, ln), 0.0);\n"
     "    float slope = sqrt(max(1.0 - ndl_s * ndl_s, 0.0)) / max(ndl_s, 0.05);\n"
     "    float cmp = sc.z + u.shadow_params.y - u.shadow_params.w * slope;\n"
-    "    float lit = 0.0;\n"
-    "    if (u.params.w > 0.5) {\n"
-    "        // v0.7.0 Pcf.Wide: 5x5 rotated-tap PCF (25 taps, 26 shadow levels).\n"
-    "        // Grid rotated 45 degrees and scaled 1/sqrt(2) per axis -> wider footprint\n"
-    "        // (up to 2*sqrt(2) texels) than the 3x3 normal kernel; same comparison.\n"
-    "        const float rr = 0.70710678;\n"
-    "        float spread = u.params.w;\n"
-    "        for (int j = -2; j <= 2; j++) {\n"
-    "            for (int i = -2; i <= 2; i++) {\n"
-    "                float2 off = float2(float(i - j) * rr, float(i + j) * rr);\n"
-    "                float2 tap = clamp(uv + off * texel * spread, 0.0, 1.0);\n"
-    "                float sd = shadow_tex.sample(shadow_samp, tap).r;\n"
-    "                lit += (sd >= cmp) ? 1.0 : 0.0;\n"
-    "            }\n"
-    "        }\n"
-    "        return lit / 25.0;\n"
-    "    }\n"
-    "    for (int dy = -1; dy <= 1; dy++) {\n"
-    "        for (int dx = -1; dx <= 1; dx++) {\n"
-    "            float2 tap = clamp(uv + float2(float(dx), float(dy)) * texel, 0.0, 1.0);\n"
-    "            float sd = shadow_tex.sample(shadow_samp, tap).r;\n"
-    "            lit += (sd >= cmp) ? 1.0 : 0.0;\n"
+    "    float k = u.probe_pad1.y;\n"
+    "    if (k > 0.0) {\n"
+    "        float band = max(u.probe_pad1.z, 0.001);\n"
+    "        float2 nuv = float2(sc.x * k * 0.5 + 0.5, 0.5 - sc.y * k * 0.5);\n"
+    "        float2 e = min(nuv, float2(1.0) - nuv);\n"
+    "        float b = clamp(min(e.x, e.y) / band, 0.0, 1.0);\n"
+    "        if (b > 0.0) {\n"
+    "            float vf = g3d_shadow_taps(shadow_tex, shadow_samp, uv, cmp, u);\n"
+    "            float vn = g3d_shadow_taps(shadow_near_tex, shadow_near_samp, clamp(nuv, 0.0, 1.0), cmp, u);\n"
+    "            return mix(vf, vn, b);\n"
     "        }\n"
     "    }\n"
-    "    return lit / 9.0;\n"
+    "    return g3d_shadow_taps(shadow_tex, shadow_samp, uv, cmp, u);\n"
     "}\n"
     "// v0.12.0 material model v2 (defaults take the exact v0.11 arithmetic path);\n"
     "// v0.13.0 adds slot 5 ORM, slots 6/7 env sharp/rough, slot 9 detail overlay\n"
@@ -1114,6 +1142,7 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> albedo_tex,\n"
     "                            texture2d<float> emissive_tex,\n"
     "                            texture2d<float> shadow_tex,\n"
+    "                            texture2d<float> shadow_near_tex,\n"
     "                            texture2d<float> ao_tex,\n"
     "                            texture2d<float> normal_tex,\n"
     "                            texture2d<float> orm_tex,\n"
@@ -1124,6 +1153,7 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> probe_tex,\n"
     "                            sampler samp,\n"
     "                            sampler shadow_samp,\n"
+    "                            sampler shadow_near_samp,\n"
     "                            sampler ao_samp,\n"
     "                            sampler normal_samp,\n"
     "                            sampler orm_samp,\n"
@@ -1242,7 +1272,7 @@ static NSString *const kG3DMslSource =
     "        float ndl = max(dot(n, l), 0.0);\n"
     "        float sun_vis = 1.0;\n"
     "        if (u.shadow_params.x > 0.5) {\n"
-    "            sun_vis = g3d_shadow_visibility(in.wpos, n, u, shadow_tex, shadow_samp);\n"
+    "            sun_vis = g3d_shadow_visibility(in.wpos, n, u, shadow_tex, shadow_samp, shadow_near_tex, shadow_near_samp);\n"
     "        }\n"
     "        float3 light = u.ambient.rgb + u.sun_color.rgb * ndl * sun_vis;\n"
     "        if (u.hemi_sky.a > 0.5) {\n"
@@ -1321,7 +1351,7 @@ static NSString *const kG3DMslSource =
     "        float ndl = max((ndl_raw + wrap) / (1.0 + wrap), 0.0);\n"
     "        float sun_vis = 1.0;\n"
     "        if (u.shadow_params.x > 0.5) {\n"
-    "            sun_vis = g3d_shadow_visibility(in.wpos, n_shade, u, shadow_tex, shadow_samp);\n"
+    "            sun_vis = g3d_shadow_visibility(in.wpos, n_shade, u, shadow_tex, shadow_samp, shadow_near_tex, shadow_near_samp);\n"
     "        }\n"
     "        float3 amb_light = u.ambient.rgb;\n"
     "        if (u.hemi_sky.a > 0.5) {\n"
@@ -1492,6 +1522,7 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> albedo_tex [[texture(0)]],\n"
     "                            texture2d<float> emissive_tex [[texture(1)]],\n"
     "                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    "                            texture2d<float> shadow_near_tex [[texture(13)]],\n"
     "                            texture2d<float> ao_tex [[texture(3)]],\n"
     "                            texture2d<float> normal_tex [[texture(4)]],\n"
     "                            texture2d<float> orm_tex [[texture(5)]],\n"
@@ -1502,6 +1533,7 @@ static NSString *const kG3DMslSource =
     "                            texture2d<float> probe_tex [[texture(10)]],\n"
     "                            sampler samp [[sampler(0)]],\n"
     "                            sampler shadow_samp [[sampler(1)]],\n"
+    "                            sampler shadow_near_samp [[sampler(11)]],\n"
     "                            sampler ao_samp [[sampler(2)]],\n"
     "                            sampler normal_samp [[sampler(3)]],\n"
     "                            sampler orm_samp [[sampler(4)]],\n"
@@ -1511,9 +1543,9 @@ static NSString *const kG3DMslSource =
     "                            sampler probe_samp [[sampler(8)]],\n"
     "                            texture2d<float> planar_tex [[texture(11)]],\n"
     "                            sampler planar_samp [[sampler(9)]]) {\n"
-    "    return g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    "    return g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
     "                         normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
-    "                         detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    "                         detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
     "                         orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
     "                         planar_tex, planar_samp);\n"
     "}\n"
@@ -1671,7 +1703,8 @@ static NSString *const kG3DMslSource =
     "// Composite: scene + strength * sum_i lerp(f_i, 1.2 - f_i, radius) * V_i;\n"
     "// exposure / 0.6; exact three r160 ACESFilmicToneMapping; linear ACES written to the\n"
     "// Srgba8 output (hardware sRGB encode). u = [exposure, strength, radius, bloom_on,\n"
-    "// 0, halo_on, ssr_on, 0, look_on, contrast, saturation, split_tone, vignette, shoulder, 0, 0].\n"
+    "// 0, halo_on, ssr_on, tone_curve, look_on, contrast, saturation, split_tone, vignette, shoulder,\n"
+    "// tone_look_on, toe_lift, highlight_desat, saturation, 0..].\n"
     "// HaloDilate alpha = max(scene.a, saturate(bloom_luma * strength)).\n"
     "static inline float3 g3d_l2s(float3 c) {\n"
     "    c = saturate(c);\n"
@@ -1709,20 +1742,42 @@ static NSString *const kG3DMslSource =
     "        col += u[1] * bloom;\n"
     "    }\n"
     "    col *= u[0] / 0.6;\n"
-    "    const float3x3 ACESInputMat = float3x3(\n"
-    "        float3(0.59719, 0.07600, 0.02840),\n"
-    "        float3(0.35458, 0.90834, 0.13383),\n"
-    "        float3(0.04823, 0.01566, 0.83777));\n"
-    "    const float3x3 ACESOutputMat = float3x3(\n"
-    "        float3(1.60475, -0.10208, -0.00327),\n"
-    "        float3(-0.53108, 1.10813, -0.07276),\n"
-    "        float3(-0.07367, -0.00605, 1.07602));\n"
-    "    col = ACESInputMat * col;\n"
-    "    float3 a = col * (col + 0.0245786) - 0.000090537;\n"
-    "    float3 b = col * (0.983729 * col + 0.4329510) + 0.238081;\n"
-    "    col = a / b;\n"
-    "    col = ACESOutputMat * col;\n"
-    "    col = saturate(col);\n"
+    "    if (u[7] > 0.5) {\n"
+    "        // v0.32.0 AgX-style base s-curve: log2 around middle grey 0.18 through\n"
+    "        // a tanh sigmoid, scaled to a 0.98 display ceiling (never 255 DN), then\n"
+    "        // back to linear display for the Look grade and sRGB encode.\n"
+    "        float3 aa = max(col, float3(0.0));\n"
+    "        float3 lg = log2(aa + 1e-6) - (-2.473931f);\n"
+    "        float3 yy = 0.5 + 0.5 * tanh(lg * 0.55);\n"
+    "        yy = clamp(yy * 0.98, 0.0, 0.98);\n"
+    "        col = g3d_s2l(yy);\n"
+    "    } else {\n"
+    "        const float3x3 ACESInputMat = float3x3(\n"
+    "            float3(0.59719, 0.07600, 0.02840),\n"
+    "            float3(0.35458, 0.90834, 0.13383),\n"
+    "            float3(0.04823, 0.01566, 0.83777));\n"
+    "        const float3x3 ACESOutputMat = float3x3(\n"
+    "            float3(1.60475, -0.10208, -0.00327),\n"
+    "            float3(-0.53108, 1.10813, -0.07276),\n"
+    "            float3(-0.07367, -0.00605, 1.07602));\n"
+    "        col = ACESInputMat * col;\n"
+    "        float3 a = col * (col + 0.0245786) - 0.000090537;\n"
+    "        float3 b = col * (0.983729 * col + 0.4329510) + 0.238081;\n"
+    "        col = a / b;\n"
+    "        col = ACESOutputMat * col;\n"
+    "        col = saturate(col);\n"
+    "    }\n"
+    "    if (u[14] > 0.5) {\n"
+    "        // v0.32.0 ToneLook (display space): shadow toe lift, highlight\n"
+    "        // desaturation and saturation, identity at [0, 0, 1].\n"
+    "        float3 ts = g3d_l2s(col);\n"
+    "        float lt = dot(ts, float3(0.2126, 0.7152, 0.0722));\n"
+    "        ts += u[15] * (1.0 - lt) * (1.0 - lt);\n"
+    "        ts = mix(ts, float3(lt), clamp(u[16], 0.0, 1.0) * smoothstep(0.5, 1.0, lt));\n"
+    "        float lt2 = dot(ts, float3(0.2126, 0.7152, 0.0722));\n"
+    "        ts = mix(float3(lt2), ts, clamp(u[17], 0.0, 4.0));\n"
+    "        col = g3d_s2l(saturate(ts));\n"
+    "    }\n"
     "    if (u[8] > 0.5) {\n"
     "        // v0.15.0 post-ACES display grade (Look): contrast S-curve about 0.5\n"
     "        // (shadow-protected), Rec.709 saturation, warm-highlight / cool-shadow\n"
@@ -2315,6 +2370,7 @@ static NSString *const kG3DVelSource =
     @"                                      texture2d<float> albedo_tex [[texture(0)]],\n"
     @"                                      texture2d<float> emissive_tex [[texture(1)]],\n"
     @"                                      texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                                      texture2d<float> shadow_near_tex [[texture(13)]],\n"
     @"                                      texture2d<float> ao_tex [[texture(3)]],\n"
     @"                                      texture2d<float> normal_tex [[texture(4)]],\n"
     @"                                      texture2d<float> orm_tex [[texture(5)]],\n"
@@ -2325,6 +2381,7 @@ static NSString *const kG3DVelSource =
     @"                                      texture2d<float> probe_tex [[texture(10)]],\n"
     @"                                      sampler samp [[sampler(0)]],\n"
     @"                                      sampler shadow_samp [[sampler(1)]],\n"
+    @"                                      sampler shadow_near_samp [[sampler(11)]],\n"
     @"                                      sampler ao_samp [[sampler(2)]],\n"
     @"                                      sampler normal_samp [[sampler(3)]],\n"
     @"                                      sampler orm_samp [[sampler(4)]],\n"
@@ -2342,9 +2399,9 @@ static NSString *const kG3DVelSource =
     @"    base.vdist = in.vdist;\n"
     @"    base.inst_tint = in.inst_tint;\n"
     @"    G3DVelFragOut o;\n"
-    @"    o.c0 = g3d_mesh_shade(base, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    @"    o.c0 = g3d_mesh_shade(base, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
     @"                          normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
-    @"                          detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    @"                          detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
     @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
     @"                          planar_tex, planar_samp);\n"
     @"    o.vel = in.vel;\n"
@@ -2539,6 +2596,7 @@ static NSString *const kG3DGbSource =
     @"                            texture2d<float> albedo_tex [[texture(0)]],\n"
     @"                            texture2d<float> emissive_tex [[texture(1)]],\n"
     @"                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                            texture2d<float> shadow_near_tex [[texture(13)]],\n"
     @"                            texture2d<float> ao_tex [[texture(3)]],\n"
     @"                            texture2d<float> normal_tex [[texture(4)]],\n"
     @"                            texture2d<float> orm_tex [[texture(5)]],\n"
@@ -2549,6 +2607,7 @@ static NSString *const kG3DGbSource =
     @"                            texture2d<float> probe_tex [[texture(10)]],\n"
     @"                            sampler samp [[sampler(0)]],\n"
     @"                            sampler shadow_samp [[sampler(1)]],\n"
+    @"                            sampler shadow_near_samp [[sampler(11)]],\n"
     @"                            sampler ao_samp [[sampler(2)]],\n"
     @"                            sampler normal_samp [[sampler(3)]],\n"
     @"                            sampler orm_samp [[sampler(4)]],\n"
@@ -2559,9 +2618,9 @@ static NSString *const kG3DGbSource =
     @"                            texture2d<float> planar_tex [[texture(11)]],\n"
     @"                            sampler planar_samp [[sampler(9)]]) {\n"
     @"    G3DGbFragOut o;\n"
-    @"    o.c0 = g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    @"    o.c0 = g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
     @"                          normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
-    @"                          detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    @"                          detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
     @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
     @"                          planar_tex, planar_samp);\n"
     @"    int xflags = int(u.mat_params5.w + 0.5);\n"
@@ -2610,6 +2669,7 @@ static NSString *const kG3DGbVelSource =
     @"                            texture2d<float> albedo_tex [[texture(0)]],\n"
     @"                            texture2d<float> emissive_tex [[texture(1)]],\n"
     @"                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                            texture2d<float> shadow_near_tex [[texture(13)]],\n"
     @"                            texture2d<float> ao_tex [[texture(3)]],\n"
     @"                            texture2d<float> normal_tex [[texture(4)]],\n"
     @"                            texture2d<float> orm_tex [[texture(5)]],\n"
@@ -2620,6 +2680,7 @@ static NSString *const kG3DGbVelSource =
     @"                            texture2d<float> probe_tex [[texture(10)]],\n"
     @"                            sampler samp [[sampler(0)]],\n"
     @"                            sampler shadow_samp [[sampler(1)]],\n"
+    @"                            sampler shadow_near_samp [[sampler(11)]],\n"
     @"                            sampler ao_samp [[sampler(2)]],\n"
     @"                            sampler normal_samp [[sampler(3)]],\n"
     @"                            sampler orm_samp [[sampler(4)]],\n"
@@ -2637,9 +2698,9 @@ static NSString *const kG3DGbVelSource =
     @"    base.vdist = in.vdist;\n"
     @"    base.inst_tint = in.inst_tint;\n"
     @"    G3DGbVelFragOut o;\n"
-    @"    o.c0 = g3d_mesh_shade(base, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    @"    o.c0 = g3d_mesh_shade(base, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
     @"                          normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
-    @"                          detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    @"                          detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
     @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
     @"                          planar_tex, planar_samp);\n"
     @"    int xflags = int(u.mat_params5.w + 0.5);\n"
@@ -2686,6 +2747,7 @@ static NSString *const kG3DDecalSource =
     @"                            texture2d<float> albedo_tex [[texture(0)]],\n"
     @"                            texture2d<float> emissive_tex [[texture(1)]],\n"
     @"                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                            texture2d<float> shadow_near_tex [[texture(13)]],\n"
     @"                            texture2d<float> ao_tex [[texture(3)]],\n"
     @"                            texture2d<float> normal_tex [[texture(4)]],\n"
     @"                            texture2d<float> orm_tex [[texture(5)]],\n"
@@ -2696,6 +2758,7 @@ static NSString *const kG3DDecalSource =
     @"                            texture2d<float> probe_tex [[texture(10)]],\n"
     @"                            sampler samp [[sampler(0)]],\n"
     @"                            sampler shadow_samp [[sampler(1)]],\n"
+    @"                            sampler shadow_near_samp [[sampler(11)]],\n"
     @"                            sampler ao_samp [[sampler(2)]],\n"
     @"                            sampler normal_samp [[sampler(3)]],\n"
     @"                            sampler orm_samp [[sampler(4)]],\n"
@@ -2715,9 +2778,9 @@ static NSString *const kG3DDecalSource =
     @"    float zs = -B / (d + A);\n"
     @"    float zf = (u.view * float4(in.wpos, 1.0)).z;\n"
     @"    if (abs(zf - zs) > u.probe_pad0.y) { discard_fragment(); }\n"
-    @"    return g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    @"    return g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
     @"                          normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
-    @"                          detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    @"                          detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
     @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
     @"                          planar_tex, planar_samp);\n"
     @"}\n";
@@ -2898,6 +2961,7 @@ static NSString *const kG3DBindlessSource =
     @"                                     constant G3DBindlessSamp &bs [[buffer(4)]],\n"
     @"                                     texture2d<float> emissive_tex [[texture(1)]],\n"
     @"                                     texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                                     texture2d<float> shadow_near_tex [[texture(13)]],\n"
     @"                                     texture2d<float> ao_tex [[texture(3)]],\n"
     @"                                     texture2d<float> normal_tex [[texture(4)]],\n"
     @"                                     texture2d<float> orm_tex [[texture(5)]],\n"
@@ -2907,6 +2971,7 @@ static NSString *const kG3DBindlessSource =
     @"                                     texture2d<float> detail_tex [[texture(9)]],\n"
     @"                                     texture2d<float> probe_tex [[texture(10)]],\n"
     @"                                     sampler shadow_samp [[sampler(1)]],\n"
+    @"                                     sampler shadow_near_samp [[sampler(11)]],\n"
     @"                                     sampler ao_samp [[sampler(2)]],\n"
     @"                                     sampler normal_samp [[sampler(3)]],\n"
     @"                                     sampler orm_samp [[sampler(4)]],\n"
@@ -2919,9 +2984,9 @@ static NSString *const kG3DBindlessSource =
     @"    uint slot = uint(u.probe_pad1.x + 0.5);\n"
     @"    texture2d<float> albedo_tex = bt.tex[slot];\n"
     @"    sampler samp = bs.samp[slot];\n"
-    @"    return g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    @"    return g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
     @"                         normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
-    @"                         detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    @"                         detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
     @"                         orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
     @"                         planar_tex, planar_samp);\n"
     @"}\n";
@@ -3171,6 +3236,7 @@ static NSString *const kG3DRtTraceSource =
     @"                                sampler ms [[sampler(0)]],\n"
     @"                                texture2d<float> shadow_tex [[texture(1)]],\n"
     @"                                sampler shadow_samp [[sampler(1)]],\n"
+    @"                                sampler shadow_near_samp [[sampler(11)]],\n"
     @"                                texture2d<float> probe_tex [[texture(2)]],\n"
     @"                                sampler probe_samp [[sampler(2)]]) {\n"
     @"    float2 px = in.pos.xy;\n"
@@ -3324,6 +3390,7 @@ static NSString *const kG3DRtTraceBlSource =
     @"                                   sampler ms [[sampler(0)]],\n"
     @"                                   texture2d<float> shadow_tex [[texture(1)]],\n"
     @"                                   sampler shadow_samp [[sampler(1)]],\n"
+    @"                                   sampler shadow_near_samp [[sampler(11)]],\n"
     @"                                   texture2d<float> probe_tex [[texture(2)]],\n"
     @"                                   sampler probe_samp [[sampler(2)]]) {\n"
     @"    float2 px = in.pos.xy;\n"
@@ -7535,6 +7602,12 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
         if (bl_slot >= c->bl_cap) return G3D_E_INPUT;
     }
     uu[184] = bl_slot_f;
+    // v0.32.0: two-cascade selection lanes (k, 5 % band) when a two-cascade map
+    // is bound and this draw receives shadows (u[120] = shadow_params.x).
+    if (t->shadow != nil && t->shadow->near_k > 0.0f && u[120] > 0.5f) {
+        uu[185] = t->shadow->near_k;
+        uu[186] = 0.05f;
+    }
     // v0.19.0: planar reflection binding. The mirrored-scene texture is bound at
     // texture(11)/sampler(9); its strength rides probe_pad0.x (floats 180..192
     // are otherwise spare) so the pure packer and the 192-float block are
@@ -7647,6 +7720,13 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     id<MTLSamplerState> ssamp = g3d_sampler_shadow(c);
     if (!ssamp) return G3D_E_ALLOC;
     [t->enc setFragmentTexture:shadow_tex atIndex:2];
+    // v0.32.0: near-cascade map at texture(13) / sampler(11) (depth=1 stand-in
+    // for a single-cascade map). k and the 5 % band ride probe_pad1.y/.z.
+    id<MTLTexture> shadow_near_tex = g3d_depth_unit_tex(c);
+    if (use_shadow && t->shadow->near_tex != nil) shadow_near_tex = t->shadow->near_tex;
+    if (!shadow_near_tex) return G3D_E_ALLOC;
+    [t->enc setFragmentTexture:shadow_near_tex atIndex:13];
+    [t->enc setFragmentSamplerState:ssamp atIndex:11];
     // v0.8.0: resolved full-res AO at texture(3) + linear clamp sampler at sampler(2).
     id<MTLTexture> ao_tex = use_ao ? t->ao->ao_full : g3d_white_tex(c);
     if (!ao_tex) return G3D_E_ALLOC;
@@ -7892,10 +7972,12 @@ int64_t gpu3d_draw_quad4(uint64_t ch, uint64_t tid, uint64_t texid, const float 
 
 // --- directional shadow maps (v0.6.0) ---------------------------------------------------------
 
-int64_t gpu3d_shadow_new(uint64_t ch, const float *lvp, size_t lvp_n, uint64_t size, float bias, float normal_bias, float slope_bias, uint64_t pcf_wide, float cutout_lod_max, float softness) {
+int64_t gpu3d_shadow_new(uint64_t ch, const float *lvp, size_t lvp_n, uint64_t size, float bias, float normal_bias, float slope_bias, uint64_t pcf_wide, float cutout_lod_max, float softness, uint64_t cascades, float cascade_split_m) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     if (!lvp || lvp_n < 16u || size < 16u || size > 4096u) return G3D_E_INPUT;
+    if (cascades != 1u && cascades != 2u) return G3D_E_INPUT;
+    if (cascades == 2u && (!(cascade_split_m > 0.0f) || !isfinite(cascade_split_m))) return G3D_E_INPUT;
     @autoreleasepool {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                                      width:(NSUInteger)size height:(NSUInteger)size mipmapped:NO];
@@ -7913,6 +7995,28 @@ int64_t gpu3d_shadow_new(uint64_t ch, const float *lvp, size_t lvp_n, uint64_t s
         s->pcf_wide = pcf_wide != 0u ? 1u : 0u;
         s->cutout_lod_max = cutout_lod_max;
         s->softness = softness;
+        s->near_k = 0.0f;
+        if (cascades == 2u) {
+            id<MTLTexture> ntex = [c->device newTextureWithDescriptor:td];
+            if (!ntex) return G3D_E_ALLOC;
+            s->near_tex = ntex;
+            // Far orthographic half-extent from the light VP row-0 norm
+            // (rotation * ortho => |row0| = 1 / half_extent).
+            float r0 = sqrtf(lvp[0] * lvp[0] + lvp[4] * lvp[4] + lvp[8] * lvp[8]);
+            float far_half = r0 > 1e-9f ? (1.0f / r0) : 1.0f;
+            float k = far_half / cascade_split_m;
+            if (!(k >= 1.0f)) k = 1.0f;
+            if (!isfinite(k)) return G3D_E_INPUT;
+            s->near_k = k;
+            // Near VP = diag(k, k, 1, 1) * far VP (same light view and depth
+            // range; only the clip-space x/y footprint shrinks).
+            for (int col = 0; col < 4; col++) {
+                s->near_lvp[col * 4 + 0] = lvp[col * 4 + 0] * k;
+                s->near_lvp[col * 4 + 1] = lvp[col * 4 + 1] * k;
+                s->near_lvp[col * 4 + 2] = lvp[col * 4 + 2];
+                s->near_lvp[col * 4 + 3] = lvp[col * 4 + 3];
+            }
+        }
         return (int64_t)g3d_obj_put(c, s);
     }
 }
@@ -7948,6 +8052,21 @@ int64_t gpu3d_shadow_begin(uint64_t ch, uint64_t sid) {
         if (!enc) return G3D_E_GPU;
         s->cb = cb;
         s->enc = enc;
+        if (s->near_tex != nil) {
+            // v0.32.0: second (near) cascade pass in its own command buffer.
+            MTLRenderPassDescriptor *rp0 = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp0.depthAttachment.texture = s->near_tex;
+            rp0.depthAttachment.loadAction = MTLLoadActionClear;
+            rp0.depthAttachment.storeAction = MTLStoreActionStore;
+            rp0.depthAttachment.clearDepth = 1.0;
+            id<MTLCommandBuffer> cb0 = g3d_cb_new(c);
+            if (!cb0) return G3D_E_GPU;
+            g3d_ts_attach_rp(c, rp0);
+            id<MTLRenderCommandEncoder> enc0 = [cb0 renderCommandEncoderWithDescriptor:rp0];
+            if (!enc0) return G3D_E_GPU;
+            s->near_cb = cb0;
+            s->near_enc = enc0;
+        }
         s->open = YES;
         return G3D_OK;
     }
@@ -8021,6 +8140,31 @@ static int64_t g3d_shadow_draw_common(uint64_t ch, uint64_t sid, uint64_t mid, u
         [s->enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
                             indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
     }
+    if (s->near_enc != nil) {
+        // v0.32.0: same caster into the near cascade with its scaled light VP
+        // (uniform floats 104..120 hold light_view_proj in the 192-float block).
+        float nu[192];
+        memcpy(nu, u, 192u * sizeof(float));
+        for (int i = 0; i < 16; i++) nu[104 + i] = s->near_lvp[i];
+        [s->near_enc setRenderPipelineState:pso];
+        [s->near_enc setDepthStencilState:g3d_depth_state(c, YES)];
+        [s->near_enc setCullMode:(double_sided || !cull) ? MTLCullModeNone : MTLCullModeBack];
+        [s->near_enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [s->near_enc setVertexBuffer:m->vbuf offset:0 atIndex:0];
+        [s->near_enc setVertexBytes:nu length:768 atIndex:1];
+        if (inst) [s->near_enc setVertexBuffer:inst->buf offset:0 atIndex:3];
+        [s->near_enc setFragmentBytes:mf length:16 atIndex:2];
+        [s->near_enc setFragmentTexture:albedo atIndex:0];
+        [s->near_enc setFragmentSamplerState:samp atIndex:0];
+        if (inst) {
+            [s->near_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                                     indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0
+                                    instanceCount:inst->count];
+        } else {
+            [s->near_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m->icount
+                                     indexType:MTLIndexTypeUInt32 indexBuffer:m->ibuf indexBufferOffset:0];
+        }
+    }
     return G3D_OK;
 }
 
@@ -8052,6 +8196,17 @@ int64_t gpu3d_shadow_end(uint64_t ch, uint64_t sid) {
         double ms = 0.0;
         int64_t fin = g3d_cb_finish(c, cb, "shadow pass", &ms);
         if (fin != G3D_OK) return fin;
+        if (s->near_enc != nil) {
+            [s->near_enc endEncoding];
+            s->near_enc = nil;
+            id<MTLCommandBuffer> cb0 = s->near_cb;
+            s->near_cb = nil;
+            if (!cb0) return G3D_E_GPU;
+            double ms0 = 0.0;
+            int64_t fin0 = g3d_cb_finish(c, cb0, "shadow near pass", &ms0);
+            if (fin0 != G3D_OK) return fin0;
+            ms += ms0;
+        }
         s->gpu_ms = ms;
         return G3D_OK;
     }
@@ -8063,6 +8218,25 @@ double gpu3d_shadow_ms(uint64_t ch, uint64_t sid) {
     id o = g3d_obj_get(c, sid);
     if (![o isKindOfClass:[G3DShadowObj class]]) return 0.0;
     return ((G3DShadowObj *)o)->gpu_ms;
+}
+
+// v0.32.0: wrap the near-cascade depth texture (shared, never owned).
+int64_t gpu3d_shadow_near_tex(uint64_t ch, uint64_t sid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, sid);
+    if (![o isKindOfClass:[G3DShadowObj class]]) return G3D_E_HANDLE;
+    G3DShadowObj *s = (G3DShadowObj *)o;
+    if (s->near_tex == nil) return G3D_E_FORMAT;
+    G3DTextureObj *to = [[G3DTextureObj alloc] init];
+    to->tex = s->near_tex;
+    to->w = s->size;
+    to->h = s->size;
+    to->srgb = 0u;
+    to->wrap = 0u;
+    to->mip_mode = 0u;
+    to->mip_levels = 1u;
+    return (int64_t)g3d_obj_put(c, to);
 }
 
 int64_t gpu3d_target_set_shadow(uint64_t ch, uint64_t tid, uint64_t sid) {
@@ -8610,6 +8784,7 @@ static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid
                                      uint64_t bloom_enabled, uint64_t halo, uint64_t look_on,
                                      float look_contrast, float look_saturation, float look_split_tone,
                                      float look_vignette, float look_shoulder, uint64_t ssr_id,
+                                     const float *tone, size_t tone_n,
                                      id<MTLTexture> scene_override) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
@@ -8663,7 +8838,7 @@ static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid
                 prev = p->vtex[i];
             }
         }
-        float cu[16];
+        float cu[24];
         cu[0] = exposure;
         cu[1] = strength;
         cu[2] = radius;
@@ -8680,6 +8855,25 @@ static int64_t g3d_post_process_impl(uint64_t ch, uint64_t pid, uint64_t hdr_tid
         cu[13] = look_shoulder;
         cu[14] = 0.0f;
         cu[15] = 0.0f;
+        // v0.32.0 tone lanes: 7 curve, 14 tone-look on, 15 toe, 16 highlight
+        // desat, 17 saturation (0/0/0/1 = identity).
+        cu[7] = 0.0f;
+        cu[16] = 0.0f;
+        cu[17] = 1.0f;
+        cu[18] = 0.0f;
+        cu[19] = 0.0f;
+        cu[20] = 0.0f;
+        cu[21] = 0.0f;
+        cu[22] = 0.0f;
+        cu[23] = 0.0f;
+        if (tone != nil) {
+            if (tone_n < 5u) return G3D_E_INPUT;
+            cu[7] = tone[0];
+            cu[14] = tone[1];
+            cu[15] = tone[2];
+            cu[16] = tone[3];
+            cu[17] = tone[4];
+        }
         g3d_encode_post_pass(c, cb, out->tex, p_comp, cu, sizeof(cu),
                              scene_tex, p->vtex[0], p->vtex[1], p->vtex[2], p->vtex[3], p->vtex[4],
                              ssr_tex != nil ? ssr_tex : g3d_white_tex(c), 7);
@@ -8961,10 +9155,11 @@ int64_t gpu3d_post_process(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t
                            float exposure, float strength, float radius, float threshold,
                            uint64_t bloom_enabled, uint64_t halo,
                            uint64_t look_on, float look_contrast, float look_saturation,
-                           float look_split_tone, float look_vignette, float look_shoulder) {
+                           float look_split_tone, float look_vignette, float look_shoulder,
+                           const float *tone, size_t tone_n) {
     return g3d_post_process_impl(ch, pid, hdr_tid, out_tid, exposure, strength, radius, threshold,
                                  bloom_enabled, halo, look_on, look_contrast, look_saturation,
-                                 look_split_tone, look_vignette, look_shoulder, 0u, nil);
+                                 look_split_tone, look_vignette, look_shoulder, 0u, tone, tone_n, nil);
 }
 
 int64_t gpu3d_post_process_ssr(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t out_tid,
@@ -8972,11 +9167,11 @@ int64_t gpu3d_post_process_ssr(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint
                                uint64_t bloom_enabled, uint64_t halo,
                                uint64_t look_on, float look_contrast, float look_saturation,
                                float look_split_tone, float look_vignette, float look_shoulder,
-                               uint64_t ssr_id) {
+                               uint64_t ssr_id, const float *tone, size_t tone_n) {
     if (ssr_id == 0u) return G3D_E_INPUT;
     return g3d_post_process_impl(ch, pid, hdr_tid, out_tid, exposure, strength, radius, threshold,
                                  bloom_enabled, halo, look_on, look_contrast, look_saturation,
-                                 look_split_tone, look_vignette, look_shoulder, ssr_id, nil);
+                                 look_split_tone, look_vignette, look_shoulder, ssr_id, tone, tone_n, nil);
 }
 
 // v0.18.0: linear-HDR downsample into `dst` (PostChain.process_downsample).
@@ -9108,7 +9303,8 @@ static id<MTLRenderPipelineState> g3d_sharpen_pso(G3DContextObj *c) {
 //   48..60 post settings (exposure, strength, radius, threshold, bloom, halo,
 //   look_on, contrast, saturation, split_tone, vignette, shoulder), 60..64 pad.
 int64_t gpu3d_post_process_taa(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint64_t vel_tid,
-                               uint64_t out_tid, const float *params, size_t n) {
+                               uint64_t out_tid, const float *params, size_t n,
+                               const float *tone, size_t tone_n) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     id po = g3d_obj_get(c, pid);
@@ -9169,7 +9365,7 @@ int64_t gpu3d_post_process_taa(uint64_t ch, uint64_t pid, uint64_t hdr_tid, uint
                                             params[53] > 0.5f ? 1u : 0u,
                                             params[54] > 0.5f ? 1u : 0u,
                                             params[55], params[56], params[57], params[58], params[59],
-                                            0u, p->taa_hist[idx]);
+                                            0u, tone, tone_n, p->taa_hist[idx]);
         return crc;
     }
 }

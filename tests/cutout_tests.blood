@@ -596,7 +596,7 @@ test "cutout shadow casts only where the caster texture is opaque" {
             slope_bias: 0.0,
             pcf: .Normal,
         cutout_lod_max: -1.0,
-        softness: 1.0
+        softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
     }
         let sm = ctx.shadow_map(cfg)?
         rt.set_shadow(.Some(sm))?
@@ -987,7 +987,7 @@ test "invalid alpha_cutoff fails BadInput on mesh, shadow and depth draws" {
                 slope_bias: 0.0,
                 pcf: .Normal,
         cutout_lod_max: -1.0,
-        softness: 1.0
+        softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
     })?
             sm.begin(ctx)?
             let ds = MeshOpts.default()

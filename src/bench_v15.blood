@@ -164,7 +164,8 @@ priv fn b5_ssr(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } 
     let clear: [f32; 4] = [0.04, 0.06, 0.10, 1.0]
     let settings = PostSettings {
         exposure: 1.0, bloom_enabled: true, bloom_strength: 0.55, bloom_radius: 0.8,
-        bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .None
+        bloom_threshold: 0.85, alpha_mode: .SceneAlpha, look: .None,
+        tone_curve: .AcesR160, tone_look: .None
     }
     let s_full = Ssr {
         steps: 12u64, max_distance_m: 30.0, thickness_m: 0.8, strength: 0.5,

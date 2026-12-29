@@ -54,10 +54,17 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.31.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.32.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.32.0 adds the **Wave 15 Phase L3 shadow cascades + tone controls** (opt-in; every default path untouched → byte-identical to v0.31.0, all 203 prior tests and pinned hashes unchanged; 206 tests):
+- **Two-cascade shadows**: `ShadowConfig.cascades: u64` (1 = default/exact v0.31, 2 = near + far, else `.BadInput`) and `cascade_split_m: f64` (near orthographic half-extent in metres, required finite `> 0` when `cascades = 2`). A 2-cascade map allocates a second `Depth32Float` map (+16 MiB at 2048²), exposed as `ShadowMap.near: Option<Texture>` (shared wrapper; wrapping needs `gpu3d_shadow_near_tex`), renders the same casters into both in one shadow pass (near with `diag(k, k, 1, 1)·light_view_proj`, `k = far_half_extent / cascade_split_m` from the VP row-0 norm), and the lit shader selects per receiver: inside the near footprint it samples the near map, outside the far map, **blended over a 5 % band at the near border** (`mix(far, near, clamp(min(near_uv, 1-near_uv)/0.05))`). `ShadowMap.gpu_ms` sums both passes. The near map is not consumed by the half-res AO/SSGI pass.
+- **`ToneCurve { AcesR160, Agx }`** on `PostSettings` (default `.AcesR160`, byte-identical): `.Agx` replaces the ACES block with a log2/tanh base s-curve around middle grey 0.18 (`0.5 + 0.5·tanh(0.55·log2(x/0.18))`, 0.98 display ceiling, back to linear display before the Look grade). Monotone, never 255 DN on finite input, no crush; a minimal fit, not the full AgX pipeline.
+- **`ToneLook { toe_lift, highlight_desat, saturation }`** + `ToneLook.identity()` on `PostSettings.tone_look` (default `.None`): display-space shadow toe lift `+= toe_lift·(1−luma)²`, highlight desaturation `mix(rgb, luma, highlight_desat·smoothstep(0.5, 1, luma))`, saturation `mix(luma, rgb, saturation)`; applied after the tone curve and before `Look`. `Some(ToneLook.identity())` is bit-identical to `.None` in the ramp test.
+- Composite uniform block grew 16 → 24 floats (lanes 0–15 unchanged; 7 = curve, 14 = look on, 15/16/17 = toe/highlight-desat/saturation) and the three post FFI calls append `tone: [f32]` (8 floats).
+- Verification: cascade selection (inside near == near-only map, outside == far-only map, maps differ by 16 px around the caster, shadow DN 137), config validation (`cascades = 3` / `split = 0` → `.BadInput`), ACES default byte-identical (`aces_identical=1`), AgX ramp monotone 16 → 243 DN, `Some(identity)` == `.None` (max diff 0), look max diff 54 DN. KIs: KI-108 (AgX fit), KI-109 (cascade selection/blend/limits), KI-110 (ToneLook ordering). No new bench row (shadow cost is the +1 depth pass; measured in the app pass).
 
 v0.31.0 adds the **Wave 15 Phase L2 compressed-texture pipeline** (opt-in; every default path untouched → byte-identical to v0.30.0, all 199 prior tests and pinned hashes unchanged; 203 tests):
 - **`TexFormat { Rgba8, Bc7, Bc5, Bc4 }`** (`src/buffers.blood`): `TextureOpts.format` (default `.Rgba8`; the RGBA8 upload paths reject a compressed format `.BadInput`), and `Texture` gains `format`, `block_bytes` (16 BC7/BC5, 8 BC4) and `level_bytes` (sum over stored levels; `Texture.bytes(tex)` returns it). Pure helpers `texture_level_bytes(w, h, format, level)` and `tex_format_block_bytes(format)`. This is a **consumer-visible struct-literal change** (every `Texture { … }` literal must add the three fields).
@@ -1659,6 +1666,13 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.32.0: two-cascade shadows, `ToneCurve`/`ToneLook` (`src/shadow.blood`, `src/post.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `tests/wave32_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `ShadowConfig.cascades: u64`, `ShadowConfig.cascade_split_m: f64`, `ShadowMap.near: Option<Texture>` | 1 (default) or 2 cascades; near orthographic half-extent in metres (finite `> 0` at 2). The near map is shared (`Texture` wrapper, not owned) and the lit shader blends far→near over a 5 % band at its border. FFI: `gpu3d_shadow_new(..., softness, cascades, cascade_split_m)`, `gpu3d_shadow_near_tex(ctx, id)`. |
+| `ToneCurve { AcesR160, Agx }`, `ToneLook { toe_lift, highlight_desat, saturation }`, `ToneLook.identity()`, `PostSettings.tone_curve`, `PostSettings.tone_look` | `.AcesR160` default (byte-identical); `.Agx` = monotone log2/tanh base s-curve (0.98 ceiling). Tone look applies display-space toe lift / highlight desaturation / saturation after the curve, before `Look`; `.None` default. FFI: `gpu3d_post_process(..., shoulder, tone)`, `gpu3d_post_process_ssr(..., ssr, tone)`, `gpu3d_post_process_taa(..., params, tone)` with `tone = [curve, look_on, toe, highlight_desat, saturation, 0, 0, 0]`. |
+
 ### v0.31.0: compressed texture formats, `.bcn` container, BCn upload, `normal_xy_only` (`src/buffers.blood`, `src/bcn.blood`, `src/draw.blood`, `src/pack.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/rt.blood` via the bridge, `tests/wave31_tests.blood`)
 
 | Signature | Meaning |
@@ -2511,6 +2525,8 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 - **Compressed textures (v0.31.0):** BC7/BC5/BC4 are upload-only from a `.bcn` image — no GPU `generateMipmaps` (the chain must be pre-baked; a partial chain is sampled over its stored levels), no BC1/2/3/6, no RGBA16F BCn, sRGB only for BC7, `bytesPerRow` = `ceil(w/4)·block_bytes` with a partial trailing block allowed. The `.bcn` container carries one image per file (no arrays/cubes/KTX2, no metadata), enforces the exact mip-chain dimensions and block-padded level sizes, and `bcn_parse` copies the whole file (~2× transient memory). Bindless samples BCn normally, but RT material slices **cannot** transcode a BCn source (`.UnsupportedFormat`) — a GPU BC7 decode kernel is a Wave 16 item for RT glass. `Texture` gained three fields (consumer-visible struct literals). See KI-105/KI-106.
 - **`normal_xy_only` (v0.31.0):** reconstructs z from the sampled XY before `normal_strength`; useful with BC5 maps only (an RGBA8 map loses its authored z), and the detail-normal addend still runs after it. Not used by Wave 15 content. See KI-107.
+- **Two-cascade shadows (v0.32.0):** exactly 1 or 2 cascades; `cascade_split_m` is the near **orthographic half-extent in metres** (not a camera split, not a λ ratio) and must be finite `> 0` when `cascades = 2`; `k = far_half/split` is clamped to `>= 1`. Selection is by the receiver's **light-space footprint** (inside the near map's UV box), not by camera view depth; the 5 % band is a fraction of the near map's UV extent. Both maps share the light view's depth range, so a near-only depth range is not available. `ShadowMap.gpu_ms` sums both passes. The near map is not consumed by the half-res AO/SSGI pass, and the near pass doubles shadow draw calls (one extra encoder + command buffer per shadow pass). At 2048² the second map adds 16 MiB. See KI-109.
+- **Tone curves (v0.32.0):** `.Agx` is a **minimal** base s-curve fit (log2 around 0.18, tanh slope 0.55, 0.98 ceiling), not the full AgX pipeline (no inset/outset matrices, no per-channel look, no gamut compression); monotone and clip-free, but not reference-parity with Blender AgX (KI-108). `ToneLook` is display-space, applied after the curve and before `Look`; `Some(ToneLook.identity())` is bit-identical to `.None` on the tested ramp but not guaranteed bit-exact in general (l2s/s2l round trip). The composite uniform block is 24 floats; the three post FFI calls append a `tone` array (8 floats). See KI-108/KI-110.
 - **Combined G-buffer + velocity (v0.30.0):** 1× single-sample only (`samples = 4` / `depth_only` → `.BadInput`); full-res (MetalFX inputs are source-scale; the half-res AO/SSGI pass is the consumer's); 7 colour attachments (0 colour, 1–5 G-buffer, 6 velocity); the G-buffer values are written only by lit mesh/instanced draws (`g3d_mesh_gb_vel_fs`), points/quads/custom/meshlet draws leave them cleared; velocity requires `GpuContext.set_velocity(..., on = true)` and the velocity-enabled PSOs. The tier-2 bindless G-buffer variant is **not implemented** — bindless draws on a G-buffer target fall back to the fixed albedo path (their G-buffer stays 0) and are rejected on a combined target (KI-104). No MetalFX/RT consumer decodes the combined target's G-buffer at half-res.
 - **Depth-equal decal (v0.30.0):** view-space metres compared against a 1× depth texture sampled at the pixel centre (nearest sampler); a per-fragment discard under 4× MSAA, so decal edges can fringe where a sloped receiver's per-sample depth differs by more than ε (ε 0.02 m default recommendation; raise, do not lift geometry). Depth reconstruction assumes the gpu3d perspective camera (`w = −z_view`, Metal `[0, 1]` depth); the bound depth must come from a `depth_readable`/`depth_only` target that already has a completed frame. `ε = 0` matches only bit-identical reconstruction. Not combined with bindless/velocity/G-buffer draws, and the decal draw is not a shadow caster. See KI-102/KI-103.
 
@@ -3475,6 +3491,15 @@ window):
   range, 3 drawables, display sync, typed errors` (paused true, 30–120/60,
   `max_drawable_count` 3, `display_sync` true, 640×480, pause/rate setters, `.BadInput`
   validation).
+- `tests/wave32_tests.blood` (3, v0.32.0, headless Metal): `wave32 shadows:
+  cascade config/near texture, typed validation` (near present only at 2,
+  256², `Texture.bytes` 262144, `cascades = 3` / `split = 0` → `.BadInput`);
+  `wave32 cascade selection: inside the near footprint matches the near map,
+  outside matches the far map` (two-cascade image equals near-only at the near
+  caster and far-only at the far caster, maps differ by 16 px, shadow 137 DN);
+  `wave32 tone curve: ACES default byte-identical, AgX monotone with no 255 /
+  no crush at exposure 1` (aces_identical=1, ramp 16→243 monotone,
+  `Some(identity)` diff 0, look diff 54).
 - `tests/wave31_tests.blood` (4, v0.31.0, headless Metal): `wave31 bcn
   container: magic/layout round trip, level sizes, typed errors` (107-byte
   8×8 BC7 file, deterministic rebuild, level-size/chain helpers, `.BadMagic` /

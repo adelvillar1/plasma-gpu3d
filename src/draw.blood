@@ -917,7 +917,7 @@ priv fn draw_shadow_opt(rt: RenderTarget, opts: MeshOpts) -> Option<ShadowConfig
             slope_bias: info[19],
             pcf: if info[20] > 0.5 { .Wide } else { .Normal },
             cutout_lod_max: -1.0,
-            softness: if info[21] >= 0.25 { info[21] } else { 1.0 }
+            softness: if info[21] >= 0.25 { info[21] } else { 1.0 }, cascades: 1u64, cascade_split_m: 0.0
         })
     } else {
         .None

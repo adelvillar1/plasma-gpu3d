@@ -191,7 +191,9 @@ priv fn mt_post_off() -> PostSettings {
         bloom_radius: 0.8,
         bloom_threshold: 0.85,
         alpha_mode: .SceneAlpha,
-        look: .None
+        look: .None,
+        tone_curve: .AcesR160,
+        tone_look: .None
     }
 }
 
@@ -969,7 +971,7 @@ test "shadow and AO depth passes keep the binary cutoff when alpha_to_coverage i
             slope_bias: 0.0,
             pcf: .Normal,
         cutout_lod_max: -1.0,
-        softness: 1.0
+        softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
     }
         let sm = ctx.shadow_map(cfg)?
         rt2.set_shadow(.Some(sm))?

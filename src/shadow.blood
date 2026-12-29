@@ -85,6 +85,21 @@ pub struct ShadowConfig {
     /// existing `params.w` uniform lane, so the 168-float uniform block is
     /// unchanged (`pcf_wide` lane carries the spread: 0 = off/Normal).
     pub softness: f32
+    /// Cascade count (v0.32.0; default `1` = exact v0.31 behaviour; `2` = near +
+    /// far maps, `.BadInput` for anything else). With `2` the map allocates a
+    /// second `Depth32Float` texture (`ShadowMap.near`), the shadow pass renders
+    /// the same casters into both (near with a scaled orthographic footprint)
+    /// and the lit shader selects per receiver: a fragment inside the near
+    /// map's footprint samples the near map, one outside falls back to the far
+    /// map, with a 5 % UV blend band at the near border. Memory doubles
+    /// (+16 MiB at 2048²).
+    pub cascades: u64
+    /// Near-cascade orthographic half-extent in metres (v0.32.0; required and
+    /// finite `> 0` when `cascades = 2`, ignored at 1). The far cascade keeps
+    /// the `light_view_proj` footprint; the near map scales the same light
+    /// view by `far_half_extent / cascade_split_m` (derived from the
+    /// `light_view_proj` row-0 norm). Splits are metres, not λ ratios.
+    pub cascade_split_m: f64
 }
 
 /// Builds a default shadow configuration for `light_view_proj`: `map_size`
@@ -99,7 +114,7 @@ pub fn ShadowConfig.new(light_view_proj: geom.Mat4) -> ShadowConfig {
         slope_bias: 0.0,
         pcf: .Normal,
         cutout_lod_max: -1.0,
-        softness: 1.0
+        softness: 1.0, cascades: 1u64, cascade_split_m: 0.0
     }
 }
 
@@ -199,6 +214,10 @@ pub struct ShadowMap {
     pub map_size: u64
     /// Configuration the map was created with.
     pub cfg: ShadowConfig
+    /// Near-cascade depth texture (v0.32.0): `Some` when `cfg.cascades = 2`, a
+    /// `Texture` wrapper over the second `Depth32Float` map (shared, not
+    /// owned — releasing it never frees the map). `.None` for a single map.
+    pub near: Option<Texture>
 }
 
 /// Creates a shadow map from `cfg`. Fails `.BadInput` when `map_size` is
@@ -214,6 +233,14 @@ pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap ne
     if !(cfg.softness >= 0.25 && cfg.softness <= 4.0) {
         fail .BadInput
     }
+    if cfg.cascades != 1u64 && cfg.cascades != 2u64 {
+        fail .BadInput
+    }
+    if cfg.cascades == 2u64 {
+        if cfg.cascade_split_m - cfg.cascade_split_m != 0.0 || cfg.cascade_split_m <= 0.0 {
+            fail .BadInput
+        }
+    }
     let rc = GpuMetal.gpu3d_shadow_new(
         ctx.handle,
         cfg.light_view_proj.m,
@@ -224,11 +251,33 @@ pub fn GpuContext.shadow_map(ctx: GpuContext, cfg: ShadowConfig) -> ShadowMap ne
         if cfg.pcf is .Wide { 1u64 } else { 0u64 },
         cfg.cutout_lod_max,
         cfg.softness,
+        cfg.cascades,
+        cfg.cascade_split_m.to_f32(),
     )
     if rc < 0i64 {
         fail map_error(rc)
     }
-    ShadowMap { id: rc.to_u64(), map_size: cfg.map_size, cfg: cfg }
+    let sid = rc.to_u64()
+    let near: Option<Texture> = if cfg.cascades == 2u64 {
+        let nrc = GpuMetal.gpu3d_shadow_near_tex(ctx.handle, sid)
+        if nrc < 0i64 {
+            fail map_error(nrc)
+        }
+        .Some(Texture {
+            id: nrc.to_u64(),
+            w: cfg.map_size,
+            h: cfg.map_size,
+            srgb: false,
+            mip_levels: 1u64,
+            mip_mode: .None,
+            format: .Rgba8,
+            block_bytes: 4u64,
+            level_bytes: cfg.map_size * cfg.map_size * 4u64,
+        })
+    } else {
+        .None
+    }
+    ShadowMap { id: sid, map_size: cfg.map_size, cfg: cfg, near: near }
 }
 
 /// Begins the shadow depth pass: creates a command buffer and opens a

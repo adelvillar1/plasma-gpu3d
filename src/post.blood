@@ -73,6 +73,39 @@ pub fn Look.wave12() -> Look {
     Look { contrast: 1.12, saturation: 1.06, split_tone: 1.0, vignette: 0.0, shoulder: 0.96 }
 }
 
+/// Tone-mapping curve used by the composite (v0.32.0).
+@derive(Copy, Eq, Show)
+pub enum ToneCurve {
+    /// Exact three-r160 `ACESFilmicToneMapping` (default, byte-identical to
+    /// v0.31 output).
+    AcesR160
+    /// AgX-style base s-curve: log2 around middle grey 0.18 through a
+    /// `0.5 + 0.5·tanh(0.55·log2(x/0.18))` sigmoid, scaled to a 0.98 display
+    /// ceiling (never reaches 255 DN on a finite input) and converted back to
+    /// linear display before the `Look` grade. Monotone; a minimal fit, not the
+    /// full AgX pipeline (KI-108).
+    Agx
+}
+
+/// Display-space tone adjustments applied after the tone curve and before the
+/// `Look` grade (v0.32.0; `ToneLook.identity()` = byte-identical).
+@derive(Copy)
+pub struct ToneLook {
+    /// Shadow lift in display units: `srgb += toe_lift * (1 - luma)²`
+    /// (`0..=0.25`, default 0).
+    pub toe_lift: f32
+    /// Highlight desaturation: blend toward luma by
+    /// `highlight_desat * smoothstep(0.5, 1, luma)` (`0..=1`, default 0).
+    pub highlight_desat: f32
+    /// Saturation around display luma (1.0 = off).
+    pub saturation: f32
+}
+
+/// Identity tone look: toe_lift 0, highlight_desat 0, saturation 1.
+pub fn ToneLook.identity() -> ToneLook {
+    ToneLook { toe_lift: 0.0, highlight_desat: 0.0, saturation: 1.0 }
+}
+
 /// Settings for `PostChain.process` (v0.7.0).
 ///
 /// `PostSettings.new()`, `PostSettings.default()` and
@@ -101,6 +134,11 @@ pub struct PostSettings {
     /// Optional post-ACES display grade (v0.15.0). `.None` = exact v0.14
     /// three-r160 parity output.
     pub look: Option<Look>
+    /// Tone-mapping curve (v0.32.0; default `.AcesR160` = byte-identical).
+    pub tone_curve: ToneCurve
+    /// Optional display-space tone adjustments after the curve (v0.32.0;
+    /// default `.None` = identity).
+    pub tone_look: Option<ToneLook>
 }
 
 /// Web-parity post settings: exposure 1.0, bloom on (strength 0.55, radius 0.8,
@@ -113,7 +151,9 @@ pub fn PostSettings.new() -> PostSettings {
         bloom_radius: POST_DEFAULT_BLOOM_RADIUS,
         bloom_threshold: POST_DEFAULT_BLOOM_THRESHOLD,
         alpha_mode: .SceneAlpha,
-        look: .None
+        look: .None,
+        tone_curve: .AcesR160,
+        tone_look: .None
     }
 }
 
@@ -125,6 +165,33 @@ pub fn PostSettings.default() -> PostSettings {
 /// Same web-parity defaults as `PostSettings.new()` (explicit alias).
 pub fn PostSettings.web_defaults() -> PostSettings {
     PostSettings.new()
+}
+
+/// Packed tone parameters for the bridge (v0.32.0): [curve (0 ACES, 1 AgX),
+/// look_on, toe_lift, highlight_desat, saturation, 0, 0, 0].
+priv fn tone_params(settings: PostSettings) -> Vec<f32> {
+    let curve: f32 = match settings.tone_curve {
+        .AcesR160 => 0.0
+        .Agx => 1.0
+    }
+    let on: f32 = match settings.tone_look {
+        .Some(_) => 1.0
+        .None => 0.0
+    }
+    let lk = match settings.tone_look {
+        .Some(l) => l
+        .None => ToneLook.identity()
+    }
+    let v = Vec.with_capacity<f32>(8u64)
+    v.push(curve)
+    v.push(on)
+    v.push(lk.toe_lift)
+    v.push(lk.highlight_desat)
+    v.push(lk.saturation)
+    v.push(0.0)
+    v.push(0.0)
+    v.push(0.0)
+    v
 }
 
 /// A context-owned post-processor (v0.7.0): owns the bloom pyramid textures and
@@ -205,6 +272,7 @@ pub fn PostChain.process(
         .Some(l) => l
         .None => Look.identity()
     }
+    let tone = tone_params(settings)
     let rc = GpuMetal.gpu3d_post_process(
         hdr.ctx.handle,
         chain.id,
@@ -222,6 +290,7 @@ pub fn PostChain.process(
         lk.split_tone,
         lk.vignette,
         lk.shoulder,
+        tone.view_of(),
     )
     if rc < 0i64 {
         fail map_error(rc)
@@ -260,6 +329,7 @@ pub fn PostChain.process_ssr(
         .Some(l) => l
         .None => Look.identity()
     }
+    let tone = tone_params(settings)
     let rc = GpuMetal.gpu3d_post_process_ssr(
         hdr.ctx.handle,
         chain.id,
@@ -278,6 +348,7 @@ pub fn PostChain.process_ssr(
         lk.vignette,
         lk.shoulder,
         ssr.id,
+        tone.view_of(),
     )
     if rc < 0i64 {
         fail map_error(rc)
@@ -602,6 +673,7 @@ pub fn PostChain.process_taa(
     params.push(0.0)
     params.push(0.0)
     params.push(0.0)
+    let tone = tone_params(settings)
     let rc = GpuMetal.gpu3d_post_process_taa(
         hdr.ctx.handle,
         chain.id,
@@ -609,6 +681,7 @@ pub fn PostChain.process_taa(
         vel.id,
         out.id,
         params,
+        tone.view_of(),
     )
     if rc < 0i64 {
         fail map_error(rc)
