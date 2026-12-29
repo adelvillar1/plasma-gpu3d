@@ -19,7 +19,11 @@ post-ACES `PostSettings.look` grade (`Look`), `CustomShader` texture bindings
 `PassTimings` stage-boundary timestamps, irradiance probe atlas (`ProbeAtlas`,
 texture slot 10, 192-float uniform tail), sky-sampled `Aerial`, `RtScene`
 multi-geometry BLAS capability in a separate RT MSL library,
-`MeshOpts.alpha_from_orm` discard), instanced
+`MeshOpts.alpha_from_orm` discard; v0.17.0: `MeshOpts.depth_write` + cached
+LessEqual/no-write depth state, `MeshOpts.pane_sheen` (Fresnel env reflection
+x ORM-alpha pane mask, params in `mat_params8.zw`, 0.80 headroom guard), point
+sprite size clamp + non-finite sanitiser (KI-71), `ShadowConfig` extent
+helpers 280 -> 560 m), instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -29,7 +33,7 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.16.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.17.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
@@ -168,6 +172,60 @@ default off/unused):
   192 (tail zero unless probes bound); FFI `gpu3d_draw_mesh`/`_inst` and
   `gpu3d_draw_mesh_depth` unchanged (u_n now 192); new `gpu3d_batch_*`,
   `gpu3d_ctx_set_probes`/`_probes_info`, `gpu3d_tex_new_f16`, `gpu3d_rt_*`.
+
+v0.17.0 adds the **Wave 14 Phase 1a engine surface**; every default path is
+byte-identical to v0.16.0 (all 140 prior tests unchanged and all pinned hashes
+pass; every new field defaults to the v0.16 behaviour, and the new uniform
+lanes are 0 unless the feature is on):
+- **`MeshOpts.depth_write: bool`** (default `true`; draw `flags` bit **128** =
+  no depth write). With `depth_test = true` and `depth_write = false` fragments
+  test `less_equal` against the current depth buffer but do **not** write
+  depth — the overlay/transparent-mesh case (a sky line ribbon drawn before
+  the ground pass must not occlude farther terrain: the Wave 14 KI-37 seam).
+  Backed by a cached `MTLDepthStencilState` (`LessEqual`, write off) in the
+  bridge; ignored when `depth_test = false` and by the depth-only shadow/AO
+  passes. Both `draw_mesh` and `draw_mesh_instanced` pass the bit.
+- **`MeshOpts.pane_sheen: bool`** (default `false`; extra-flag bit **16384**)
+  + `pane_sheen_strength: f32` (`[0, 4]`, default `0.0`, recommended `0.8`) +
+  `pane_sheen_power: f32` (`[0.5, 32]`, default `5.0`), packed into the spare
+  `mat_params8.zw` lanes (floats 166/167; block stays **192 floats**, lanes 0
+  when off). When on and an ORM map is bound, the main lit-mesh fragment adds
+  `env(R) * pow(1 - N·V, power) * strength * pm` where the pane mask is
+  `pm = 1 - smoothstep(0.34, 0.66, orm.a)` (pane where `orm.a < 0.5`) and the
+  environment is the bound face-set (else analytic gradient); a max-channel
+  headroom guard at **0.80** bounds the addition (never darkens the base).
+  No geometry, no refraction, no extra draw call; not shadowed/AO-scaled.
+- **Point sprite size clamp + non-finite sanitiser (KI-71):**
+  `g3d_points_vs` sets a non-finite resolved `size_px` (NaN/±Inf) to 0 and
+  clamps the result to `[0, POINT_SIZE_MAX_PX]` (2048 px) **after** the
+  `size_scale` and optional `ref_dist / clip_w` attenuation. Combined with the
+  documented immediate `PointCloud.release` contract (keep handles alive until
+  the last referencing command buffer completed; no library-side deferred
+  release yet) this closes the Wave 14 night-flash defect.
+- **Shadow extent helpers (pure):** `SHADOW_HALF_EXTENT_M` 280,
+  `SHADOW_HALF_EXTENT_LOW_M` 560, `SHADOW_EXTENT_HIGH_SUN_DEG` 15,
+  `SHADOW_EXTENT_LOW_SUN_DEG` 8, `shadow_half_extent_for(sun_alt_deg)`
+  (280 m at >= 15 deg, linear to 560 m at <= 8 deg, NaN -> 280) and
+  `shadow_config_extent(sun_dir, half_extent_m, light_dist_m, near_m, far_m)`
+  (ortho light view-proj around the origin; `ShadowConfig.new` metadata
+  defaults). Defaults unchanged (280 m) — callers opt in.
+- **Closure KIs recorded:** RT reflections v2 NO-GO (0R2: depth-EQUAL is a
+  no-op on 4x MSAA depth -> a 1x depth target would be needed; ideal 3.7/2.3 ms;
+  Sobel 1.06x; vision 3 strict vs SSR 2) — `RtScene` stays identity-only, no
+  `rt_reflect`/`RtPass`; velocity TAA NO-GO (0AA2: mullion sharpness 10.41 vs
+  11.5, reference diff 6.82 DB vs 1.5, cost +1.67 ms 1x / +3.29 ms 2x) — no
+  MRT/velocity in v0.17; cloud deck v0.2 stays app/weather side.
+- **Tests**: 4 new tests in `tests/wave14_tests.blood` (**144 total**);
+  `wave14 pure` (flags 128/16384, `mat_params8.zw`, validation, shadow extent
+  helpers), `wave14 depth_write` (mesh + instanced), `wave14 pane_sheen`
+  (angle response, wall mask zero, 0.80 guard, BadInput), `wave14 points`
+  (2048 px clamp, NaN/Inf draw nothing).
+- **Known issues**: KI-71..KI-76 in [docs/known-issues.md](docs/known-issues.md).
+- **Migration (struct literals):** `MeshOpts` +5 fields (`depth_write`,
+  `pane_sheen`, `pane_sheen_strength`, `pane_sheen_power`) — struct-literal
+  consumers must add them (`MeshOpts.default()` updated). No FFI signature
+  change (draw flags gain bit 128; extra-flags gain bit 16384); uniform stays
+  192 floats.
 
 v0.14.0 adds the **Wave 11 engine surface**, with every default path
 byte-identical to v0.13.1 (all pinned v0.11/v0.12/v0.13 hashes unchanged; the
@@ -738,7 +796,7 @@ objects.
 | --- | --- |
 | `GpuContext.point_cloud(ctx, positions: [f32], colors: [f32], sizes: [f32], alphas: [f32]) -> PointCloud fails { GpuError }` | Upload `n` points: `positions` = `3n` `(x,y,z)`, `colors` = `4n` linear `(r,g,b,a)` straight alpha, `sizes` = `n` pixel diameters, `alphas` = `n`. **Composited per-point alpha is `colors[3]`**; `alphas` is a length-validated companion only (values ignored; never multiplied into `colors[3]`). |
 | `GpuContext.point_cloud_uniform(ctx, positions: [f32], colors: [f32], size: f32, alpha: f32) -> PointCloud fails { GpuError }` | Same with shared size/alpha; `colors` = `3n` linear RGB. |
-| `PointCloud.release(cloud, ctx) fails { GpuError }` | Free the point buffer. |
+| `PointCloud.release(cloud, ctx) fails { GpuError }` | Free the point buffer **immediately** (v0.17.0 contract): the handle leaves the context registry at once and does not defer to the GPU. Keep the handle alive until the last command buffer referencing it has completed (`end_frame`/`ShadowMap.end` return after waiting; with an open `FrameBatch`, only after `batch_end`) — releasing mid-frame/mid-batch can let a queued draw read a freed/recycled buffer (Wave 14 night-flash root cause; the size clamp is the other half, KI-71). No library-side deferred release yet. |
 | `GpuContext.mesh(ctx, positions: [f32], normals: [f32], uvs: [f32], indices: [u32]) -> Mesh fails { GpuError }` | Upload an indexed triangle mesh: `positions`/`normals` `3n`, `uvs` `2n`, `indices` non-empty multiple of 3, all `< n`. |
 | `Mesh.release(mesh, ctx) fails { GpuError }` | Free vertex + index buffers. |
 | `GpuContext.texture(ctx, rgba: [u8], w: u64, h: u64, srgb: bool) -> Texture fails { GpuError }` | Upload row-major RGBA8 (`w*h*4` bytes) as 2D texture. `srgb = true` → `RGBA8Unorm_sRGB` (samples decode to linear); `false` → `RGBA8Unorm` (raw). |
@@ -781,12 +839,12 @@ Draw calls encode into the frame opened by `rt.begin_frame` and require
 | Signature | Meaning |
 | --- | --- |
 | `PointOpts { additive, size_scale, fade, attenuate, ref_dist, model, cyl_spin }`, `PointOpts.default()` | Defaults: additive true, size_scale 1, fade 1, attenuate false, ref_dist 1, **model identity** (v0.9.0), **cyl_spin `.None`** (v0.9.0). `model` is the per-draw column-major `geom.Mat4` applied before view-projection (`clip = view_proj * model * float4(local, 1)`; same semantics as `MeshOpts.model`; every entry must be finite or `.BadInput`). `cyl_spin` is an optional `CylSpin` evaluated in the point vertex shader on local `(x, z)` **before** `model` (see Point motion). |
-| `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
+| `RenderTarget.draw_points(rt, cloud, cam, opts: PointOpts) fails { GpuError }` | Instanced screen-facing quads: one quad per point, `size * size_scale` pixels wide and tall (times `ref_dist / clip_w` when `attenuate`; clamped at `clip_w = 1e-4`), centred on the projected point. **v0.17.0 (KI-71):** after scale/attenuation a non-finite `size_px` (NaN/±Inf) becomes 0 and the result is clamped to `[0, POINT_SIZE_MAX_PX]` (2048 px) in `g3d_points_vs`; size 0 draws nothing. **v0.2 round soft sprite:** quad-local radius `r = length(corner)` (`corner` in `[-1,1]^2`) drives `intensity = 1 - smoothstep(0.55, 1.0, r)` (`1.0` for `r <= 0.55`, `0` at `r = 1`); `r > 1` is discarded so quad corners are transparent. Premultiplied output `(rgb * a, a) * intensity` with `a = colors[3] * fade`. Additive: `rgb*a*intensity + dst`; non-additive: straight-alpha over with coverage `a*intensity`. No depth test/write. |
 | `Fog { colour: [f32; 3], near: f32, far: f32, pre_light: bool }` (`@derive(Copy)`), `Fog.new(colour, near, far)` (v0.4), `Fog.new_pre_light(colour, near, far)` (v0.5) | Linear aerial fog for lit meshes: factor `smoothstep(near, far, eye_dist)` where `eye_dist = length((view * model * position).xyz)`. `pre_light = false` (`Fog.new`): the shaded colour mixes toward `colour` after lighting. `pre_light = true` (`Fog.new_pre_light`, v0.5, Three.js `applyAerialFade`): the sampled albedo mixes toward `colour` **before** `tint` and lighting and emissive is scaled by `1 - factor`. `colour` is linear RGB; eye distance <= near has factor 0, >= far factor 1. |
 | `Hemi { sky: [f32; 3], ground: [f32; 3] }` (`@derive(Copy)`), `Hemi.new(sky, ground)` (v0.5) | Hemisphere ambient for lit meshes (Three.js `HemisphereLight`): the light sum gains `mix(ground, sky, n.y * 0.5 + 0.5)` from the normalized fragment normal. Both triples are linear RGB already scaled by the caller's intensity (scale by `intensity / π` to match physically-based shading). |
-| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage, normal_texture, normal_strength, roughness, specular, metallic, env_reflect, translucency, orm_texture, detail_texture, detail_scale, detail_strength, detail_world_uv, detail_normal, aerial, wind, backlight_floor, detail2_texture, detail2_scale, detail2_strength, detail_parallax, detail_parallax_steps, leaf_transmission, ssr }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×), **material v2 (v0.12.0): normal_texture `.None`, normal_strength 0, roughness 1.0, specular 0.0, metallic 0.0, env_reflect 0.0, translucency 0.0**; **material v3 (v0.13.0): orm_texture `.None`, detail_texture `.None`, detail_scale 1.0, detail_strength 0.25, detail_world_uv false, detail_normal false (v0.13.1), aerial `.None`, wind `.None`, backlight_floor 0.0**; **v0.14.0: detail2_texture `.None`, detail2_scale 1.0, detail2_strength 0.0, detail_parallax 0.0, detail_parallax_steps 8, leaf_transmission false, ssr false** (all-neutral defaults keep the v0.11/v0.12/v0.13 paths byte-identical; see the v0.13.0/v0.13.1/v0.14.0 API sections). |
+| `MeshOpts { model, albedo, emissive_map, sun_dir, sun_color, ambient, emissive, tint, fog, hemi, emissive_strength, alpha, blend_alpha, cull_back, depth_test, cast_shadow, receive_shadow, ao, alpha_test, alpha_cutoff, double_sided, alpha_to_coverage, normal_texture, normal_strength, roughness, specular, metallic, env_reflect, translucency, orm_texture, detail_texture, detail_scale, detail_strength, detail_world_uv, detail_normal, aerial, wind, backlight_floor, detail2_texture, detail2_scale, detail2_strength, detail_parallax, detail_parallax_steps, leaf_transmission, ssr, probes, alpha_from_orm, depth_write, pane_sheen, pane_sheen_strength, pane_sheen_power }`, `MeshOpts.default()` | Defaults: identity model, no textures, sun_dir `(0,1,0)`, sun_color `[1,1,1]`, ambient `[0.1,0.1,0.1]`, emissive `[0,0,0]`, tint `[1,1,1]`, fog `.None`, hemi `.None`, emissive_strength 1, alpha 1, blend_alpha false, cull_back true, depth_test true, cast_shadow **false**, receive_shadow **true** (v0.6.0; receive has no effect unless a shadow map is bound), **ao false** (v0.8.0; `true` multiplies only the ambient + hemisphere terms by the target's bound AO result, no effect unless `AoPass.compute`/`set_ao` bound one), **alpha_test false / alpha_cutoff 0.5 / double_sided false** (v0.10.0 cutout material; see the v0.10.0 section), **alpha_to_coverage false** (v0.11.0 A2C; see the v0.11.0 section — active only on 4× MSAA targets, degrades to cutoff at 1×), **material v2 (v0.12.0): normal_texture `.None`, normal_strength 0, roughness 1.0, specular 0.0, metallic 0.0, env_reflect 0.0, translucency 0.0**; **material v3 (v0.13.0): orm_texture `.None`, detail_texture `.None`, detail_scale 1.0, detail_strength 0.25, detail_world_uv false, detail_normal false (v0.13.1), aerial `.None`, wind `.None`, backlight_floor 0.0**; **v0.14.0: detail2_texture `.None`, detail2_scale 1.0, detail2_strength 0.0, detail_parallax 0.0, detail_parallax_steps 8, leaf_transmission false, ssr false**; **v0.16.0: probes false, alpha_from_orm false**; **v0.17.0: depth_write true, pane_sheen false, pane_sheen_strength 0.0, pane_sheen_power 5.0** (all-neutral defaults keep the v0.11..v0.16 paths byte-identical; see the v0.13.0/v0.13.1/v0.14.0/v0.16.0/v0.17.0 API sections). |
 | `alpha_cutoff_valid(cutoff: f32) -> bool` (v0.10.0, pure) | True when `cutoff` is finite and in `[0, 1]` (NaN/±Inf/out-of-range false). `draw_mesh`, `ShadowMap.draw_mesh` and `draw_mesh_depth` fail `.BadInput` for an invalid `alpha_cutoff` before any GPU work. |
-| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. **v0.10.0:** when `alpha_test` is true the fragment is discarded if sampled texture alpha `< alpha_cutoff` (raw straight alpha; before lighting); when `double_sided` is true back-face culling is disabled and back-facing fragments negate the shading normal (`[[front_facing]]`). `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces unless `double_sided`; `depth_test` = `less_equal` + writes. `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write (stored alpha is `albedo.a * alpha`, so an alpha-0 texel with `alpha_test = false` writes RGB with alpha 0). |
+| `RenderTarget.draw_mesh(rt, mesh, cam, opts: MeshOpts) fails { GpuError }` | Indexed lit triangles: `light = ambient + sun_color * max(dot(N, sun_dir), 0) * shadow_vis` (v0.6.0; `shadow_vis` = 3×3 PCF visibility from the target's bound shadow map when `opts.receive_shadow` is true and its uniform enabled flag is set, else 1) plus `mix(hemi.ground, hemi.sky, N.y * 0.5 + 0.5)` when `hemi` is `.Some`; `result = albedo.rgb * tint * light + emissive + emissive_map.rgb * emissive_strength`. With `fog` `.Some`: `Fog.pre_light = false` mixes the result toward `fog.colour` after lighting (v0.4); `pre_light = true` mixes `albedo.rgb` toward `fog.colour` before `tint`/lighting and scales emissive by `1 - factor` (v0.5). Alpha `albedo.a * alpha`. **v0.10.0:** when `alpha_test` is true the fragment is discarded if sampled texture alpha `< alpha_cutoff` (raw straight alpha; before lighting); when `double_sided` is true back-face culling is disabled and back-facing fragments negate the shading normal (`[[front_facing]]`). `albedo` `.None` binds 1×1 white; `emissive_map` `.None` adds nothing. Normals via `geom.Mat4.normal_matrix(model)` (singular model → `.BadInput`). `cull_back` drops clockwise (back) faces unless `double_sided`; `depth_test` = `less_equal` + writes unless `depth_write = false` (v0.17.0: tests `less_equal` without writing depth; draw flags bit 128; ignored when `depth_test = false` and by shadow/AO depth passes). `blend_alpha` = straight-alpha over (premultiplied result in the target); otherwise opaque write (stored alpha is `albedo.a * alpha`, so an alpha-0 texel with `alpha_test = false` writes RGB with alpha 0). |
 | `QuadBlend { Normal, Screen }` | `Normal`: straight-alpha over. `Screen`: `src*(1-dst) + dst` (RGB factors source `oneMinusDestinationColor`, destination `one`). |
 | `QuadOpts { alpha, blend, clip: Option<geom.Rect>, uv: UvRect }`, `QuadOpts.default()` | Defaults: alpha 1, `Normal`, no clip, `UvRect.full()` (whole texture). `UvRect { u0, v0, u1, v1 }` (`@derive(Copy)`, `UvRect.full()`) restricts sampling to a texture sub-rectangle: local quad `(u,v)` in `[0,1]^2` maps to `(u0 + u*(u1-u0), v0 + v*(v1-v0))`. |
 | `RenderTarget.draw_textured_quad(rt, tex, transform: QuadTransform, opts: QuadOpts) fails { GpuError }` | One textured quad in viewport pixels (top-left origin, y down): unit `(u,v)` → pixel `(a*u + b*v + tx, c*u + d*v + ty)`; texture UV `(0,0)` is the top-left texel; `opts.uv` samples a sub-rectangle; linear filtering, clamp-to-edge. `clip` is an integer scissor rect (outward-rounded, clamped to the target). No depth test/write. `Normal` α=1: straight-alpha over; `Screen` (v0.3): source premultiplied `rgb*texture_alpha*alpha` then `src*(1-dst)+dst`, alpha `a + dst.a*(1-a)` (canvas/WebGL screen over transparent). |
@@ -1047,6 +1105,8 @@ rt.end_frame()?
 | Signature | Meaning |
 | --- | --- |
 | `ShadowConfig { light_view_proj: geom.Mat4, map_size: u64, bias: f32, normal_bias: f32, slope_bias: f32, pcf: Pcf, cutout_lod_max: f32 }` (`@derive(Copy)`), `ShadowConfig.new(light_view_proj)`, `Pcf { Normal, Wide }` (v0.7.0) | Orthographic directional-light settings. `light_view_proj` maps world → light clip (Metal: NDC x/y `[-1,1]`, depth 0 near → 1 far). `map_size` texels per side (`SHADOW_MAP_MIN` 16 .. `SHADOW_MAP_MAX` 4096; default `SHADOW_MAP_DEFAULT` 2048). `bias` is a signed depth-compare bias in light-space depth units added to the receiver (`negative` pulls toward the light; same sign as Three.js `shadow.bias`). `normal_bias` is a world-space offset along the receiver's shading normal before projection. `slope_bias` (default 0) adds `-slope_bias * slope`, `slope = sqrt(1 - ndl²) / max(ndl, 0.05)`, to the comparison bias: grazing receivers (small ndl) pull much further toward the light so the 3×3 nearest-texel taps cannot self-shadow a flat surface (acne), while flat sun-facing receivers add almost nothing (no peter-panning). Typical `0.0003..0.0005` for a 2048² map spanning ±450 m. `pcf` selects the filter kernel: `.Normal` (default, v0.6 3×3 axis-aligned, 9 taps / 10 levels, bit-identical output) or `.Wide` (v0.7 5×5 rotated-tap grid at 45° with 1/√2 per-axis spacing, 25 taps / 26 levels, up to 2√2 texels from centre — wider softer penumbra, same comparison/bias logic; written to mesh uniform `params.w`). **v0.14.0:** `cutout_lod_max` (default `-1.0` = off, shipped sampler) clamps the shadow-pass cutout albedo sampler to mip level `cutout_lod_max` when `>= 0` (validated finite and `<= 8`, else `.BadInput`; recommended `1.0` for crown dapple). **v0.15.0:** `softness` (default `1.0`, valid `0.25..=4.0`, else `.BadInput`) scales the `Pcf.Wide` tap offsets in texels (stored in the `params.w` lane, 168-float uniform unchanged). `new` defaults: 2048, bias 0, normal_bias 0, slope_bias 0, `pcf = .Normal`, `cutout_lod_max = -1.0`, `softness = 1.0`. |
+| `SHADOW_HALF_EXTENT_M = 280.0`, `SHADOW_HALF_EXTENT_LOW_M = 560.0`, `SHADOW_EXTENT_HIGH_SUN_DEG = 15.0`, `SHADOW_EXTENT_LOW_SUN_DEG = 8.0`, `shadow_half_extent_for(sun_alt_deg: f64) -> f64` (v0.17.0, pure) | Elevation-scaled orthographic half-extent in metres: 280 m at sun altitude `>= 15°`, linear down to 560 m at `<= 8°`, clamped outside (NaN -> 280). Defaults stay 280 m — feed the result to `shadow_config_extent`. At 4096² over ±560 m the texel density halves (7.3 -> 3.7 px/m). |
+| `shadow_config_extent(sun_dir: geom.Vec3, half_extent_m: f64, light_dist_m: f64, near_m: f32, far_m: f32) -> ShadowConfig` (v0.17.0, pure) | Orthographic light box spanning `±half_extent_m` around the origin: light eye at `sun_dir * light_dist_m` (toward-sun direction; non-unit normalised, zero/NaN -> `(0,1,0)`), ortho depth `near_m..=far_m`. Non-finite/non-positive `half_extent_m` -> 280 m, `light_dist_m` -> 1000 m. Returns `ShadowConfig.new(...)` metadata defaults (2048 map, zero biases, `.Normal`, `cutout_lod_max -1`, `softness 1.0`); mutate fields to match the rig. |
 | `ortho_projection(half_w: f32, half_h: f32, near: f32, far: f32) -> geom.Mat4` | Pure Metal-convention orthographic projection: view-space x/y in `±half` → NDC `[-1,1]`, view depth `near → 0`, `far → 1`, `w = 1`. Use `Mat4.mul(ortho_projection(...), Mat4.look_at(light_eye, target, up))` for `ShadowConfig.light_view_proj`. |
 | `GpuContext.shadow_map(ctx, cfg: ShadowConfig) -> ShadowMap fails { GpuError }` | Allocates a square `Depth32Float` shadow texture (`RenderTarget | ShaderRead`, private). `.BadInput` for a size outside 16..=4096. |
 | `ShadowMap { map_size: u64, cfg: ShadowConfig }` (`@derive(Copy)`) | Context-owned shadow-map handle. |
@@ -1252,6 +1312,50 @@ sh.release(ctx)?;
 | FFI (C bridge) changes (v0.13.0; v0.14.0 changes in the table above) | `gpu3d_draw_mesh(ch, tid, mid, albedo_id, emissive_id, normal_id, orm_id, detail_id, u, u_n, flags, alpha_cutoff)` and `gpu3d_draw_mesh_inst(..., inst_id, albedo_id, emissive_id, normal_id, orm_id, detail_id, u, u_n, flags, alpha_cutoff)` gained the two texture ids; `gpu3d_draw_mesh_depth` / `_inst` gained `const float *wind, size_t wind_n` (8 floats: amp, freq, height, time, dir.x, dir.y, 0, 0) and `G3DDepthU` is now 160 bytes (model 16 + view_proj 16 + wind 8 floats); `gpu3d_ao_compute` gained `uint64_t full_res` before `strength`; new `gpu3d_ctx_set_env_faces(ch, sharp_id, rough_id, face_px)`, `gpu3d_ctx_env_faces_info(ch, out4)`, `gpu3d_ctx_set_time(ch, t)`, `gpu3d_ctx_time(ch) -> f64`. Shadow depth draws use the same 160-float block (640 bytes) and `u_n >= 160`. |
 | Consumer-visible (KI-51) | `MeshOpts` +8 fields (struct literals must add them), `Ao` +`full_res` (struct literals must add it), `MESH_UNIFORM_FLOATS` 152 → 160, `mesh_uniform_floats` +`time_s`, new public types/functions above (plus `bench_v13`). Defaults are byte-identical to v0.12.0 (all existing pinned hashes unchanged; tail and reclaimed lanes are 0). |
 | Consumer-visible (KI-53, v0.13.1) | `MeshOpts` +1 field `detail_normal: bool` (struct literals must add it; `MeshOpts.default()` updated with `false`); `extra_flags` bit 5 (32) now means detail-normal mode. No uniform size, FFI, function-signature or type changes; defaults byte-identical to v0.13.0 (all pinned hashes unchanged). |
+
+### v0.17.0: depth_write, pane_sheen, point size clamp, shadow extent helpers (`src/draw.blood`, `src/pack.blood`, `src/shadow.blood`, `src/buffers.blood`, `src/gpu3d_metal.m`, `tests/wave14_tests.blood`)
+
+**v0.17.0 API**
+
+| Signature | Meaning |
+| --- | --- |
+| `MeshOpts.depth_write: bool` (default `true`) | Depth write for a depth-tested draw. With `depth_test = true` and `depth_write = false` fragments test `less_equal` against the current depth but do not write it (cached `MTLDepthStencilState` in the bridge: `LessEqual`, `depthWriteEnabled = NO`). Draw `flags` bit **128** = no write (sent by `draw_mesh` and `draw_mesh_instanced`; add-on bits 1 cull, 2 depth_test, 4 blend_alpha, 8 ao, 16 alpha_test, 32 double_sided, 64 a2c). Ignored when `depth_test = false` (already `Always`/no-write) and by the depth-only shadow/AO passes. Default `true` is byte-identical to v0.16.0. |
+| `MeshOpts.pane_sheen: bool` (default `false`) | Extra-flag bit **16384** (`mat_params5.w` / uniform lane 155). Enables the pane-sheen block in `g3d_mesh_fs` (only when an ORM map is bound): `pa = orm.a`, `pm = 1 - smoothstep(0.34, 0.66, pa)` (pane where `orm.a < 0.5`), `V = normalize(cam - wpos)`, `R = reflect(-V, n)`, env = face-set sample (`env_faces`, roughness = material roughness) when bound else `g3d_env_gradient(R)`, `F = pow(1 - clamp(N·V), max(power, 1))`, term `= env * F * strength * pm`; max-channel headroom guard: if `max(outc) + max(term) > 0.80` scale the term by `(0.80 - max(outc)) / max(term)` clamped to `[0, 1]` (bounds the addition, never darkens the base). Added before fog/aerial. No geometry, refraction, blur, parallax, shadow or AO scaling; `mat2` branch is forced so the sheen takes the material-v2 arithmetic path. Note the mask is ORM alpha (facade keeps the pane mask there; the opening mask lives in a separate texture, facade v0.9). |
+| `MeshOpts.pane_sheen_strength: f32`, `MeshOpts.pane_sheen_power: f32` | Strength in `[0, 4]` (default `0.0`, recommended `0.8`), Fresnel exponent in `[0.5, 32]` (default `5.0`). Packed into the previously-zero `mat_params8.zw` lanes (uniform floats 166/167) only when `pane_sheen` is `true`; both lanes are 0 when off, so the default uniform is byte-identical to v0.16.0. Validated finite in `mat_params_valid` (`.BadInput` on the lit-mesh paths). At 0.8 / 5: 0° ~0 DN, 45° ~1 DN, 70° ~19 DN, 85° grazing ~77 DN on the 12 m probe wall; ORM alpha 255 changes nothing; strength 1.6 on a near-clipped bright pane stays < 235 DN. |
+| `POINT_SIZE_MAX_PX: f32 = 2048.0` (const, `src/pack.blood`) | Cap mirrored by `g3d_points_vs`: `size_px = size * size_scale` (then `* ref_dist / max(clip.w, 1e-4)` when `attenuate`); a non-finite value (`!(size_px > -1e30 && size_px < 1e30)`, i.e. NaN/±Inf) becomes 0, then `size_px = clamp(size_px, 0.0, 2048.0)` (negatives also 0). Applied before the corner offset; defaults/ordinary sizes are unchanged. KI-71. |
+| `PointCloud.release` immediate contract | See Lifetime rule 5a: release removes the handle at once; callers keep handles alive until the last referencing command buffer completed (after `batch_end` inside a `FrameBatch`). No library-side deferred release yet (future KI note). |
+| `SHADOW_HALF_EXTENT_M = 280.0`, `SHADOW_HALF_EXTENT_LOW_M = 560.0`, `SHADOW_EXTENT_HIGH_SUN_DEG = 15.0`, `SHADOW_EXTENT_LOW_SUN_DEG = 8.0`, `shadow_half_extent_for(sun_alt_deg: f64) -> f64` | `w = clamp((15 - alt) / 7, 0, 1)`, result `280 + 280 * w`; NaN altitude -> 280. Pure; library defaults unchanged. |
+| `shadow_config_extent(sun_dir: geom.Vec3, half_extent_m: f64, light_dist_m: f64, near_m: f32, far_m: f32) -> ShadowConfig` | Builds `look_at(sun_dir_norm * light_dist_m, origin, up)` (`up = (0,0,-1)` when `|sun_dir.y| > 0.99` else `(0,1,0)`) × `ortho_projection(half, half, near_m, far_m)` and wraps it in `ShadowConfig.new(...)`. Non-unit sun dirs normalise; zero/NaN dir -> `(0,1,0)`; non-finite/non-positive `half_extent_m` -> `SHADOW_HALF_EXTENT_M`; `light_dist_m` -> 1000. Metadata stays `ShadowConfig.new` defaults — set `map_size`/`pcf`/`bias`/`cutout_lod_max`/`softness` on the returned value. |
+
+**Uniform / flag map (v0.17.0)**
+
+- Mesh uniform block stays **192 floats / 768 B**. `mat_params8` (floats
+  164..168) = `(flutter_amp, flutter_freq, pane_sheen_strength,
+  pane_sheen_power)`; `.zw` were spare zeros in v0.14–v0.16 and stay 0 unless
+  `pane_sheen` is on. No slot/sampler changes (texture 0..10, sampler 0..8).
+- `extra_flags` (lane 155) bits: 1 ORM, 2 detail, 4 detail world-UV, 8 aerial,
+  16 ao_sun, 32 detail_normal, 64 ssr, 128 leaf_transmission, 256 detail2,
+  512 SSR ReplaceEnv (context-staged), **1024 probes**, **4096 alpha_from_orm**,
+  **8192 aerial sky_sample**, **16384 pane_sheen**.
+- Draw-call `flags` argument bits (separate from `extra_flags`): 1 `cull_back`,
+  2 `depth_test`, 4 `blend_alpha`, 8 `ao`, 16 `alpha_test`, 32 `double_sided`,
+  64 `alpha_to_coverage`, **128 `!depth_write`** (v0.17.0). Shadow/AO depth
+  passes use their own flags (cull/alpha_test/double_sided only).
+- MeshOpts: see the Drawing table and v0.17.0 header; `depth_write` defaults
+  `true`, `pane_sheen` `false`, `pane_sheen_strength` `0.0`, `pane_sheen_power`
+  `5.0`.
+
+**Tests / bench v0.17.0**
+
+- `tests/wave14_tests.blood` (4 tests, 144 total): pure flags/layout/validation
+  + shadow extent helper geometry; depth_write mesh + instanced occlusion;
+  pane_sheen angle response / wall mask / 0.80 guard / BadInput; point clamp +
+  non-finite sanitiser.
+- No new bench scene: all features are default-off/byte-identical and the
+  spike measurements were made on a loaded host (0K depth_write state no cost /
+  defaults byte-identical; 0G pane_sheen +~0.1 ms loaded at 1280x880, 0 extra
+  tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
+  [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
 ### v0.16.0: FrameBatch + PassTimings, ProbeAtlas, Aerial.sky_sample, RtScene, alpha_from_orm (`src/batch.blood`, `src/probes.blood`, `src/rt.blood`, `src/draw.blood`, `src/pack.blood`, `src/buffers.blood`, `src/ui_bridge.blood`, `src/env_faces.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v16.blood`)
 
@@ -1751,6 +1855,16 @@ What this means for consumers:
    slices into Metal buffers (`MTLStorageModeShared`); the Blood Vec can be
    dropped/reused immediately. Textures are never mutated after upload; to
    change a texture, upload a new one (no mipmaps in v0.2).
+5a. **Release is immediate (v0.17.0 contract).** `PointCloud.release` (and the
+   other `*.release` methods) remove the handle from the context registry at
+   once — they do not wait for the GPU and do not defer while a frame or
+   `FrameBatch` is open. Callers must keep a handle alive until the last
+   command buffer that references it has completed: after `end_frame` /
+   `ShadowMap.end` returns (they wait), or only after `batch_end` with an open
+   batch. Releasing/re-uploading mid-batch can make a queued draw read a freed
+   or recycled buffer (the Wave 14 night-flash root cause — now also bounded by
+   the point-sprite size clamp in `g3d_points_vs`, KI-71). A library-side
+   deferred release is a recorded future KI, not shipped.
 6. **External presentation retains.** `present_to_window` hands the target's
    `MTLTexture` pointer to pkg/ui, which retains it only while bound (rebind or
    `Window.clear_external` releases pkg/ui's reference). gpu3d keeps its own
@@ -2086,6 +2200,26 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   (`mat_params8.zw` spare); `MeshOpts` +7, `Wind` +2 and `ShadowConfig` +1
   required struct-literal fields; `gpu3d_draw_mesh`/`_inst` +`detail2`,
   `gpu3d_shadow_new` +`cutout_lod_max`.
+- **v0.17.0 limits (KI-71..KI-76):** `MeshOpts.depth_write = false` only
+  switches the **lit-mesh** depth state to `LessEqual` + no write — there is
+  still **no `MTLCompareFunctionEqual`** state, so front-most gating over a 4x
+  MSAA depth buffer is a no-op (0R2: RT reflections v2 NO-GO; needs a 1x depth
+  target in a future wave). Shadow/AO depth passes and the point/quad/custom
+  pipelines ignore `depth_write`. **`pane_sheen`** keys off ORM alpha `< 0.5`
+  (facade pane mask; ORM alpha 255 changes nothing), adds only the env
+  reflection (`set_env` analytic gradient or face-set) with no refraction,
+  thickness, blur, parallax or shadow/AO attenuation, and its 0.80 max-channel
+  guard only bounds the *addition* (it never darkens an already-bright base);
+  at golden hour a tower that already has hot pixels gains more inside that
+  band (0G measured +~2.4k hot px at strength 0.8 inside an existing 3,750-px
+  band, peak unchanged) — gate low-sun sheen app-side if that matters.
+  **Point sprites** clamp the resolved diameter to 2048 px and turn NaN/Inf
+  sizes into 0 (negative sizes clamp to 0); point colours/alpha/positions are
+  not sanitised. **Shadow extent** is a pure helper only — the library default
+  stays ±280 m and no cascade/second map is added; the app owns the altitude
+  rule and the `SKY_SHADOW_EXTENT` escape. **No TAA/MRT/velocity** buffers exist
+  (0AA2 NO-GO; `RtScene` remains a capability with no render pass). Cloud deck
+  v0.2 stays app/weather side. Full closure evidence: KI-72..KI-76.
 - No BGRA upload (use `draw_textured_quad` presentation through the bridge for
   UI composition; `readback_rgba8` is RGBA).
 - No cross-machine golden bit-exactness guarantee: same device + same input is
@@ -2144,13 +2278,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 140 tests: 140 passed (dev)
+blood test .                                                # 144 tests: 144 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-140 tests, all headless (no window except the bridge tests' headless pkg/ui
+144 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -2422,6 +2556,27 @@ window):
   unbind, double release BadHandle); `wave13 frame batch: present and env
   capture step refused inside open batch` (headless ui window: both
   `.FrameState` while open, work after abort).
+- `tests/wave14_tests.blood` (4, v0.17.0; 1 pure + 3 headless Metal):
+  `wave14 pure: depth_write default, pane_sheen bit 16384 in mat_params8.zw,
+  validation, shadow extent helpers` (`depth_write` true, `pane_sheen` false,
+  strength 0 / power 5; uniform lanes 166/167 zero off, bit 16384 + 0.8/5 when
+  on, combined 29704 with bits 8/1024/4096/8192; `mat_params_valid` ranges
+  0..4 / 0.5..32 + NaN/Inf rejection; `shadow_half_extent_for` 280 at >= 15°,
+  560 at <= 8°, linear 11.5° = 420, NaN -> 280, monotone sweep; `shadow_config_extent`
+  origin NDC depth, ±half NDC edge, 560 m box holds 400 m offsets in a tilted
+  sun, helper 8° value keeps 546 m inside / 570 m outside, zero sun / negative
+  half fallbacks); `wave14 depth_write: no-write overlay leaves later farther
+  geometry visible (mesh + instanced)` (near red `depth_write=false` then far
+  blue -> blue; default -> red; instanced path -> blue);
+  `wave14 pane_sheen: Fresnel env sheen masked by ORM alpha, 0.80 guard,
+  defaults off` (angle response 0/45/70/85°: normal < 4 DN, grazing >= 12 DN,
+  monotone; ORM alpha 255 wall max diff 0; bright near-clipped pane strength
+  1.6 at 85°: zero px >= 235, max < 235; `BadInput` on strength 4.5 / power
+  0.2); `wave14 points: size clamped to 2048 px after attenuation, NaN/Inf draw
+  nothing (KI-71)` (5000 px point at a known offset on a 2048x8 target: centre
+  painted, x=1400 dark though an unclamped 5000 px sprite would cover it,
+  byte-identical to an explicit 2048 px point; NaN/±Inf zero painted pixels;
+  8 px control still paints its centre).
 - `tests/bridge_tests.blood` (2, headless pkg/ui window): bind, paint,
   invalidate, present, `golden.capture_frame` pixel comparison, `capture_png`
   file + decode, in-place mutation on the next frame, `Rgba16f` presentation
@@ -2497,7 +2652,7 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.16.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.17.0, entry "gpu3d.main",
                            deps geom/png/golden/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -2520,10 +2675,10 @@ gpu3d/
     buffers.blood          PointCloud, Mesh, Texture, InstanceBatch, MipMode, TextureOpts upload/release
     camera.blood           Orbit, Camera, orbit_camera, project, screen_ray (pure)
     pack.blood             pack_points/mesh, mesh_uniform_floats (192), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_*, ortho_projection, QuadTransform, sRGB helpers (pure)
-    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2/v3: ORM, detail, aerial, wind, backlight_floor; v0.14.0: detail2/parallax, leaf_transmission, ssr; v0.16.0: probes, alpha_from_orm), Aerial.new/new_sky, QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
+    draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2/v3: ORM, detail, aerial, wind, backlight_floor; v0.14.0: detail2/parallax, leaf_transmission, ssr; v0.16.0: probes, alpha_from_orm; v0.17.0: depth_write, pane_sheen + params), Aerial.new/new_sky, QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
     ssr.blood              Ssr, SsrPass, ssr_pass/compute/release/gpu_ms_last, SSR defaults (v0.14.0 scene-post SSR)
     env_faces.blood        EnvFaceSet, EnvAtlas, env_atlas_new/add/blur/blur_face, env_faces_upload, set_env_faces/clear_env_faces/env_faces_enabled/info, EnvFacesInfo, env_capture_active/env_captured, capture_env_atlas/capture_env_faces, EnvCapture (deferred one-face-per-step capture), env_face_basis, ENV_FACE_PX_DEFAULT/FALLBACK (v0.13 / v0.15)
-    shadow.blood           ShadowConfig (cutout_lod_max v0.14), Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7; wind/flutter in shadow depth)
+    shadow.blood           ShadowConfig (cutout_lod_max v0.14), Pcf, ShadowMap, set_shadow (directional shadows, v0.6/v0.7; wind/flutter in shadow depth; v0.17.0 shadow_half_extent_for / shadow_config_extent helpers)
     post.blood             PostSettings, AlphaMode, PostChain.process (HDR bloom + ACES, v0.7), PostChain.process_ssr (v0.14)
     ao.blood               Ao (full_res), AoPass, ao_pass/compute/release/gpu_ms_last, set_ao, draw_mesh_depth (SSAO, v0.8; wind in AO depth)
     custom_shader.blood    CustomShader, custom_shader, draw_custom_fullscreen (v0.7)
@@ -2551,6 +2706,7 @@ gpu3d/
     wave11_tests.blood     6 v0.14.0 tests (SSR A/B + timing, detail2/parallax, foliage transmission + flutter, cutout clamp dapple, uniform layout + validation)
     wave12_tests.blood     7 v0.15.0 tests (env capture/blur, SSR upsample/ReplaceEnv, Look, CustomShader textures, uniform layout)
     wave13_tests.blood     8 v0.16.0 tests (FrameBatch/PassTimings, probes, Aerial sky, alpha_from_orm, RtScene, batch refusals)
+    wave14_tests.blood     4 v0.17.0 tests (depth_write, pane_sheen, point clamp/sanitise, shadow extent helpers)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

@@ -1,0 +1,655 @@
+/// Wave 14 verification (gpu3d v0.17.0): `MeshOpts.depth_write` (draw flags
+/// bit 128, cached LessEqual/no-write depth state), `MeshOpts.pane_sheen`
+/// (extra-flag bit 16384, params in `mat_params8.zw`, Fresnel env reflection
+/// masked by ORM alpha < 0.5 with a 0.80 headroom guard), point sprite size
+/// clamp + non-finite sanitiser (KI-71), and the `ShadowConfig` elevation
+/// extent helpers (`shadow_half_extent_for` 280 → 560 m, `shadow_config_extent`).
+/// All defaults stay byte-identical to v0.16.0.
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w14_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w14_absmax(a: f64, b: f64) -> f64 {
+    let x = std.f64.abs(a)
+    let y = std.f64.abs(b)
+    if x > y { x } else { y }
+}
+
+priv fn w14_max_diff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let x = a.rgba[i].to_u64()
+        let y = b.rgba[i].to_u64()
+        let d = if x > y { x - y } else { y - x }
+        if d > m { m = d }
+    }
+    m
+}
+
+/// Unit-size-facing quad (two triangles) in the plane z = `z`, half-size 2,
+/// UVs 0..1, normal +Z.
+priv fn w14_quad(ctx: GpuContext, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let half = 2.0f32
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w14_solid(r: f32, g: f32, b: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [r, g, b]
+    o
+}
+
+/// 12x12 m wall in the plane z = 0, normal +Z, UV 0..1 (pane-sheen probe).
+priv fn w14_wall(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let half = 6.0f32
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(0.0)
+    pos.push(half)
+    pos.push(half)
+    pos.push(0.0)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    for _ in 0..4u64 {
+        uv.push(0.0)
+        uv.push(0.0)
+    }
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w14_tex4(ctx: GpuContext, r: u8, g: u8, b: u8, a: u8, srgb: bool) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(64u64)
+    for _ in 0..16u64 {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(a)
+    }
+    ctx.texture(v.view_of(), 4u64, 4u64, srgb)?
+}
+
+/// Eye for incidence angle `theta_deg` from the wall normal (+Z) at radius `d`.
+priv fn w14_cam_angle(theta_deg: f64, d: f64) -> Camera {
+    let t = theta_deg * std.f64.PI / 180.0
+    let eye = geom.Vec3.new(std.f64.sin(t) * d, 0.0, std.f64.cos(t) * d)
+    Camera.new(eye, geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+}
+
+priv fn w14_sheen_opts(pane: bool, strength: f32, albedo: Texture, orm: Texture) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.albedo = .Some(albedo)
+    o.orm_texture = .Some(orm)
+    o.roughness = 0.08
+    o.specular = 0.90
+    o.metallic = 0.0
+    o.env_reflect = 0.0
+    o.sun_dir = geom.Vec3.new(0.30, 0.40, 0.87)
+    o.sun_color = [0.60, 0.58, 0.55]
+    o.ambient = [0.25, 0.25, 0.25]
+    o.cull_back = false
+    o.receive_shadow = false
+    o.pane_sheen = pane
+    o.pane_sheen_strength = strength
+    o.pane_sheen_power = 5.0
+    o
+}
+
+/// Mean/max per-channel |delta| over pixels whose off luma exceeds 8 DN.
+priv fn w14_stats(on: [u8], off: [u8], w: u64, h: u64) -> (f64, f64) {
+    let sum = 0.0
+    let n = 0u64
+    let mx = 0.0
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let i = (y * w + x) * 4u64
+            let lo = 0.2126 * off[i].to_f64() + 0.7152 * off[i + 1u64].to_f64() + 0.0722 * off[i + 2u64].to_f64()
+            if lo > 8.0 {
+                let d0 = std.f64.abs(on[i].to_f64() - off[i].to_f64())
+                let d1 = std.f64.abs(on[i + 1u64].to_f64() - off[i + 1u64].to_f64())
+                let d2 = std.f64.abs(on[i + 2u64].to_f64() - off[i + 2u64].to_f64())
+                let d = (d0 + d1 + d2) / 3.0
+                sum += d
+                if d > mx { mx = d }
+                n += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mean = if n > 0u64 { sum / n.to_f64() } else { 0.0 }
+    (mean, mx)
+}
+
+priv fn w14_clip_count(img: [u8], w: u64, h: u64) -> u64 {
+    let n = 0u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let i = (y * w + x) * 4u64
+            let l = 0.2126 * img[i].to_f64() + 0.7152 * img[i + 1u64].to_f64() + 0.0722 * img[i + 2u64].to_f64()
+            if l >= 235.0 { n += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    n
+}
+
+priv fn w14_max_luma(img: [u8], w: u64, h: u64) -> f64 {
+    let mx = 0.0
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let i = (y * w + x) * 4u64
+            let l = 0.2126 * img[i].to_f64() + 0.7152 * img[i + 1u64].to_f64() + 0.0722 * img[i + 2u64].to_f64()
+            if l > mx { mx = l }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    mx
+}
+
+priv fn w14_points_red(ctx: GpuContext, x: f32, size: f32) -> PointCloud needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(3u64)
+    pos.push(x)
+    pos.push(0.0)
+    pos.push(0.0)
+    let col = Vec.with_capacity<f32>(3u64)
+    col.push(1.0)
+    col.push(0.0)
+    col.push(0.0)
+    ctx.point_cloud_uniform(pos.view_of(), col.view_of(), size, 1.0)?
+}
+
+/// Counts pixels with any non-zero RGB channel (alpha is ignored: the clear
+/// alpha is 1.0 -> 255).
+priv fn w14_non_black_count(img: png.Image) -> u64 {
+    let n = 0u64
+    for i in 0..img.rgba.len() / 4u64 {
+        let at = i * 4u64
+        if img.rgba[at] > 0u8 || img.rgba[at + 1u64] > 0u8 || img.rgba[at + 2u64] > 0u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure: flags 128/16384, mat_params8.zw, validation, shadow extent helpers
+// ---------------------------------------------------------------------------------------------
+
+test "wave14 pure: depth_write default, pane_sheen bit 16384 in mat_params8.zw, validation, shadow extent helpers" {
+    // ---- MeshOpts defaults (byte-identical to v0.16.0) ----
+    assert POINT_SIZE_MAX_PX == 2048.0
+    let o = MeshOpts.default()
+    assert o.depth_write
+    assert o.depth_test
+    assert !o.pane_sheen
+    assert o.pane_sheen_strength == 0.0 && o.pane_sheen_power == 5.0
+    let env = EnvSky.off()
+    let u0 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u0.len() == 192u64
+    assert u0[155] == 0.0
+    assert u0[166] == 0.0 && u0[167] == 0.0
+    // Even if strength/power are non-default, the lanes stay 0 while pane_sheen is off.
+    let od = MeshOpts.default()
+    od.pane_sheen_strength = 0.8
+    let ud = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, od, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert ud[155] == 0.0 && ud[166] == 0.0 && ud[167] == 0.0
+    // pane_sheen on -> bit 16384 + params in mat_params8.zw
+    let o1 = MeshOpts.default()
+    o1.pane_sheen = true
+    o1.pane_sheen_strength = 0.8
+    let u1 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o1, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u1[155] == 16384.0
+    assert u1[166] == 0.8 && u1[167] == 5.0
+    // combined with existing bits: 16384 + 8192 aerial sky + 4096 + 1024 = 29696
+    let a_sky = Aerial.new_sky([1.0, 0.5, 0.25], 0.5, 0.001, 80.0, 0.0, 0.3)
+    let o2 = MeshOpts.default()
+    o2.pane_sheen = true
+    o2.probes = true
+    o2.alpha_from_orm = true
+    o2.aerial = .Some(a_sky)
+    let u2 = mesh_uniform_floats(
+        geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(), geom.Mat4.identity(),
+        geom.Vec3.new(0.0, 1.0, 0.0), [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25],
+        [1.0, 1.0, 1.0], .None, .None, 0.0, 1.0, .None, env, o2, [0.0, 0.0, 0.0], false, 1.0,
+    )
+    assert u2[155] == 16384.0 + 8192.0 + 4096.0 + 1024.0 + 8.0
+    assert u2[166] == 0.0 && u2[167] == 5.0
+
+    // ---- validation ranges (mat_params_valid) ----
+    assert mat_params_valid(MeshOpts.default())
+    let ok = MeshOpts.default()
+    ok.pane_sheen = true
+    ok.pane_sheen_strength = 4.0
+    ok.pane_sheen_power = 32.0
+    assert mat_params_valid(ok)
+    let bad_s = MeshOpts.default()
+    bad_s.pane_sheen_strength = 4.01
+    assert !mat_params_valid(bad_s)
+    let bad_neg = MeshOpts.default()
+    bad_neg.pane_sheen_strength = -0.01
+    assert !mat_params_valid(bad_neg)
+    let bad_nan = MeshOpts.default()
+    bad_nan.pane_sheen_strength = std.f32.NAN
+    assert !mat_params_valid(bad_nan)
+    let bad_p = MeshOpts.default()
+    bad_p.pane_sheen_power = 0.49
+    assert !mat_params_valid(bad_p)
+    let bad_p2 = MeshOpts.default()
+    bad_p2.pane_sheen_power = 32.01
+    assert !mat_params_valid(bad_p2)
+    let bad_pi = MeshOpts.default()
+    bad_pi.pane_sheen_power = std.f32.INFINITY
+    assert !mat_params_valid(bad_pi)
+
+    // ---- shadow_half_extent_for: 280 m at >= 15 deg, linear to 560 m at <= 8 deg ----
+    assert SHADOW_HALF_EXTENT_M == 280.0 && SHADOW_HALF_EXTENT_LOW_M == 560.0
+    assert shadow_half_extent_for(30.0) == 280.0
+    assert shadow_half_extent_for(15.0) == 280.0
+    assert shadow_half_extent_for(8.0) == 560.0
+    assert shadow_half_extent_for(4.0) == 560.0
+    assert shadow_half_extent_for(0.0) == 560.0
+    assert shadow_half_extent_for(-10.0) == 560.0
+    let mid = shadow_half_extent_for(11.5)
+    assert std.f64.abs(mid - 420.0) < 1.0e-9
+    let m12 = shadow_half_extent_for(12.0)
+    assert std.f64.abs(m12 - (280.0 + 280.0 * 3.0 / 7.0)) < 1.0e-9
+    assert shadow_half_extent_for(std.f32.NAN.to_f64()) == 280.0
+    // monotone non-increasing and bounded across the sweep
+    let prev: f64 = 600.0
+    let a: f64 = 0.0
+    while a <= 30.0 {
+        let e = shadow_half_extent_for(a)
+        assert e >= 280.0 && e <= 560.0 && e <= prev + 1.0e-9
+        prev = e
+        a += 0.5
+    }
+
+    // ---- shadow_config_extent: ortho half-extent, depth range, metadata defaults ----
+    let up = geom.Vec3.new(0.0, 1.0, 0.0)
+    let cfg = shadow_config_extent(up, 280.0, 1000.0, 1.0, 1600.0)
+    assert cfg.map_size == SHADOW_MAP_DEFAULT
+    assert cfg.bias == 0.0 && cfg.normal_bias == 0.0 && cfg.slope_bias == 0.0
+    assert cfg.pcf == Pcf.Normal && cfg.cutout_lod_max == -1.0 && cfg.softness == 1.0
+    let o_ndc = geom.Mat4.transform_point(cfg.light_view_proj, geom.Vec3.new(0.0, 0.0, 0.0))
+    assert std.f64.abs(o_ndc.x) < 1.0e-5 && std.f64.abs(o_ndc.y) < 1.0e-5
+    // origin is 1000 m from the light eye; near 1 / far 1600 -> z = (1000-1)/(1600-1)
+    assert std.f64.abs(o_ndc.z - 999.0 / 1599.0) < 0.002
+    // +-280 m perpendicular to the sun maps to the NDC edge; 281 m is outside
+    let px = geom.Mat4.transform_point(cfg.light_view_proj, geom.Vec3.new(280.0, 0.0, 0.0))
+    let pz = geom.Mat4.transform_point(cfg.light_view_proj, geom.Vec3.new(0.0, 0.0, 280.0))
+    let mx = w14_absmax(px.x, px.y)
+    let mz = w14_absmax(pz.x, pz.y)
+    assert std.f64.abs(mx - 1.0) < 1.0e-3
+    assert std.f64.abs(mz - 1.0) < 1.0e-3
+    let pout = geom.Mat4.transform_point(cfg.light_view_proj, geom.Vec3.new(281.0, 0.0, 0.0))
+    assert w14_absmax(pout.x, pout.y) > 1.0
+    // closer to the light (560 m up the sun direction) is nearer in depth
+    let nearp = geom.Mat4.transform_point(cfg.light_view_proj, geom.Vec3.new(0.0, 560.0, 0.0))
+    assert std.f64.abs(nearp.z - 439.0 / 1599.0) < 0.002
+    assert nearp.z < o_ndc.z
+
+    // tilted sun: non-unit direction normalises; 560 m box holds a 400 m offset
+    let tilt = geom.Vec3.new(0.5, 0.8, 0.0)
+    let len = std.f64.sqrt(0.25 + 0.64)
+    let tilt_n = geom.Vec3.new(0.5 / len, 0.8 / len, 0.0)
+    let c_raw = shadow_config_extent(tilt, 560.0, 1000.0, 1.0, 1600.0)
+    let c_nrm = shadow_config_extent(tilt_n, 560.0, 1000.0, 1.0, 1600.0)
+    let q1 = geom.Mat4.transform_point(c_raw.light_view_proj, geom.Vec3.new(12.0, 3.0, -4.0))
+    let q2 = geom.Mat4.transform_point(c_nrm.light_view_proj, geom.Vec3.new(12.0, 3.0, -4.0))
+    assert std.f64.abs(q1.x - q2.x) < 1.0e-5 && std.f64.abs(q1.y - q2.y) < 1.0e-5 && std.f64.abs(q1.z - q2.z) < 1.0e-5
+    let perp1 = geom.Vec3.new(tilt_n.x, tilt_n.y, tilt_n.z).cross(geom.Vec3.new(0.0, 0.0, 1.0)).normalize()
+    let perp2 = geom.Vec3.new(tilt_n.x, tilt_n.y, tilt_n.z).cross(perp1).normalize()
+    let p400a = geom.Mat4.transform_point(c_raw.light_view_proj, perp1.scale(400.0))
+    let p400b = geom.Mat4.transform_point(c_raw.light_view_proj, perp2.scale(400.0))
+    let ma = w14_absmax(p400a.x, p400a.y)
+    let mb = w14_absmax(p400b.x, p400b.y)
+    assert ma > 0.5 && ma < 1.0 && mb > 0.5 && mb < 1.0
+    let c280 = shadow_config_extent(tilt, 280.0, 1000.0, 1.0, 1600.0)
+    let p400s = geom.Mat4.transform_point(c280.light_view_proj, perp1.scale(400.0))
+    assert w14_absmax(p400s.x, p400s.y) > 1.0
+    // low-sun helper value (8 deg -> 560) keeps a 546 m offset inside, 570 m outside
+    let half_low = shadow_half_extent_for(8.0)
+    let c_low = shadow_config_extent(tilt, half_low, 1000.0, 1.0, 1600.0)
+    let pin = geom.Mat4.transform_point(c_low.light_view_proj, perp1.scale(546.0))
+    let pout2 = geom.Mat4.transform_point(c_low.light_view_proj, perp1.scale(570.0))
+    assert w14_absmax(pin.x, pin.y) < 1.0
+    assert w14_absmax(pout2.x, pout2.y) > 1.0
+    // degenerate / non-positive fallbacks: zero sun -> up; non-positive half -> 280
+    let c_zero = shadow_config_extent(geom.Vec3.new(0.0, 0.0, 0.0), 280.0, 1000.0, 1.0, 1600.0)
+    let z0 = geom.Mat4.transform_point(c_zero.light_view_proj, geom.Vec3.new(0.0, 0.0, 0.0))
+    assert std.f64.abs(z0.z - o_ndc.z) < 0.002
+    let c_neg = shadow_config_extent(up, -5.0, 1000.0, 1.0, 1600.0)
+    let pn = geom.Mat4.transform_point(c_neg.light_view_proj, geom.Vec3.new(280.0, 0.0, 0.0))
+    assert std.f64.abs(w14_absmax(pn.x, pn.y) - 1.0) < 1.0e-3
+}
+
+// ---------------------------------------------------------------------------------------------
+// depth_write: depth-tested draw without depth write must not occlude later geometry
+// ---------------------------------------------------------------------------------------------
+
+test "wave14 depth_write: no-write overlay leaves later farther geometry visible (mesh + instanced)" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target(16u64, 16u64)?
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 0.0, 5.0),
+            geom.Vec3.new(0.0, 0.0, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            std.f32.PI / 2.0,
+            0.1,
+            100.0,
+        )
+        let near = w14_quad(ctx, 0.0)?
+        let far = w14_quad(ctx, -1.5)?
+        let blue = w14_solid(0.0, 0.0, 1.0)
+
+        // Overlay (near, red) with depth_write=false first; the farther blue
+        // quad drawn second must pass depth (nothing written) and cover it.
+        let red = w14_solid(1.0, 0.0, 0.0)
+        red.depth_test = true
+        red.depth_write = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(near, cam, red)?
+        rt.draw_mesh(far, cam, blue)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        let c = w14_px(img, 8u64, 8u64)
+        assert c[0] < 30u8 && c[2] > 220u8
+
+        // Control: default depth_write=true writes near depth; the farther
+        // blue quad fails LessEqual and the red quad stays.
+        let red2 = w14_solid(1.0, 0.0, 0.0)
+        red2.depth_test = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(near, cam, red2)?
+        rt.draw_mesh(far, cam, blue)?
+        rt.end_frame()?
+        let img2 = rt.readback_rgba8()?
+        let c2 = w14_px(img2, 8u64, 8u64)
+        assert c2[0] > 220u8 && c2[2] < 30u8
+
+        // Instanced draw honours the same flag bit (depth_write=false).
+        let b = instance_batch_new()
+        instance_batch_add(mut b, geom.Mat4.identity(), [1.0, 1.0, 1.0], false)
+        let batch = ctx.instance_batch(b.view_of())?
+        let red3 = w14_solid(1.0, 0.0, 0.0)
+        red3.depth_test = true
+        red3.depth_write = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh_instanced(near, cam, batch, red3)?
+        rt.draw_mesh(far, cam, blue)?
+        rt.end_frame()?
+        let img3 = rt.readback_rgba8()?
+        let c3 = w14_px(img3, 8u64, 8u64)
+        assert c3[0] < 30u8 && c3[2] > 220u8
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// pane_sheen: Fresnel x env-face x ORM-alpha pane mask + 0.80 headroom guard
+// ---------------------------------------------------------------------------------------------
+
+test "wave14 pane_sheen: Fresnel env sheen masked by ORM alpha, 0.80 guard, defaults off" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 256u64
+        let h = 256u64
+        let rt = ctx.target(w, h)?
+        let wall = w14_wall(ctx)?
+        let alb = w14_tex4(ctx, 100u8, 96u8, 92u8, 255u8, true)?
+        let orm_pane = w14_tex4(ctx, 255u8, 20u8, 0u8, 0u8, false)?
+        let orm_wall = w14_tex4(ctx, 255u8, 20u8, 0u8, 255u8, false)?
+        ctx.set_env([0.50, 0.58, 0.78], [0.75, 0.78, 0.80], [0.20, 0.19, 0.17], [0.30, 0.40, 0.87])?
+
+        let angles = Vec.with_capacity<f64>(4u64)
+        angles.push(0.0)
+        angles.push(45.0)
+        angles.push(70.0)
+        angles.push(85.0)
+        let means: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let ai = 0u64
+        for th in angles.view_of() {
+            let cam = w14_cam_angle(th, 14.0)
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt.draw_mesh(wall, cam, w14_sheen_opts(false, 0.8, alb, orm_pane))?
+            rt.end_frame()?
+            let off = rt.readback_rgba8()?
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt.draw_mesh(wall, cam, w14_sheen_opts(true, 0.8, alb, orm_pane))?
+            rt.end_frame()?
+            let on = rt.readback_rgba8()?
+            let (mean, mx) = w14_stats(on.rgba.view_of(), off.rgba.view_of(), w, h)
+            assert mx >= 0.0
+            means[ai] = mean
+            ai += 1u64
+        }
+        let m0 = means[0]
+        let m45 = means[1]
+        let m70 = means[2]
+        let m85 = means[3]
+        // normal incidence gate <= +4 DN; grazing gate >= +12 DN (0G 0.8/5 numbers)
+        assert m0 < 4.0
+        assert m85 >= 12.0
+        assert m85 > m45 * 3.0
+        assert m70 > m45
+        assert m45 >= m0
+        assert m85 > m70
+
+        // Wall (ORM alpha 255): the pane mask is zero, so nothing changes at all.
+        let cam60 = w14_cam_angle(60.0, 14.0)
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(wall, cam60, w14_sheen_opts(false, 0.8, alb, orm_wall))?
+        rt.end_frame()?
+        let off_w = rt.readback_rgba8()?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(wall, cam60, w14_sheen_opts(true, 0.8, alb, orm_wall))?
+        rt.end_frame()?
+        let on_w = rt.readback_rgba8()?
+        assert w14_max_diff(on_w, off_w) == 0u64
+
+        // Room guard: a near-clipped bright pane gains no pixel at >= 235 DN.
+        let alb_hi = w14_tex4(ctx, 235u8, 230u8, 225u8, 255u8, true)?
+        let cam85 = w14_cam_angle(85.0, 14.0)
+        let hi_off = w14_sheen_opts(false, 1.6, alb_hi, orm_pane)
+        hi_off.sun_color = [0.55, 0.53, 0.51]
+        hi_off.ambient = [0.32, 0.32, 0.32]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(wall, cam85, hi_off)?
+        rt.end_frame()?
+        let b_off = rt.readback_rgba8()?
+        let hi_on = w14_sheen_opts(true, 1.6, alb_hi, orm_pane)
+        hi_on.sun_color = [0.55, 0.53, 0.51]
+        hi_on.ambient = [0.32, 0.32, 0.32]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(wall, cam85, hi_on)?
+        rt.end_frame()?
+        let b_on = rt.readback_rgba8()?
+        let clipped_off = w14_clip_count(b_off.rgba.view_of(), w, h)
+        let clipped_on = w14_clip_count(b_on.rgba.view_of(), w, h)
+        let mx_on = w14_max_luma(b_on.rgba.view_of(), w, h)
+        assert clipped_off == 0u64 && clipped_on == 0u64
+        assert mx_on < 235.0
+
+        // BadInput for out-of-range sheen parameters before any GPU work.
+        let bad = w14_sheen_opts(true, 4.5, alb, orm_pane)
+        let e_bad = try {
+            let _ = rt.draw_mesh(wall, cam60, bad)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_bad == 1u64
+        let bad2 = w14_sheen_opts(true, 0.8, alb, orm_pane)
+        bad2.pane_sheen_power = 0.2
+        let e_bad2 = try {
+            let _ = rt.draw_mesh(wall, cam60, bad2)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_bad2 == 1u64
+
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// KI-71: point sprite size clamp + non-finite sanitiser
+// ---------------------------------------------------------------------------------------------
+
+test "wave14 points: size clamped to 2048 px after attenuation, NaN/Inf draw nothing (KI-71)" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        // Wide target so a clamped 2048 px sprite's right edge is visible: at
+        // 2048 px the cap stops at x ~ 1124 from a centre near x = 102, while an
+        // unclamped 5000 px sprite (radius 2500 px) would cover the whole width.
+        let w = 2048u64
+        let h = 8u64
+        let rt = ctx.target(w, h)?
+        // fov 90, aspect 1, eye (0,0,5): NDC x = world.x / 5.
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 0.0, 5.0),
+            geom.Vec3.new(0.0, 0.0, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            std.f32.PI / 2.0,
+            0.1,
+            100.0,
+        )
+        // Aspect is 2048/8 = 256, so NDC x = world.x / (5 * 256): world x =
+        // -1152 -> NDC x = -0.9 -> pixel x ~ 102.
+        let x_c = -1152.0f32
+        let big = w14_points_red(ctx, x_c, 5000.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(big, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img_big = rt.readback_rgba8()?
+        let centre = w14_px(img_big, 102u64, 4u64)
+        let beyond = w14_px(img_big, 1400u64, 4u64)
+        assert centre[0] > 200u8 && centre[1] < 20u8 && centre[2] < 20u8
+        // Past the clamped radius (1024 px from centre) the sprite is gone; an
+        // unclamped 5000 px sprite would still be at full intensity here.
+        assert beyond[0] == 0u8
+
+        // ..and it renders identically to an explicit 2048 px point (the cap).
+        let cap = w14_points_red(ctx, x_c, 2048.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(cap, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img_cap = rt.readback_rgba8()?
+        assert w14_max_diff(img_big, img_cap) == 0u64
+
+        // NaN, +Inf and -Inf sizes are rejected to 0: nothing is painted.
+        let nan_cloud = w14_points_red(ctx, 0.0, std.f32.NAN)?
+        let inf_cloud = w14_points_red(ctx, 0.0, std.f32.INFINITY)?
+        let ninf_cloud = w14_points_red(ctx, 0.0, std.f32.NEG_INFINITY)?
+        let bads: [PointCloud; 3] = [nan_cloud, ninf_cloud, inf_cloud]
+        for cloud in bads {
+            rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            rt.draw_points(cloud, cam, PointOpts.default())?
+            rt.end_frame()?
+            let img = rt.readback_rgba8()?
+            assert w14_non_black_count(img) == 0u64
+        }
+
+        // A normal finite size still paints at its centre (default behaviour).
+        let small = w14_points_red(ctx, 0.0, 8.0)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_points(small, cam, PointOpts.default())?
+        rt.end_frame()?
+        let img_s = rt.readback_rgba8()?
+        let c = w14_px(img_s, 1024u64, 4u64)
+        assert c[0] > 200u8
+
+        rt.release()?
+        ctx.drop()
+    }
+}

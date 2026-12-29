@@ -162,7 +162,18 @@ pub fn GpuContext.point_cloud_uniform(
     PointCloud { id: rc.to_u64(), count: count }
 }
 
-/// Releases a point cloud's GPU buffer. Fails `.BadHandle` on a stale handle.
+/// Releases a point cloud's GPU buffer immediately (v0.17.0 contract: the
+/// buffer is removed from the context registry at once — it does not defer to
+/// the GPU). Callers must keep the `PointCloud` handle alive until the last
+/// command buffer that references it has completed: with `begin_frame` /
+/// `end_frame` (or `ShadowMap.end`) that is after the end call returns; with an
+/// open `FrameBatch` that is only after `batch_end` (releasing while a frame or
+/// batch is open can let a queued draw read a freed/recycled buffer — the
+/// Wave 14 night-flash root cause where ~30 Hz release/re-upload painted a
+/// giant point sprite; the size clamp in `g3d_points_vs` is the other half of
+/// that fix, KI-71). There is no library-side deferred release yet: callers
+/// defer (retire old handles and free them after `batch_end`) themselves.
+/// Fails `.BadHandle` on a stale handle.
 pub fn PointCloud.release(cloud: PointCloud, ctx: GpuContext) needs { gpu3d.GpuMetal } fails { GpuError } {
     let rc = GpuMetal.gpu3d_points_free(ctx.handle, cloud.id)
     if rc < 0i64 {

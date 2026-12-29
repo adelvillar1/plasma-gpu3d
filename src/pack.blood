@@ -4,6 +4,12 @@ namespace gpu3d
 
 /// Floats per packed point in the GPU point buffer.
 pub const POINT_FLOATS: u64 = 8
+/// Maximum resolved point-sprite diameter in pixels (v0.17.0, KI-71). Mirrors
+/// the clamp in `g3d_points_vs`: after `size * size_scale` and optional
+/// `ref_dist / clip_w` attenuation a non-finite `size_px` (NaN/±Inf) becomes 0
+/// and the result is clamped to `[0, POINT_SIZE_MAX_PX]`. A stale/corrupt size
+/// record can therefore never paint a screen-filling sprite.
+pub const POINT_SIZE_MAX_PX: f32 = 2048.0
 /// Floats per packed mesh vertex in the GPU vertex buffer.
 pub const MESH_VERTEX_FLOATS: u64 = 8
 /// Floats in the packed lit-mesh uniform block (`mesh_uniform_floats`, v0.16.0):
@@ -348,6 +354,15 @@ pub fn pack_mesh(positions: [f32], normals: [f32], uvs: [f32]) -> Option<Vec<f32
 ///   `aerial_density_eff`): horizon in-scatter colour and
 ///   `density * strength` (0 when no aerial). Aerial height scale lives at
 ///   slot 87, base height at slot 75 and sun hint at slot 95.
+/// - `160..164` (v0.14): `mat_params7` = (`detail2_scale`, `detail2_strength`,
+///   `parallax_scale`, `parallax_steps`) (all 0 when off).
+/// - `164..168` (v0.14 + v0.17.0): `mat_params8` = (`flutter_amp`,
+///   `flutter_freq`, **`pane_sheen_strength`**, **`pane_sheen_power`**)
+///   (v0.17.0 reclaims the two spare `.zw` lanes; both 0 when `pane_sheen` is
+///   off so the v0.16 default uniform is byte-identical).
+/// - `168..192` (v0.16.0): probe-atlas tail (`probe_origin`, `probe_cell`,
+///   `probe_dims`, 3 pads), stamped by the Metal bridge from the context probe
+///   state.
 ///
 /// `env` is the context sky state (`GpuContext.env()`; `EnvSky.off()` zeroes
 /// the tail), `mat` supplies the material v2 fields of `MeshOpts` (defaults
@@ -436,11 +451,15 @@ pub fn mesh_uniform_floats(
         + (if mat.probes { 1024u64 } else { 0u64 })
         + (if mat.alpha_from_orm { 4096u64 } else { 0u64 })
         + (if aerial_sky { 8192u64 } else { 0u64 })
+        + (if mat.pane_sheen { 16384u64 } else { 0u64 })
     // v0.16.0 extra-flag bits: 1024 = mesh samples the bound probe atlas
     // (`MeshOpts.probes`), 4096 = alpha-test discard reads ORM alpha
     // (`MeshOpts.alpha_from_orm`), 8192 = aerial in-scatter samples the sky
-    // along the view direction (`Aerial.sky_sample`). 512 is added at draw
-    // time by the SSR ReplaceEnv context mode; all other bits are reserved.
+    // along the view direction (`Aerial.sky_sample`).
+    // v0.17.0 bit: 16384 = pane sheen (`MeshOpts.pane_sheen`, Fresnel env
+    // reflection masked by ORM alpha < 0.5, params in mat_params8.zw).
+    // 512 is added at draw time by the SSR ReplaceEnv context mode; all other
+    // bits are reserved.
     let out = Vec.with_capacity<f32>(MESH_UNIFORM_FLOATS)
     for i in 0..16u64 {
         out.push(model.m[i])
@@ -619,8 +638,15 @@ pub fn mesh_uniform_floats(
             out.push(0.0)
         }
     }
-    out.push(0.0)
-    out.push(0.0)
+    // v0.17.0: mat_params8.zw = pane-sheen (strength, power) lanes; both 0
+    // when pane_sheen is off (byte-identical to v0.16.0 uniform).
+    if mat.pane_sheen {
+        out.push(mat.pane_sheen_strength)
+        out.push(mat.pane_sheen_power)
+    } else {
+        out.push(0.0)
+        out.push(0.0)
+    }
     // v0.16.0 probe-atlas tail (floats 168..192): stamped by the Metal bridge
     // from the context probe state; the packer writes zeros so an unbound
     // probe atlas leaves the v0.15 path exact.

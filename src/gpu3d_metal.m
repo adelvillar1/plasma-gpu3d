@@ -75,6 +75,7 @@ enum {
     id<MTLTexture> black_tex;
     id<MTLTexture> depth_unit_tex;
     id<MTLDepthStencilState> depth_less;
+    id<MTLDepthStencilState> depth_less_nowrite;
     id<MTLDepthStencilState> depth_always;
     NSMutableDictionary<NSNumber *, id> *objects;
     NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *pipelines;
@@ -412,6 +413,11 @@ static NSString *const kG3DMslSource =
     "    if (up[1].x > 0.5) {\n"
     "        size_px *= up[1].y / max(clip.w, 1e-4);\n"
     "    }\n"
+    "    // v0.17.0 (KI-71): reject non-finite sizes (NaN/Inf -> 0) and clamp the\n"
+    "    // resolved pixel diameter to G3D_POINT_SIZE_MAX_PX = 2048 so one stale or\n"
+    "    // corrupt size record can never paint a screen-filling sprite.\n"
+    "    if (!(size_px > -1e30 && size_px < 1e30)) { size_px = 0.0; }\n"
+    "    size_px = clamp(size_px, 0.0, 2048.0);\n"
     "    float2 corner = float2((vid & 1u) ? 1.0 : -1.0, (vid & 2u) ? 1.0 : -1.0);\n"
     "    float2 off = corner * (size_px / vp_px) * clip.w;\n"
     "    G3DPointOut o;\n"
@@ -834,7 +840,7 @@ static NSString *const kG3DMslSource =
     "    bool aerial_on = (xflags & 8) != 0;\n"
     "    bool ao_contact = (xflags & 16) != 0;\n"
     "    bool has_nmap = u.mat_params3.w > 0.5 && u.mat_params2.x != 0.0;\n"
-    "    bool mat2 = has_nmap || detail_nrm || specular > 0.0 || metallic > 0.0 || (env_reflect > 0.0 && env_on) || translucency > 0.0 || has_orm;\n"
+    "    bool mat2 = has_nmap || detail_nrm || specular > 0.0 || metallic > 0.0 || (env_reflect > 0.0 && env_on) || translucency > 0.0 || has_orm || ((xflags & 16384) != 0);\n"
     "    float ssr_w = 0.0;\n"
     "    float3 outc;\n"
     "    if (!mat2) {\n"
@@ -1005,6 +1011,27 @@ static NSString *const kG3DMslSource =
     "        }\n"
     "        if ((xflags & 512) != 0) { outc = diffuse + spec_c + trans_c + em; }\n"
     "        else { outc = diffuse + spec_c + trans_c + env_c + em; }\n"
+    "    }\n"
+    "    // v0.17.0 pane sheen (extra-flag bit 16384; ORM-alpha pane mask): Fresnel-weighted\n"
+    "    // env reflection (face-set when bound, analytic gradient else) added where\n"
+    "    // orm.a < 0.5 with a max-channel headroom guard at 0.80 (bounds the addition,\n"
+    "    // never darkens the base). mat_params8.z = strength, .w = Fresnel power.\n"
+    "    if (((xflags & 16384) != 0) && has_orm) {\n"
+    "        float pa = orm_tex.sample(orm_samp, in.uv).a;\n"
+    "        float pm = 1.0 - smoothstep(0.34, 0.66, pa);\n"
+    "        if (pm > 0.002) {\n"
+    "            float3 V2 = normalize(u.mat_params3.xyz - in.wpos);\n"
+    "            float ndv2 = clamp(dot(n, V2), 0.0, 1.0);\n"
+    "            float3 R2 = reflect(-V2, n);\n"
+    "            float3 sky2 = env_faces ? g3d_env_face_sample(R2, roughness, env_sharp_tex, env_rough_tex, env_samp) : g3d_env_gradient(R2, u);\n"
+    "            float F2 = pow(1.0 - ndv2, max(u.mat_params8.w, 1.0));\n"
+    "            float room = 1.0;\n"
+    "            float3 s3 = sky2 * (F2 * u.mat_params8.z * pm);\n"
+    "            float l1 = max(outc.r, max(outc.g, outc.b));\n"
+    "            float ls = max(s3.r, max(s3.g, s3.b));\n"
+    "            if (l1 + ls > 0.80) { room = max(0.0, (0.80 - l1) / max(ls, 1e-4)); }\n"
+    "            outc += s3 * min(room, 1.0);\n"
+    "        }\n"
     "    }\n"
     "    if (has_fog && !pre_light) {\n"
     "        outc = mix(outc, u.fog_color.rgb, fogf);\n"
@@ -1914,6 +1941,17 @@ static id<MTLDepthStencilState> g3d_depth_state(G3DContextObj *c, BOOL test) {
     d.depthWriteEnabled = NO;
     c->depth_always = [c->device newDepthStencilStateWithDescriptor:d];
     return c->depth_always;
+}
+
+// v0.17.0: depth test less_equal WITHOUT depth write (MeshOpts.depth_write=false,
+// draw flags bit 128): overlays/transparent meshes that must not occlude later draws.
+static id<MTLDepthStencilState> g3d_depth_state_test_nowrite(G3DContextObj *c) {
+    if (c->depth_less_nowrite) return c->depth_less_nowrite;
+    MTLDepthStencilDescriptor *d = [[MTLDepthStencilDescriptor alloc] init];
+    d.depthCompareFunction = MTLCompareFunctionLessEqual;
+    d.depthWriteEnabled = NO;
+    c->depth_less_nowrite = [c->device newDepthStencilStateWithDescriptor:d];
+    return c->depth_less_nowrite;
 }
 
 static id<MTLSamplerState> g3d_sampler(G3DContextObj *c) {
@@ -3614,6 +3652,7 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     id<MTLSamplerState> esamp = g3d_sampler(c);
     if (!esamp) return G3D_E_ALLOC;
     BOOL depth_test = (flags & 2u) != 0;
+    BOOL depth_write = (flags & 128u) == 0;
     BOOL blend_alpha = (flags & 4u) != 0;
     BOOL cull_back = (flags & 1u) != 0;
     BOOL ao_flag = (flags & 8u) != 0;
@@ -3665,7 +3704,11 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
                                                   alpha_test, double_sided, a2c, inst != nil);
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
-    [t->enc setDepthStencilState:g3d_depth_state(c, depth_test)];
+    // v0.17.0: depth-test without depth-write for overlay/transparent meshes
+    // (MeshOpts.depth_write = false; draw flags bit 128).
+    [t->enc setDepthStencilState:(depth_test
+        ? (depth_write ? g3d_depth_state(c, YES) : g3d_depth_state_test_nowrite(c))
+        : g3d_depth_state(c, NO))];
     // v0.10.0: double_sided disables culling even when cull_back is set.
     [t->enc setCullMode:(double_sided || !cull_back) ? MTLCullModeNone : MTLCullModeBack];
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.

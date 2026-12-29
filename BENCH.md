@@ -815,3 +815,42 @@ Reading (v0.16.0, loaded host — annotated):
   (stick to 0R's larger figures for planning: 12–15.5 MiB / 17–37 ms at
   134–174k tris; refit 2.2 ms at 400k); rays/hits 0 (no RT render pass).
   Frame hash before/after RT build is equal (no default-path effect).
+
+## v0.17.0 results — depth_write, pane_sheen, point clamp, shadow extent helpers (loaded, annotated)
+
+Date: 2026-12-29. **Loaded host — annotated, not a quiet-host floor.** These
+numbers come from the Wave 14 Phase 0 spikes (0K / 0G / 0S2) on a host shared
+with sibling agents (0G host load1 8.6–10.7); v0.17.0 Phase 1a adds **no new
+`bench_v17` scene** because every new feature is default-off / byte-identical
+to v0.16.0 (144/144 tests pass, all pinned hashes unchanged) and the spikes
+already measured the surface. A quiet-host re-measure is owed in the app Phase
+3 integration (D2 waiver context). Treat the deltas as upper bounds.
+
+- **`MeshOpts.depth_write` (0K, KI-37 fix):** one cached
+  `MTLDepthStencilState` (`LessEqual`, write off) selected per draw from flags
+  bit 128 — no per-frame state allocation; default path byte-identical
+  (141/141 gpu3d tests at spike time, 0 px on the 134-px seam at the committed
+  JD and across 17 JDs, ridge luma std ratios 0.999–1.000 in the app capture).
+- **`MeshOpts.pane_sheen` (0G, loaded):** day steady `scene_gpu_ms` min over 5
+  ABBA pairs **off 3.1 / on 3.2 ms → ≈ +0.1 ms** at 1280×880 (within noise;
+  0 extra triangles, 423,965 both). Angle probe (12×12 m wall, uniform env,
+  ORM alpha pane), mean |Δ| DN at strength 1.0: 0° 0.00004 (max 0.33), 45°
+  1.26, 70° 23.4, 85° 96.7; ORM alpha 255 (wall) 0.0 DN. Room guard: base max
+  207.8 DN → strength 1.6 at 85° max 231.6 DN, px ≥ 235 = 0 (before the guard
+  the same case hit 8,096 px). In-app region stats at strength 0.8
+  (`glass_closeup` day): grazing slab mean **+16.4 DN** (59.5 % ≥ 12 DN),
+  near-normal face **+3.4 DN**, right-tower px ≥ 235 **10 → 10** (max 227 →
+  231); off captures byte-identical (hash `23d4ae7f…` etc.).
+- **Point size clamp / sanitise (KI-71):** shader-only (two scalar compares +
+  one clamp in `g3d_points_vs`), no separate bench scene; measured behaviour
+  in `wave14 points` (2048 px cap and NaN/±Inf → 0). Default sizes unchanged.
+- **Shadow extent helpers (0S2, loaded):** extent-only path (half-extent
+  scaled to ≤ 560 m at ≤ 8°) day + night captures **byte-identical** to HEAD,
+  shadow-pass cost **+0.0035 ms**; coverage gate ≥ 2× not met (best 1.65×),
+  sun/fill/aureole tuning opt-in app-side. Helpers only — v0.17 defaults stay
+  ±280 m.
+- **Closure numbers (no code shipped, 0R2 / 0AA2):** RT reflections v2
+  NO-GO (Sobel 1.055×/1.062×, vision 3 strict vs SSR 2, depth-EQUAL no-op on
+  4× MSAA depth, ideal 3.7/2.3 ms); velocity TAA NO-GO (mullion sharpness
+  10.41 vs 11.5, ref diff 6.82 vs 1.5 DN, cost +1.67/+3.29 ms). Recorded as
+  KI-74 / KI-75; see the plan rev 3 outcome table.

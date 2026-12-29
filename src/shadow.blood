@@ -103,6 +103,85 @@ pub fn ShadowConfig.new(light_view_proj: geom.Mat4) -> ShadowConfig {
     }
 }
 
+/// Default orthographic shadow half-extent in metres at high sun (≥ 15°);
+/// the v0.6–v0.16 shipped app constant (v0.17.0).
+pub const SHADOW_HALF_EXTENT_M: f64 = 280.0
+/// Maximum orthographic shadow half-extent in metres at low sun (≤ 8°):
+/// twice the default so long golden-hour casters stay inside the map
+/// (v0.17.0).
+pub const SHADOW_HALF_EXTENT_LOW_M: f64 = 560.0
+/// Sun altitude in degrees at/above which `shadow_half_extent_for` returns
+/// `SHADOW_HALF_EXTENT_M` (280 m).
+pub const SHADOW_EXTENT_HIGH_SUN_DEG: f64 = 15.0
+/// Sun altitude in degrees at/below which `shadow_half_extent_for` returns
+/// `SHADOW_HALF_EXTENT_LOW_M` (560 m).
+pub const SHADOW_EXTENT_LOW_SUN_DEG: f64 = 8.0
+
+/// Elevation-scaled orthographic shadow half-extent in metres (v0.17.0 pure
+/// helper): `280` m at a sun altitude `>= 15°`, linear down to `560` m at
+/// `<= 8°`, clamped outside that range. A NaN altitude returns the default
+/// `280` m. Pure rule helper — the library defaults stay 280 m; a caller that
+/// wants low-sun long shadows feeds the result to `shadow_config_extent` (and
+/// must allow for the halved texel density: 4096² over ±560 m ≈ 3.7 px/m).
+pub fn shadow_half_extent_for(sun_alt_deg: f64) -> f64 {
+    let w = 0.0
+    if sun_alt_deg - sun_alt_deg == 0.0 {
+        let t = (SHADOW_EXTENT_HIGH_SUN_DEG - sun_alt_deg)
+            / (SHADOW_EXTENT_HIGH_SUN_DEG - SHADOW_EXTENT_LOW_SUN_DEG)
+        if t > 0.0 {
+            if t < 1.0 { w = t } else { w = 1.0 }
+        }
+    }
+    SHADOW_HALF_EXTENT_M + (SHADOW_HALF_EXTENT_LOW_M - SHADOW_HALF_EXTENT_M) * w
+}
+
+/// Builds a directional `ShadowConfig` whose orthographic light box spans
+/// `±half_extent_m` metres (v0.17.0): the light eye sits `light_dist_m` metres
+/// along `sun_dir` (the direction **toward** the sun; non-unit and degenerate
+/// directions are handled — a zero/NaN direction falls back to `(0, 1, 0)`)
+/// looking at the world origin, with orthographic depth range `near_m..=far_m`.
+/// Non-finite or non-positive `half_extent_m` / `light_dist_m` fall back to
+/// `SHADOW_HALF_EXTENT_M` (280 m) and 1000 m. Returns `ShadowConfig.new(...)`
+/// metadata defaults (`map_size` 2048, zero biases, `.Normal` PCF,
+/// `cutout_lod_max = -1`, `softness = 1.0`); mutate the returned value's
+/// fields (e.g. `map_size`, `pcf`, `bias`) to match the caller's rig. Combine
+/// with `shadow_half_extent_for(sun_alt_deg)` for elevation-scaled extents.
+pub fn shadow_config_extent(
+    sun_dir: geom.Vec3,
+    half_extent_m: f64,
+    light_dist_m: f64,
+    near_m: f32,
+    far_m: f32,
+) -> ShadowConfig {
+    let sl = sun_dir.x * sun_dir.x + sun_dir.y * sun_dir.y + sun_dir.z * sun_dir.z
+    let dir = if sl > 1.0e-12 && sl - sl == 0.0 {
+        let inv = 1.0 / std.f64.sqrt(sl)
+        geom.Vec3.new(sun_dir.x * inv, sun_dir.y * inv, sun_dir.z * inv)
+    } else {
+        geom.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let dist = if light_dist_m - light_dist_m == 0.0 && light_dist_m > 0.0 {
+        light_dist_m
+    } else {
+        1000.0
+    }
+    let half_m = if half_extent_m - half_extent_m == 0.0 && half_extent_m > 0.0 {
+        half_extent_m
+    } else {
+        SHADOW_HALF_EXTENT_M
+    }
+    let half = half_m.to_f32()
+    let eye = dir.scale(dist)
+    let up = if std.f64.abs(dir.y) > 0.99 {
+        geom.Vec3.new(0.0, 0.0, -1.0)
+    } else {
+        geom.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let view = geom.Mat4.look_at(eye, geom.Vec3.new(0.0, 0.0, 0.0), up)
+    let proj = ortho_projection(half, half, near_m, far_m)
+    ShadowConfig.new(geom.Mat4.mul(proj, view))
+}
+
 /// A context-owned directional shadow map (depth-only, square `Depth32Float`).
 ///
 /// Render it with `begin`, `draw_mesh` for each caster (`MeshOpts.cast_shadow`

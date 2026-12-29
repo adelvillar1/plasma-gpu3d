@@ -257,6 +257,16 @@ pub struct MeshOpts {
     /// Depth test `less_equal` with depth writes (needed for correct occlusion);
     /// `false` compares `always` and writes no depth.
     pub depth_test: bool
+    /// Depth write for a depth-tested draw (v0.17.0; default `true`). When
+    /// `depth_test` is `true` and `depth_write` is `false`, fragments test
+    /// `less_equal` against the current depth buffer but do NOT write depth —
+    /// the overlay/transparent-mesh case (e.g. sky line ribbons drawn before
+    /// the ground pass must not occlude farther terrain; a thin ribbon used to
+    /// write depth at 1.3 km and punch a hole the 1.6–2.1 km ridge filled with
+    /// sky — the KI-37 seam). Draw `flags` bit **128** = no depth write. Ignored
+    /// when `depth_test` is `false` (already no-write) and by the depth-only
+    /// shadow/AO passes. Default `true` keeps v0.1–v0.16 output byte-identical.
+    pub depth_write: bool
     /// Counts as a shadow-map caster in `ShadowMap.draw_mesh` (v0.6.0).
     /// Default `false`; ignored by `RenderTarget.draw_mesh` (main pass).
     pub cast_shadow: bool
@@ -457,6 +467,30 @@ pub struct MeshOpts {
     /// albedo alpha (KI-70). Needed for facade window-opening masks whose
     /// albedo alpha encodes something else.
     pub alpha_from_orm: bool
+    /// Pane-sheen glass response (v0.17.0; default `false` = exact v0.16
+    /// arithmetic). Extra-flag bit **16384**. When `true` and an ORM map is
+    /// bound, the main lit-mesh fragment adds a Fresnel-weighted reflection of
+    /// the context environment (face-set when bound, analytic gradient else)
+    /// only where ORM alpha marks a pane: `pm = 1 - smoothstep(0.34, 0.66,
+    /// orm.a)` (pane where `orm.a < 0.5`, i.e. facade `pane_openings_alpha`),
+    /// `F = pow(1 - N·V, max(pane_sheen_power, 1))`, term =
+    /// `env(R) * F * pane_sheen_strength * pm` with a max-channel luminance
+    /// headroom guard at **0.80** (bounds the addition, never darkens the
+    /// base). No geometry, no refraction, no extra draw call; the env term is
+    /// not shadowed/AO-scaled. Parameters ride the spare `mat_params8.zw`
+    /// lanes (floats 166/167) — the uniform block stays 192 floats. Recommended
+    /// `pane_sheen_strength = 0.8`, `pane_sheen_power = 5.0`. Validated.
+    pub pane_sheen: bool
+    /// Pane-sheen strength in `[0, 4]` (v0.17.0; default `0.0`, recommended
+    /// `0.8`). Packed to `mat_params8.z` only when `pane_sheen` is `true`; the
+    /// lane is `0.0` when the feature is off (byte-identical v0.16 uniform).
+    /// Validated finite in `mat_params_valid`.
+    pub pane_sheen_strength: f32
+    /// Pane-sheen Fresnel exponent in `[0.5, 32]` (v0.17.0; default `5.0`,
+    /// recommended `5.0`). Packed to `mat_params8.w` only when `pane_sheen` is
+    /// `true`; the lane is `0.0` when the feature is off. Validated finite in
+    /// `mat_params_valid`.
+    pub pane_sheen_power: f32
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -539,6 +573,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         blend_alpha: false,
         cull_back: true,
         depth_test: true,
+        depth_write: true,
         cast_shadow: false,
         receive_shadow: true,
         ao: false,
@@ -571,6 +606,9 @@ pub fn MeshOpts.default() -> MeshOpts {
         ssr: false,
         probes: false,
         alpha_from_orm: false,
+        pane_sheen: false,
+        pane_sheen_strength: 0.0,
+        pane_sheen_power: 5.0,
     }
 }
 
@@ -605,6 +643,10 @@ pub fn mat_params_valid(opts: MeshOpts) -> bool {
     let ok = ok && opts.detail_parallax - opts.detail_parallax == 0.0
     let ok = ok && opts.detail_parallax >= 0.0 && opts.detail_parallax <= 0.5
     let ok = ok && opts.detail_parallax_steps >= 1u64 && opts.detail_parallax_steps <= 32u64
+    let ok = ok && opts.pane_sheen_strength - opts.pane_sheen_strength == 0.0
+    let ok = ok && opts.pane_sheen_strength >= 0.0 && opts.pane_sheen_strength <= 4.0
+    let ok = ok && opts.pane_sheen_power - opts.pane_sheen_power == 0.0
+    let ok = ok && opts.pane_sheen_power >= 0.5 && opts.pane_sheen_power <= 32.0
     match opts.aerial {
         .Some(a) => {
             let a_ok = a.colour[0] - a.colour[0] == 0.0 && a.colour[0] >= 0.0
@@ -938,6 +980,7 @@ pub fn RenderTarget.draw_mesh(
         + (if opts.alpha_test { 16u64 } else { 0u64 })
         + (if opts.double_sided { 32u64 } else { 0u64 })
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
+        + (if opts.depth_write { 0u64 } else { 128u64 })
     let rc = GpuMetal.gpu3d_draw_mesh(
         rt.ctx.handle,
         rt.id,
@@ -1029,6 +1072,7 @@ pub fn RenderTarget.draw_mesh_instanced(
         + (if opts.alpha_test { 16u64 } else { 0u64 })
         + (if opts.double_sided { 32u64 } else { 0u64 })
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
+        + (if opts.depth_write { 0u64 } else { 128u64 })
     let rc = GpuMetal.gpu3d_draw_mesh_inst(
         rt.ctx.handle,
         rt.id,
