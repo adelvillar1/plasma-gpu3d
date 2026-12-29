@@ -1,0 +1,365 @@
+/// Wave 15 feature batch 1 — v0.20.0 (A1): offline compile + binary archives +
+/// async RT MSL prewarm.
+///
+/// - `GpuContext.archive_enable` / `archive_save` / `archive_info`: classic
+///   `MTLBinaryArchive` pipeline cache (render pipeline states only; opt-in,
+///   off by default). A saved archive reloads in a fresh context, the same
+///   mesh and RT-trace renders come back byte-identical, and a corrupt or
+///   missing archive falls back silently to a fresh compile.
+/// - `GpuContext.rt_warm_begin` / `rt_warm_poll` / `rt_warm_ms`: the separate RT
+///   MSL library + RT PSOs compile on Metal's background compiler queue; the
+///   trace result after warm matches the synchronous path byte-for-byte.
+///
+/// Defaults stay byte-identical to v0.19.0 (all prior pinned-hash tests run
+/// unchanged in the same suite; archive off = exact v0.19.0 pipeline path).
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w20_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w20_absdiff(a: u8, b: u8) -> u64 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    if x > y { x - y } else { y - x }
+}
+
+priv fn w20_fnv(img: png.Image) -> u64 {
+    std.hash.fnv1a(img.rgba)
+}
+
+priv fn w20_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w20_warm_code(s: RtWarmState) -> u64 {
+    match s {
+        .Idle => 0u64
+        .Compiling => 1u64
+        .Building => 2u64
+        .Ready => 3u64
+        .Failed => 4u64
+    }
+}
+
+priv fn w20_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w20_quad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(64u64)
+    let y = 0u64
+    while y < 4u64 {
+        let x = 0u64
+        while x < 4u64 {
+            let left = x < 2u64
+            let top = y < 2u64
+            if top && left {
+                v.push(255u8)
+                v.push(0u8)
+                v.push(0u8)
+            } else if top {
+                v.push(0u8)
+                v.push(255u8)
+                v.push(0u8)
+            } else if left {
+                v.push(0u8)
+                v.push(0u8)
+                v.push(255u8)
+            } else {
+                v.push(255u8)
+                v.push(255u8)
+                v.push(255u8)
+            }
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 4u64, 4u64, true)?
+}
+
+priv fn w20_cam(eye_z: f64, fov: f32) -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 0.0, eye_z), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), fov, 0.1, 200.0)
+}
+
+/// Lit textured quad into a 64x64 target, returns the FNV-1a of the readback.
+priv fn w20_mesh_hash(ctx: GpuContext) -> u64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(64u64, 64u64)?
+    let quad = w20_quad(ctx, 2.0, 0.0)?
+    let tex = w20_quad_tex(ctx)?
+    let cam = w20_cam(4.0, 0.7)
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.2, 0.3, 1.0)
+    o.sun_color = [1.0, 0.95, 0.9]
+    o.ambient = [0.05, 0.05, 0.06]
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(quad, cam, o)?
+    rt.end_frame()?
+    let img = rt.readback_rgba8()?
+    let h = w20_fnv(img)
+    tex.release(ctx)?
+    quad.release(ctx)?
+    rt.release()?
+    h
+}
+
+/// Ray-hit material trace into a 32x32 target, returns (FNV-1a, rays, hits).
+priv fn w20_rt_hash(ctx: GpuContext) -> (u64, u64, u64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = ctx.target(32u64, 32u64)?
+    let quad = w20_quad(ctx, 2.0, 0.0)?
+    let tex = w20_quad_tex(ctx)?
+    let cam = w20_cam(4.0, 0.7)
+    let rig = MeshOpts.default()
+    rig.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    rig.sun_color = [1.0, 1.0, 1.0]
+    rig.ambient = [0.0, 0.0, 0.0]
+    let opts = RtTraceOpts.default()
+    opts.rig = rig
+    opts.clear = [0.0, 0.0, 0.0, 1.0]
+    opts.max_distance_m = 50.0
+    let parts = Vec.with_capacity<RtPart>(1u64)
+    parts.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+    let scene = ctx.rt_scene_hits(parts.view_of())?
+    let st = ctx.rt_trace(out, cam, scene, opts)?
+    let img = out.readback_rgba8()?
+    let h = w20_fnv(img)
+    scene.release(ctx)?
+    tex.release(ctx)?
+    quad.release(ctx)?
+    out.release()?
+    (h, st.rays, st.hits)
+}
+
+// ---------------------------------------------------------------------------------------------
+// A1 tests
+// ---------------------------------------------------------------------------------------------
+
+test "wave15 v020 archive: save, reload in a fresh context, renders byte-identical, timings printed" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let path = "tests/out/wave20_archive.bin"
+        // Start from a corrupt file so the first context always begins fresh
+        // (a stale valid archive from an earlier run would already have entries).
+        let junk = Vec.with_capacity<u8>(16u64)
+        for _ in 0..16u64 {
+            junk.push(0xABu8)
+        }
+        std.sys.Fs.write(path, junk)?
+
+        // --- context 1: no archive file to reuse; compile + populate ---
+        let t0 = std.perf.now_ns()
+        let ctx1 = GpuContext.new()?
+        ctx1.archive_enable(path)?
+        let i1 = ctx1.archive_info()
+        assert i1.enabled
+        assert i1.entries == 0u64
+        let h1a = w20_mesh_hash(ctx1)?
+        let (h1b, rays1, hits1) = w20_rt_hash(ctx1)?
+        assert rays1 == 32u64 * 32u64
+        assert hits1 > 0u64
+        let i1b = ctx1.archive_info()
+        // mesh + rt_trace(+slice copy) pipelines were added to the archive.
+        assert i1b.entries >= 3u64
+        let saved = ctx1.archive_save()?
+        assert saved > 0u64
+        let i1c = ctx1.archive_info()
+        assert i1c.bytes == saved
+        let ms_fresh = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        ctx1.drop()
+
+        // --- context 2: loads the serialized archive, same renders ---
+        let t1 = std.perf.now_ns()
+        let ctx2 = GpuContext.new()?
+        ctx2.archive_enable(path)?
+        let i2 = ctx2.archive_info()
+        assert i2.enabled
+        assert i2.bytes == saved
+        assert i2.entries == 0u64
+        let h2a = w20_mesh_hash(ctx2)?
+        let (h2b, rays2, hits2) = w20_rt_hash(ctx2)?
+        let ms_loaded = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+        assert rays2 == rays1
+        assert hits2 == hits1
+        assert h2a == h1a
+        assert h2b == h1b
+        let i2b = ctx2.archive_info()
+        assert i2b.entries >= 3u64
+        // report both wall numbers and the RT MSL compile time (system-cached
+        // compiles on repeat runs are fast; archive-load skips pipeline build)
+        w20_out("wave15 v020 archive: fresh_ms=${ms_fresh} loaded_ms=${ms_loaded} entries=${i1b.entries} saved_bytes=${saved} rt_msl_fresh_ms=${ctx2.rt_msl_compile_ms()} mesh_hash=${h2a} rt_hash=${h2b}\n")
+        assert ctx2.rt_msl_compile_ms() >= 0.0
+        ctx2.drop()
+    }
+}
+
+test "wave15 v020 archive: corrupt and missing files fall back silently; save without archive is BadInput" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let _ = std.sys.Fs.make_dir_all("tests/out") ?? ()
+        let path = "tests/out/wave20_bad_archive.bin"
+        let junk = Vec.with_capacity<u8>(128u64)
+        for _ in 0..128u64 {
+            junk.push(0xFFu8)
+        }
+        std.sys.Fs.write(path, junk)?
+        let ctx = GpuContext.new()?
+        ctx.archive_enable(path)?
+        let i0 = ctx.archive_info()
+        assert i0.enabled
+        assert i0.entries == 0u64
+        // renders still work through the fresh fallback archive
+        let h = w20_mesh_hash(ctx)?
+        assert h != 0u64
+        assert ctx.archive_info().entries >= 1u64
+        let saved = ctx.archive_save()?
+        assert saved > 0u64
+        ctx.drop()
+        // the repaired file now loads as a valid archive
+        let ctx2 = GpuContext.new()?
+        ctx2.archive_enable(path)?
+        assert ctx2.archive_info().enabled
+        assert ctx2.archive_info().bytes == saved
+        ctx2.drop()
+
+        // missing file (parent dir does not exist, so nothing can be left over
+        // from an earlier run): fresh archive, no error
+        let missing = "tests/out/w20_absent_dir/wave20_never_created_archive.bin"
+        let ctx3 = GpuContext.new()?
+        ctx3.archive_enable(missing)?
+        let im = ctx3.archive_info()
+        assert im.enabled
+        assert im.entries == 0u64
+        assert im.bytes == 0u64
+        let _ = w20_mesh_hash(ctx3)?
+        ctx3.drop()
+
+        // save without an enabled archive -> BadInput; empty path -> BadInput
+        let ctx4 = GpuContext.new()?
+        let e_save = try {
+            let _ = ctx4.archive_save()?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_save == 1u64
+        let e_en = try {
+            ctx4.archive_enable("")?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_en == 1u64
+        ctx4.drop()
+    }
+}
+
+test "wave15 v020 async warm: rt_warm_begin/poll reaches Ready and rt_trace matches the sync path" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        // sync reference context (default path)
+        let ctx_a = GpuContext.new()?
+        if !ctx_a.rt_supports() {
+            ctx_a.drop()
+            return
+        }
+        let (hash_sync, rays_sync, hits_sync) = w20_rt_hash(ctx_a)?
+        let msl_sync = ctx_a.rt_msl_compile_ms()
+        assert rays_sync == 32u64 * 32u64
+        assert hits_sync > 0u64
+        ctx_a.drop()
+
+        // async warm context
+        let ctx_b = GpuContext.new()?
+        assert w20_warm_code(ctx_b.rt_warm_poll()) == 0u64
+        ctx_b.rt_warm_begin()?
+        let t0 = std.perf.now_ns()
+        let done = false
+        while !done {
+            let code = w20_warm_code(ctx_b.rt_warm_poll())
+            if code == 3u64 {
+                done = true
+            } else if code == 4u64 {
+                assert false
+            } else if (std.perf.now_ns() - t0) > 15_000_000_000u64 {
+                // 15 s guard against a hang (busy poll: no std sleep service)
+                assert false
+            }
+        }
+        assert w20_warm_code(ctx_b.rt_warm_poll()) == 3u64
+        assert ctx_b.rt_warm_ms() > 0.0
+        assert ctx_b.rt_msl_compile_ms() > 0.0
+        // begin again is a no-op once ready
+        ctx_b.rt_warm_begin()?
+        assert w20_warm_code(ctx_b.rt_warm_poll()) == 3u64
+        let (hash_warm, rays_warm, hits_warm) = w20_rt_hash(ctx_b)?
+        assert rays_warm == rays_sync
+        assert hits_warm == hits_sync
+        assert hash_warm == hash_sync
+        w20_out("wave15 v020 warm: sync_msl_ms=${msl_sync} async_msl_ms=${ctx_b.rt_msl_compile_ms()} warm_total_ms=${ctx_b.rt_warm_ms()} sync_hash=${hash_sync} warm_hash=${hash_warm}\n")
+        ctx_b.drop()
+    }
+}
+
+test "wave15 v020 pure: archive info defaults, idle warm state, typed errors" {
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let i = ctx.archive_info()
+        assert !i.enabled
+        assert i.entries == 0u64
+        assert i.bytes == 0u64
+        assert w20_warm_code(ctx.rt_warm_poll()) == 0u64
+        assert ctx.rt_warm_ms() == 0.0
+        // archive_save before enable is BadInput (checked through the FFI path)
+        let e = try {
+            let _ = ctx.archive_save()?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e == 1u64
+        ctx.drop()
+    }
+}

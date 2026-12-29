@@ -35,7 +35,10 @@ resolve, packed uniform block), **TAA v3 plumbing** (`Taa`/`TaaCam`,
 neighbourhood clip, Catmull-Rom history, reset rules; display-only
 `process_sharpen`), and the **planar reflection hook**
 (`MeshOpts.planar_reflect` extra-flag bit 32768, `GpuContext.set_planar`,
-`oblique_clip` Lengyel near-plane), instanced
+`oblique_clip` Lengyel near-plane); v0.20.0: offline compile — classic
+`MTLBinaryArchive` pipeline cache (`archive_enable`/`archive_save`/
+`archive_info`, `G3D_SHADER_CACHE_DIR` auto-cache) and async RT MSL prewarm
+(`rt_warm_begin`/`rt_warm_poll`); instanced
 mesh draws with per-instance tint/mirroring, affine
 textured quads (normal or screen blend), HDR post-processing (UnrealBloom
 pyramid + exposure + three-r160 ACES into a Srgba8 output), screen-space
@@ -45,10 +48,41 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.19.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.20.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.20.0 adds the **Wave 15 A1 offline compile + shader cache** (all opt-in;
+archive off = exact v0.19.0 pipeline path, all 161 prior tests unchanged):
+- **Classic `MTLBinaryArchive` pipeline cache** (`src/cache.blood`,
+  `GpuContext.archive_enable(path)`, `archive_save() -> bytes`,
+  `archive_info() -> ArchiveInfo { enabled, entries, bytes }`). When enabled,
+  every built-in render PSO (mesh/instanced/points/quads/shadow/post/AO/SSR/
+  TAA/downsample plus the separate RT library's slice-copy and trace PSOs) is
+  created with `MTLRenderPipelineDescriptor.binaryArchives = [archive]` and
+  added to the archive once (`addRenderPipelineFunctionsWithDescriptor:`);
+  `archive_save` serializes via `serializeToURL:`. A saved archive reloads in a
+  fresh context (`MTLBinaryArchiveDescriptor.url`) and the identical mesh and
+  RT-trace renders come back byte-identical. Missing/corrupt archive files fall
+  back silently to a fresh compile + new archive (never an error). The env var
+  `G3D_SHADER_CACHE_DIR` enables `<dir>/gpu3d.archive` automatically on
+  `GpuContext.new` and auto-saves a dirty archive on drop.
+- **Async RT MSL prewarm** (`GpuContext.rt_warm_begin()`,
+  `rt_warm_poll() -> RtWarmState { Idle, Compiling, Building, Ready, Failed }`,
+  `rt_warm_ms()`): the separate RT MSL library compiles through
+  `newLibraryWithSource:options:completionHandler:` and the RT PSOs (slice
+  copy + trace for `Srgba8`/`Rgba16f`) are built in the completion handler, so
+  the ~0.25–0.8 s cold compile moves off the first frame. The sync RT path is
+  still the default (calling `rt_trace`/`rt_scene` without warming compiles
+  synchronously as before; a sync call during an in-flight warm waits for it).
+  After `Ready`, `rt_trace` uses the prewarmed library + PSOs and matches the
+  sync output byte-for-byte.
+- `MTL4CommitFeedback`-style GPU timings were **not** added here — the classic
+  `MTLCommandBuffer.GPUStartTime` path is unchanged; commit-feedback timings
+  belong to the MTL4 encoder work (A8).
+- 4 new tests in `tests/wave20_tests.blood` (165 total), `bench_v20` archive
+  scene; KI-87, KI-88.
 
 v0.19.0 adds the **Wave 14B Phase P2 plumbing** (MRT velocity, TAA v3,
 planar-reflection hook); every default path is byte-identical to v0.18.0 (all
@@ -1482,6 +1516,26 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.20.0: binary pipeline archive + async RT prewarm (`src/cache.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `tests/wave20_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `ArchiveInfo { enabled: bool, entries: u64, bytes: u64 }` (`@derive(Copy)`) | Snapshot of the context's binary pipeline cache. `entries` counts successful `addRenderPipelineFunctionsWithDescriptor:` calls; `bytes` is the serialized file size after a load/save. |
+| `GpuContext.archive_enable(ctx, path: str) fails { GpuError }` | Opt-in (off by default). Loads the archive file at `path` when it exists and is valid; a missing or corrupt file silently falls back to a fresh archive (compiles normally; `archive_save` writes a new file). Idempotent once enabled; empty path is `.BadInput`. |
+| `GpuContext.archive_save(ctx) -> u64 fails { GpuError }` | Serializes the archive to its path, returns file size in bytes; `.BadInput` when no archive is enabled, `.GpuFailure` on a write failure. |
+| `GpuContext.archive_info(ctx) -> ArchiveInfo` | `enabled` false with zero counts when never enabled. |
+| `RtWarmState { Idle, Compiling, Building, Ready, Failed }` | Async RT prewarm state (`@derive(Copy, Eq, Show)`). |
+| `GpuContext.rt_warm_begin(ctx) fails { GpuError }` | Starts compiling the separate RT MSL library and building the RT PSOs on Metal's background compiler queue; non-blocking, no-op when already compiling/building/ready; `.UnsupportedFormat` without ray tracing. |
+| `GpuContext.rt_warm_poll(ctx) -> RtWarmState` | Polls the warm state (`Failed` on a compile/PSO failure). |
+| `GpuContext.rt_warm_ms(ctx) -> f64` | Wall ms of the last completed warm (library compile + RT PSO builds). |
+
+Env: `G3D_SHADER_CACHE_DIR` (unset by default) — when set, `GpuContext.new`
+opens/creates `<dir>/gpu3d.archive` and auto-saves a dirty archive on drop.
+Archive contents are per-device/per-OS; a stale entry is skipped by Metal and
+recompiled (never a mismatch). FFI: `gpu3d_ctx_archive_enable`,
+`gpu3d_ctx_archive_save`, `gpu3d_ctx_archive_info`, `gpu3d_rt_warm_begin`,
+`gpu3d_rt_warm_poll`, `gpu3d_rt_warm_ms`.
+
 ### v0.19.0: MRT velocity + TAA v3 + planar hook (`src/context.blood`, `src/camera.blood`, `src/draw.blood`, `src/pack.blood`, `src/post.blood`, `src/gpu3d_metal.m`, `tests/wave14b_p2_tests.blood`)
 
 Extra-flag bits (the `mat_params5.w` float-encoded mask, stamped by
@@ -2128,6 +2182,29 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **Binary archive (v0.20.0):** caches **render pipeline states** only — not
+  compute/mesh pipelines, not the base/velocity/RT MSL libraries (those are
+  compiled from source per context; macOS's system shader cache makes repeat
+  source compiles fast across processes on this machine, so the archive's
+  measured win is pipeline setup, not library compile) and not custom-shader
+  pipelines (`CustomShader` builds its PSO from a runtime library and bypasses
+  the archive). `archive_entries` counts successful add calls (duplicates after
+  an archive hit still count); a corrupt archive prints one stderr line and
+  falls back to a fresh archive — `archive_bytes` is then 0 until saved. The
+  archive is not validated against one specific device/OS: Metal ignores
+  incompatible entries and recompiles them. Saving requires the parent directory
+  to exist. `G3D_SHADER_CACHE_DIR` auto-save is best-effort (a write failure at
+  drop is logged to stderr, not returned). `archive_enable` is one archive per
+  context (calling it a second time is a no-op).
+- **Async RT prewarm (v0.20.0):** warms the one separate RT library and its
+  three PSOs (slice copy + trace `Srgba8`/`Rgba16f`); it does not warm the base
+  or velocity module or any `CustomShader`. `rt_warm_begin` still uses classic
+  `newLibraryWithSource:completionHandler:` (not the MTL4 compiler task API);
+  while a warm is in flight a synchronous RT call blocks until it finishes.
+  Once failed, a later `rt_warm_begin` retries; `rt_msl_compile_ms` reports the
+  async library compile time after it completes. GPU timings remain
+  `MTLCommandBuffer.GPUStartTime`-based — `MTL4CommitFeedback` is deferred to
+  the MTL4 encoder work.
 - **Velocity MRT (v0.19.0):** per-vertex screen-space velocity only — the
   previous world position uses the previous **un-jittered** camera VP and the
   previous wind time; there is no per-object CPU motion channel, so a moving

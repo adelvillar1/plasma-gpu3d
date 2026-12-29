@@ -915,3 +915,29 @@ Host: Apple M4, 1280×880, `blood run --release gpu3d.main -- --bench`,
   Phase S (0P) question, not a cost question.
 - Velocity memory: `RG16F` attachment 4.30 MiB at 1280×880. TAA history: two
   `RGBA16F` textures, 17.19 MiB each (34.4 MiB per chain at 1×).
+
+## v0.20.0 — offline compile: binary archive + async RT prewarm (loaded, annotated)
+
+Host: Apple M4, `blood run --release gpu3d.main -- --bench` / fresh release
+test, **host load average 3.25 / 3.09 / 3.45** (shared machine, min-of-3).
+
+```text
+v020 archive entries=2 archive_bytes=92432 seed_first_rt_ms=1.648 fresh_first_rt_min3_ms=0.874292 loaded_first_rt_min3_ms=0.932209 rays=1024 hits=1024 gate_ok=true
+```
+
+- **Archive setup (32×32 RT trace scene, 2 RT PSOs + slice-copy PSO cached):**
+  with the macOS system shader cache warm, first-RT setup is ~0.9 ms both with
+  and without the archive — the archive's hit is inside that noise at this
+  scene size (2 PSOs, 92,432 B archive).
+- **Test-host fresh-vs-loaded (wave20 archive test, mesh + RT scenes):** fresh
+  context (corrupt archive → compile → save) **116 ms** vs archive-loaded
+  context **12 ms**; saved archive **229,056 B**, 3 entries (mesh, RT slice
+  copy, RT trace); renders byte-identical (`mesh_hash=12781582643354478725`,
+  `rt_hash=10090080778212372813`). The RT MSL library compile itself is
+  system-cached after the first run (`rt_msl_compile_ms` 0.17–0.23 ms here;
+  0R2's first-ever cold compile measured 252–835 ms).
+- **Async RT prewarm (`wave20 async warm`):** sync-path `rt_msl_compile_ms`
+  0.69 ms / total warm 0.37 ms on the warm system cache; `rt_warm_begin` →
+  poll `Ready` → `rt_trace` hash `10090080778212372813`, identical to the sync
+  path. On a cold compile the same path moves the 252–835 ms library compile
+  off the first frame by construction (`newLibraryWithSource:completionHandler:`).

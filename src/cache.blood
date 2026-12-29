@@ -1,0 +1,132 @@
+/// Offline compile / shader-cache surface for gpu3d (v0.20.0).
+///
+/// A classic `MTLBinaryArchive` pipeline cache (opt-in; off by default) plus an
+/// async prewarm for the lazily compiled separate ray-tracing MSL module.
+///
+/// - `GpuContext.archive_enable(path)` opens (or creates) an archive file; every
+///   built-in render pipeline state built afterwards is compiled with
+///   `MTLRenderPipelineDescriptor.binaryArchives = [archive]` (so a previously
+///   serialized pipeline loads instead of compiling) and added to the archive
+///   once. `archive_save` serializes it to the path, `archive_info` reports
+///   entries/bytes. A missing or corrupt archive silently falls back to a fresh
+///   compile and a new archive file. `G3D_SHADER_CACHE_DIR` (env) enables the
+///   same cache at `<dir>/gpu3d.archive` automatically on `GpuContext.new`, and
+///   a dirty archive is auto-saved when the context drops.
+/// - `GpuContext.rt_warm_begin` / `rt_warm_poll` compile the separate RT MSL
+///   library and build the RT pipeline states on Metal's background compiler
+///   queue so the ~0.25–0.8 s cold compile moves off the first frame. The
+///   synchronous RT path stays the default when `rt_warm_begin` is never called.
+///
+/// Limits (v0.20.0): the archive caches render pipeline states only (not
+/// compute/mesh pipelines or the base/velocity/RT MSL libraries, which are
+/// still compiled from source per context — macOS caches that compile in the
+/// system shader cache across processes). `archive_entries` counts successful
+/// `addRenderPipelineFunctions` calls; `archive_bytes` is the file size after a
+/// save/load. GPU timings still come from `MTLCommandBuffer.GPUStartTime`,
+/// not `MTL4CommitFeedback` (deferred to the MTL4 encoder work).
+namespace gpu3d
+
+/// Snapshot of the context's binary pipeline cache (`archive_info`).
+@derive(Copy, Eq, Show)
+pub struct ArchiveInfo {
+    /// True when an archive is enabled on this context.
+    pub enabled: bool
+    /// Number of render pipeline functions successfully added to the archive.
+    pub entries: u64
+    /// Serialized archive size in bytes (0 before the first save / fresh start).
+    pub bytes: u64
+}
+
+/// State of the async RT prewarm (`rt_warm_poll`).
+@derive(Copy, Eq, Show)
+pub enum RtWarmState {
+    /// `rt_warm_begin` was never called on this context.
+    Idle
+    /// Compiling the separate RT MSL library on Metal's background compiler.
+    Compiling
+    /// Library ready; building the RT pipeline states.
+    Building
+    /// Library and RT pipeline states are ready (`rt_trace` / `rt_scene` use them).
+    Ready
+    /// Compile or pipeline build failed (the sync path still reports the error).
+    Failed
+}
+
+/// Enables the binary pipeline archive at `path` (v0.20.0; opt-in, off by
+/// default). Loads the file when it exists and is valid; a missing or corrupt
+/// file falls back silently to a fresh archive (compiles normally, then
+/// `archive_save` writes a new file). Idempotent once enabled. Fails
+/// `.BadInput` for an empty path.
+pub fn GpuContext.archive_enable(ctx: GpuContext, path: str) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if path.len() == 0u64 {
+        fail .BadInput
+    }
+    let bytes = std.bytes.of_str(path)
+    let rc = GpuMetal.gpu3d_ctx_archive_enable(ctx.handle, bytes.view_of())
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Serializes the archive to its path and returns the file size in bytes
+/// (v0.20.0). Fails `.BadInput` when no archive is enabled and `.GpuFailure`
+/// when serialization fails.
+pub fn GpuContext.archive_save(ctx: GpuContext) -> u64 needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ctx_archive_save(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    rc.to_u64()
+}
+
+/// Reports the binary archive state (`enabled`, `entries`, `bytes`).
+pub fn GpuContext.archive_info(ctx: GpuContext) -> ArchiveInfo needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(3u64)
+    out.push(0.0)
+    out.push(0.0)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_ctx_archive_info(ctx.handle, mut out)
+    if rc != 1i64 {
+        return ArchiveInfo { enabled: false, entries: 0u64, bytes: 0u64 }
+    }
+    ArchiveInfo {
+        enabled: out[0] > 0.5,
+        entries: out[1].to_u64(),
+        bytes: out[2].to_u64(),
+    }
+}
+
+/// Starts compiling the separate RT MSL library and building the RT render
+/// pipeline states on a background Metal compiler queue (v0.20.0). Non-blocking:
+/// poll with `rt_warm_poll`. No-op when already compiling/ready. Fails
+/// `.UnsupportedFormat` when the device has no ray tracing.
+pub fn GpuContext.rt_warm_begin(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rt_warm_begin(ctx.handle)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Polls the async RT prewarm state (`Idle`/`Compiling`/`Building`/`Ready`/`Failed`).
+pub fn GpuContext.rt_warm_poll(ctx: GpuContext) -> RtWarmState needs { gpu3d.GpuMetal } {
+    let rc = GpuMetal.gpu3d_rt_warm_poll(ctx.handle)
+    if rc == 0i64 {
+        return .Idle
+    }
+    if rc == 1i64 {
+        return .Compiling
+    }
+    if rc == 2i64 {
+        return .Building
+    }
+    if rc == 3i64 {
+        return .Ready
+    }
+    .Failed
+}
+
+/// Wall milliseconds of the last async RT prewarm (library compile + RT PSO
+/// builds; 0 before it completes or when never started).
+pub fn GpuContext.rt_warm_ms(ctx: GpuContext) -> f64 needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_rt_warm_ms(ctx.handle)
+}

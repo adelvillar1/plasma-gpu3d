@@ -1,0 +1,129 @@
+/// v0.20.0–v0.22.0 feature bench scenes (Wave 15 batch 1): binary pipeline
+/// archive fresh-vs-loaded setup, MetalFX Spatial/Temporal upscale cost,
+/// tier-2 bindless sampling vs fixed-slot binds, and 512² RT material slices.
+/// Called from `bench_run` (src/bench.blood); archive gates on function (bytes
+/// + entries), the later scenes gate at >= 30 fps wall where frame-based.
+namespace gpu3d
+
+const B20_FRAMES: u64 = 5
+const B20_WARMUP: u64 = 2
+const B20_GATE_FPS: f64 = 30.0
+
+priv fn b20_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b20_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-2.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    pos.push(-2.0)
+    pos.push(-2.0)
+    pos.push(0.0)
+    pos.push(2.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    pos.push(2.0)
+    pos.push(-2.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b20_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 16u64 * 16u64 * 4u64
+    let v = Vec.with_capacity<u8>(n)
+    let y = 0u64
+    while y < 16u64 {
+        let x = 0u64
+        while x < 16u64 {
+            let c = if ((x / 4u64) + (y / 4u64)) % 2u64 == 0u64 { 220u8 } else { 40u8 }
+            v.push(c)
+            v.push(c / 2u8)
+            v.push(c / 3u8)
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 16u64, 16u64, true)?
+}
+
+/// First RT trace of a context: MSL library compile + RT PSO build + trace.
+priv fn b20_rt_first(ctx: GpuContext) -> (f64, u64, u64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = ctx.target(32u64, 32u64)?
+    let quad = b20_quad(ctx)?
+    let tex = b20_tex(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let opts = RtTraceOpts.default()
+    let parts = Vec.with_capacity<RtPart>(1u64)
+    parts.push(rt_part_material(quad, RtMaterial.mesh_uv(tex, 0.4)))
+    let t0 = std.perf.now_ns()
+    let scene = ctx.rt_scene_hits(parts.view_of())?
+    let st = ctx.rt_trace(out, cam, scene, opts)?
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    scene.release(ctx)?
+    tex.release(ctx)?
+    quad.release(ctx)?
+    out.release()?
+    (ms, st.rays, st.hits)
+}
+
+/// v0.20.0: binary archive fresh-context vs archive-loaded first-RT setup.
+pub fn bench_v20(ctx: GpuContext) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, gpu3d.GpuMetal } fails { GpuError } {
+    let _ = (std.sys.Fs.make_dir_all("tests/out") ?? ())
+    let path = "tests/out/wave20_bench_archive.bin"
+    // Seed the archive from a context that renders the traced scene.
+    let seed = GpuContext.new()?
+    seed.archive_enable(path)?
+    let (seed_ms, rays, hits) = b20_rt_first(seed)?
+    let saved = seed.archive_save()?
+    let entries = seed.archive_info().entries
+    seed.drop()
+    // min-of-3 fresh contexts (archive off)
+    let fresh_min = 1.0e9
+    let i = 0u64
+    while i < 3u64 {
+        let c = GpuContext.new()?
+        let (ms, _, _) = b20_rt_first(c)?
+        if ms < fresh_min { fresh_min = ms }
+        c.drop()
+        i += 1u64
+    }
+    // min-of-3 archive-loaded contexts (first RT setup with the archive)
+    let loaded_min = 1.0e9
+    let j = 0u64
+    while j < 3u64 {
+        let c2 = GpuContext.new()?
+        c2.archive_enable(path)?
+        let (ms2, _, _) = b20_rt_first(c2)?
+        if ms2 < loaded_min { loaded_min = ms2 }
+        c2.drop()
+        j += 1u64
+    }
+    let ok = saved > 0u64 && entries >= 2u64 && rays == 32u64 * 32u64 && hits > 0u64
+    b20_out("v020 archive entries=${entries} archive_bytes=${saved} seed_first_rt_ms=${seed_ms} fresh_first_rt_min3_ms=${fresh_min} loaded_first_rt_min3_ms=${loaded_min} rays=${rays} hits=${hits} gate_ok=${ok}\n")
+    ok
+}

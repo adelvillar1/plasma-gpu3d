@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <math.h>
+#include <unistd.h>
 
 enum {
     G3D_OK = 1,
@@ -59,6 +60,9 @@ enum {
 #define G3D_MAX_PASS_TAGS 8u
 #define G3D_MAX_SPANS 64u
 #define G3D_TS_SAMPLES 256u
+
+// v0.20.0 forward declarations (defined below, used by gpu3d_ctx_new).
+int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_len);
 
 @interface G3DContextObj : NSObject {
 @public
@@ -167,6 +171,23 @@ enum {
     uint64_t *retire_stamp;
     uint64_t batch_seq;   // index of the batch currently open (0 = none)
     uint64_t batch_done;  // highest completed/aborted batch index
+    // v0.20.0: classic MTLBinaryArchive pipeline cache (opt-in; off by default).
+    // `archive_enabled` set by GpuContext.archive_enable or the
+    // G3D_SHADER_CACHE_DIR env var; every built-in PSO is compiled with
+    // pd.binaryArchives = @[archive] and added to the archive once.
+    id<MTLBinaryArchive> archive;
+    NSString *archive_url;
+    uint32_t archive_enabled;
+    uint32_t archive_dirty;
+    uint32_t archive_entries;
+    uint64_t archive_bytes;
+    // v0.20.0: async RT MSL prewarm (rt_warm_begin / rt_warm_poll). State:
+    // 0 idle, 1 compiling library, 2 building PSOs, 3 ready, 4 failed.
+    uint32_t rt_warm_state;
+    double rt_warm_ms;
+    id<MTLRenderPipelineState> warm_pso_slice;
+    id<MTLRenderPipelineState> warm_pso_rt0;
+    id<MTLRenderPipelineState> warm_pso_rt1;
 }
 @end
 
@@ -2508,7 +2529,45 @@ static NSString *const kG3DRtTraceSource =
     @"    return float4(src.sample(s, in.uv).rgb, 1.0);\n"
     @"}\n";
 
+// v0.20.0: build the separate RT MSL source (shared base + raytracing header +
+// probe kernel + v0.18 hit-sampling/trace kernel). Returns nil when the base
+// include marker is missing.
+static NSString *g3d_rt_source(void) {
+    NSString *base = kG3DMslSource;
+    NSString *src = [base stringByReplacingOccurrencesOfString:@"#include <metal_stdlib>\n"
+                       withString:@"#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal::raytracing;\n"];
+    if ([src isEqualToString:base]) return nil;
+    src = [src stringByAppendingString:kG3DRtProbeSource];
+    src = [src stringByAppendingString:kG3DRtTraceSource];
+    return src;
+}
+
+// v0.20.0: wait for an in-flight async RT warm to settle (sync fallback when a
+// sync RT call arrives while rt_warm_begin is still compiling).
+static void g3d_rt_warm_wait(G3DContextObj *c) {
+    for (;;) {
+        uint32_t st = 0u;
+        @synchronized(c) { st = c->rt_warm_state; }
+        if (st != 1u && st != 2u) break;
+        usleep(500);
+    }
+}
+
 static id<MTLLibrary> g3d_rt_library(G3DContextObj *c) {
+    uint32_t wst = 0u;
+    @synchronized(c) { wst = c->rt_warm_state; }
+    if (wst == 1u || wst == 2u) {
+        g3d_rt_warm_wait(c);
+        wst = c->rt_warm_state;
+    }
+    if (wst >= 3u) {
+        id<MTLLibrary> wl = nil;
+        @synchronized(c) {
+            wl = c->rt_library;
+            c->rt_lib_checked = 1u;
+        }
+        return wl;
+    }
     if (c->rt_lib_checked != 0u) return c->rt_library;
     c->rt_lib_checked = 1u;
     c->rt_library = nil;
@@ -2518,15 +2577,11 @@ static id<MTLLibrary> g3d_rt_library(G3DContextObj *c) {
             fprintf(stderr, "gpu3d: RT MSL skipped: device has no ray tracing\n");
             return nil;
         }
-        NSString *base = kG3DMslSource;
-        NSString *src = [base stringByReplacingOccurrencesOfString:@"#include <metal_stdlib>\n"
-                           withString:@"#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal::raytracing;\n"];
-        if ([src isEqualToString:base]) {
+        NSString *src = g3d_rt_source();
+        if (!src) {
             fprintf(stderr, "gpu3d: RT MSL: base source include not found\n");
             return nil;
         }
-        src = [src stringByAppendingString:kG3DRtProbeSource];
-        src = [src stringByAppendingString:kG3DRtTraceSource];
         NSError *err = nil;
         double t0 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6;
         c->rt_library = [c->device newLibraryWithSource:src options:nil error:&err];
@@ -2542,17 +2597,52 @@ static id<MTLLibrary> g3d_rt_library(G3DContextObj *c) {
     return c->rt_library;
 }
 
-static id<MTLRenderPipelineState> g3d_finish_pso(G3DContextObj *c, NSString *key,
-                                                 MTLRenderPipelineDescriptor *pd) {
+// v0.20.0: create one render pipeline state. When the context has a binary
+// archive enabled, the descriptor searches it (pd.binaryArchives) so a
+// previously serialized pipeline loads instead of compiling, and the compiled
+// descriptor is added to the archive once (archive_entries counts successful
+// adds). `cache` stores the result in the context pipeline dictionary (main
+// thread); `add_archive` controls the archive add (off for the async warm
+// builder's duplicate descriptors).
+static id<MTLRenderPipelineState> g3d_pso_create(G3DContextObj *c, NSString *key,
+                                                 MTLRenderPipelineDescriptor *pd,
+                                                 BOOL cache, BOOL add_archive) {
+    id<MTLBinaryArchive> arch = nil;
+    @synchronized(c) {
+        if (c->archive_enabled != 0u && c->archive != nil) arch = c->archive;
+    }
+    if (arch != nil) pd.binaryArchives = @[arch];
     NSError *err = nil;
     id<MTLRenderPipelineState> pso = [c->device newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!pso) {
-        fprintf(stderr, "gpu3d: pipeline '%s' failed: %s\n", key.UTF8String,
+        fprintf(stderr, "gpu3d: pipeline '%s' failed: %s\n",
+                key ? key.UTF8String : "?",
                 err ? err.localizedDescription.UTF8String : "unknown error");
         return nil;
     }
-    c->pipelines[key] = pso;
+    if (add_archive && arch != nil) {
+        NSError *aerr = nil;
+        BOOL added = NO;
+        @synchronized(c) {
+            added = [c->archive addRenderPipelineFunctionsWithDescriptor:pd error:&aerr];
+            if (added) {
+                c->archive_entries += 1u;
+                c->archive_dirty = 1u;
+            }
+        }
+        if (!added) {
+            fprintf(stderr, "gpu3d: archive add failed ('%s'): %s\n",
+                    key ? key.UTF8String : "?",
+                    aerr ? aerr.localizedDescription.UTF8String : "unknown error");
+        }
+    }
+    if (cache && key) c->pipelines[key] = pso;
     return pso;
+}
+
+static id<MTLRenderPipelineState> g3d_finish_pso(G3DContextObj *c, NSString *key,
+                                                 MTLRenderPipelineDescriptor *pd) {
+    return g3d_pso_create(c, key, pd, YES, YES);
 }
 
 static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL additive, uint32_t samples, BOOL velocity) {
@@ -2968,6 +3058,13 @@ static id<MTLRenderPipelineState> g3d_slice_copy_pso(G3DContextObj *c) {
     NSString *key = @"rt_slice_copy";
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
+    // v0.20.0: pick up the PSO built by rt_warm_begin when present.
+    id<MTLRenderPipelineState> warm = nil;
+    @synchronized(c) { warm = c->warm_pso_slice; }
+    if (warm) {
+        c->pipelines[key] = warm;
+        return warm;
+    }
     id<MTLLibrary> lib = g3d_rt_library(c);
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
@@ -2986,6 +3083,16 @@ static id<MTLRenderPipelineState> g3d_rt_trace_pso(G3DContextObj *c, uint32_t fm
     NSString *key = [NSString stringWithFormat:@"rt_trace:%u", fmt_kind];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
+    // v0.20.0: pick up the PSO built by rt_warm_begin when present.
+    id<MTLRenderPipelineState> warm = nil;
+    @synchronized(c) {
+        if (fmt_kind == 1u) warm = c->warm_pso_rt1;
+        else warm = c->warm_pso_rt0;
+    }
+    if (warm) {
+        c->pipelines[key] = warm;
+        return warm;
+    }
     id<MTLLibrary> lib = g3d_rt_library(c);
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
@@ -3291,6 +3398,17 @@ uint64_t gpu3d_ctx_new(void) {
         g_ctxs[[NSNumber numberWithUnsignedLongLong:h]] = c;
         // Pre-create the 1x1 depth-1.0 stand-in while no frame is open.
         (void)g3d_depth_unit_tex(c);
+        // v0.20.0: optional shader cache dir (G3D_SHADER_CACHE_DIR). When set,
+        // the context opens <dir>/gpu3d.archive (created fresh if missing/corrupt)
+        // and auto-saves it on drop. Unset = archive off, exact prior behaviour.
+        const char *cache_dir = getenv("G3D_SHADER_CACHE_DIR");
+        if (cache_dir && cache_dir[0] != 0) {
+            NSString *dir = [NSString stringWithUTF8String:cache_dir];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+            NSString *path = [dir stringByAppendingPathComponent:@"gpu3d.archive"];
+            const char *cs = path.UTF8String;
+            if (cs) (void)gpu3d_ctx_archive_enable(h, (const uint8_t *)cs, strlen(cs));
+        }
         return h;
     }
 }
@@ -3325,6 +3443,174 @@ double gpu3d_rt_msl_ms(uint64_t ch) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return 0.0;
     return c->rt_msl_ms;
+}
+
+// --- v0.20.0: classic MTLBinaryArchive pipeline cache + async RT warm -------------------------
+
+int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_len) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!path || path_len == 0 || path_len > 1024) return G3D_E_INPUT;
+    char buf[1025];
+    memcpy(buf, path, path_len);
+    buf[path_len] = 0;
+    NSString *p = [NSString stringWithUTF8String:buf];
+    if (!p) return G3D_E_INPUT;
+    @synchronized(c) {
+        if (c->archive_enabled != 0u) return G3D_OK;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        id<MTLBinaryArchive> arch = nil;
+        NSError *err = nil;
+        if ([fm fileExistsAtPath:p]) {
+            MTLBinaryArchiveDescriptor *ad = [[MTLBinaryArchiveDescriptor alloc] init];
+            ad.url = [NSURL fileURLWithPath:p];
+            arch = [c->device newBinaryArchiveWithDescriptor:ad error:&err];
+            if (arch) {
+                NSDictionary *at = [fm attributesOfItemAtPath:p error:NULL];
+                c->archive_bytes = at ? (uint64_t)at.fileSize : 0ull;
+            } else {
+                fprintf(stderr, "gpu3d: binary archive load failed (%s), starting fresh: %s\n",
+                        p.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+            }
+        }
+        if (!arch) {
+            // Missing or corrupt archive: silently fall back to compiling fresh
+            // (a new empty archive is created and serialized on save).
+            MTLBinaryArchiveDescriptor *ad = [[MTLBinaryArchiveDescriptor alloc] init];
+            ad.url = nil;
+            err = nil;
+            arch = [c->device newBinaryArchiveWithDescriptor:ad error:&err];
+            if (!arch) {
+                fprintf(stderr, "gpu3d: binary archive create failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                return G3D_E_ALLOC;
+            }
+            c->archive_bytes = 0ull;
+        }
+        c->archive = arch;
+        c->archive_url = p;
+        c->archive_enabled = 1u;
+        c->archive_dirty = 0u;
+    }
+    return G3D_OK;
+}
+
+int64_t gpu3d_ctx_archive_save(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    @synchronized(c) {
+        if (c->archive_enabled == 0u || c->archive == nil || c->archive_url == nil) return G3D_E_INPUT;
+        NSError *err = nil;
+        NSURL *u = [NSURL fileURLWithPath:c->archive_url];
+        if (![c->archive serializeToURL:u error:&err]) {
+            fprintf(stderr, "gpu3d: binary archive serialize failed (%s): %s\n",
+                    c->archive_url.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+            return G3D_E_GPU;
+        }
+        NSDictionary *at = [[NSFileManager defaultManager] attributesOfItemAtPath:c->archive_url error:NULL];
+        c->archive_bytes = at ? (uint64_t)at.fileSize : 0ull;
+        c->archive_dirty = 0u;
+        return (int64_t)c->archive_bytes;
+    }
+}
+
+// out[0] = enabled (1/0), out[1] = entries added, out[2] = archive bytes.
+int64_t gpu3d_ctx_archive_info(uint64_t ch, float *out, size_t out_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!out || out_n < 3u) return G3D_E_INPUT;
+    @synchronized(c) {
+        out[0] = c->archive_enabled != 0u ? 1.0f : 0.0f;
+        out[1] = (float)c->archive_entries;
+        out[2] = (float)c->archive_bytes;
+    }
+    return G3D_OK;
+}
+
+static id<MTLRenderPipelineState> g3d_warm_pso(G3DContextObj *c, id<MTLLibrary> lib, NSString *fname, MTLPixelFormat fmt) {
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = [lib newFunctionWithName:@"g3d_post_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:fname];
+    if (!pd.vertexFunction || !pd.fragmentFunction) {
+        fprintf(stderr, "gpu3d: warm RT shader functions missing (%s)\n", fname.UTF8String);
+        return nil;
+    }
+    pd.colorAttachments[0].pixelFormat = fmt;
+    return g3d_pso_create(c, nil, pd, NO, YES);
+}
+
+// Starts the RT MSL library compile + RT PSO builds on a background Metal
+// compiler queue. Poll with gpu3d_rt_warm_poll (0 idle, 1 compiling library,
+// 2 building PSOs, 3 ready, 4 failed). The sync RT path stays the default; a
+// sync RT call during an in-flight warm waits for it.
+int64_t gpu3d_rt_warm_begin(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (@available(macOS 13.0, *)) {
+        if (!c->device.supportsRaytracing) return G3D_E_FORMAT;
+    } else {
+        return G3D_E_FORMAT;
+    }
+    @synchronized(c) {
+        if (c->rt_warm_state == 1u || c->rt_warm_state == 2u || c->rt_warm_state == 3u) return G3D_OK;
+        c->rt_warm_state = 1u;
+        c->rt_warm_ms = 0.0;
+        c->rt_lib_checked = 1u;
+        c->rt_library = nil;
+        c->warm_pso_slice = nil;
+        c->warm_pso_rt0 = nil;
+        c->warm_pso_rt1 = nil;
+    }
+    NSString *src = g3d_rt_source();
+    if (!src) {
+        @synchronized(c) { c->rt_warm_state = 4u; }
+        return G3D_E_FORMAT;
+    }
+    double t0 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6;
+    [c->device newLibraryWithSource:src options:nil
+                  completionHandler:^(id<MTLLibrary> lib, NSError *err) {
+        @autoreleasepool {
+            if (!lib) {
+                fprintf(stderr, "gpu3d: async RT MSL compile failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                @synchronized(c) { c->rt_warm_state = 4u; }
+                return;
+            }
+            double lib_ms = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6 - t0;
+            @synchronized(c) {
+                c->rt_library = lib;
+                c->rt_msl_ms = lib_ms;
+                c->rt_warm_state = 2u;
+            }
+            id<MTLRenderPipelineState> ps = g3d_warm_pso(c, lib, @"g3d_slice_copy_fs", MTLPixelFormatRGBA8Unorm_sRGB);
+            id<MTLRenderPipelineState> p0 = g3d_warm_pso(c, lib, @"g3d_rt_trace_fs", MTLPixelFormatRGBA8Unorm_sRGB);
+            id<MTLRenderPipelineState> p1 = g3d_warm_pso(c, lib, @"g3d_rt_trace_fs", MTLPixelFormatRGBA16Float);
+            @synchronized(c) {
+                c->warm_pso_slice = ps;
+                c->warm_pso_rt0 = p0;
+                c->warm_pso_rt1 = p1;
+                c->rt_warm_ms = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6 - t0;
+                c->rt_warm_state = (ps && p0 && p1) ? 3u : 4u;
+            }
+        }
+    }];
+    return G3D_OK;
+}
+
+int64_t gpu3d_rt_warm_poll(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    int64_t st = 0;
+    @synchronized(c) { st = (int64_t)c->rt_warm_state; }
+    return st;
+}
+
+double gpu3d_rt_warm_ms(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0.0;
+    double v = 0.0;
+    @synchronized(c) { v = c->rt_warm_ms; }
+    return v;
 }
 
 // Builds ONE multi-geometry primitive acceleration structure from the existing
@@ -3791,6 +4077,15 @@ int64_t gpu3d_rt_stats(uint64_t ch, uint64_t rid, float *out, size_t out_n) {
 int64_t gpu3d_ctx_free(uint64_t ch) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
+    // v0.20.0: auto-save a dirty binary archive on drop (best effort).
+    @synchronized(c) {
+        if (c->archive_enabled != 0u && c->archive_dirty != 0u && c->archive != nil && c->archive_url != nil) {
+            (void)gpu3d_ctx_archive_save(ch);
+        }
+        c->archive = nil;
+        c->archive_url = nil;
+        c->archive_enabled = 0u;
+    }
     g3d_retire_free_all(c);
     [g_ctxs removeObjectForKey:[NSNumber numberWithUnsignedLongLong:ch]];
     return G3D_OK;

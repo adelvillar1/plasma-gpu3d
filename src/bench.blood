@@ -793,7 +793,7 @@ priv fn bench_cards(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMet
     fps0 >= MIN_FPS && fps1 >= MIN_FPS && fps2 >= MIN_FPS
 }
 
-priv fn bench_run() -> u8 needs { std.sys.Stdio, std.sys.Env, gpu3d.GpuMetal } fails { GpuError } {
+priv fn bench_run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, gpu3d.GpuMetal } fails { GpuError } {
     out_b("gpu3d bench (release) — offscreen headless Metal, target 1280x880\n")
     let ctx = GpuContext.new()?
     let _ = bench_clear(ctx)?
@@ -810,8 +810,9 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, std.sys.Env, gpu3d.GpuMetal } f
     let okv15 = bench_v15(ctx)?
     let okv16 = bench_v16(ctx)?
     let okv18 = bench_v18(ctx)?
+    let okv20 = bench_v20(ctx)?
     ctx.drop()
-    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 && okv15 && okv16 && okv18 {
+    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 && okv15 && okv16 && okv18 && okv20 {
         out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
         0u8
     } else {
@@ -826,6 +827,6 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, std.sys.Env, gpu3d.GpuMetal } f
 /// Roots that run it:
 /// - `blood run --release gpu3d.main -- --bench` (the example entry dispatches here)
 /// - `blood test . --release -k "release bench" --show-output` (tests/bench_tests.blood)
-pub fn bench() -> u8 needs { std.sys.Stdio, std.sys.Env, gpu3d.GpuMetal } fails { GpuError } {
+pub fn bench() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, gpu3d.GpuMetal } fails { GpuError } {
     bench_run()?
 }
