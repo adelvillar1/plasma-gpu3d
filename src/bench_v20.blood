@@ -162,7 +162,7 @@ pub fn bench_v21(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal 
     }
     let tp_ms = 1.0e9
     if ok_tp {
-        let color = ctx.target_opts(TargetOpts { w: sw, h: sh, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true })?
+        let color = ctx.target_opts(TargetOpts { w: sw, h: sh, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false })?
         let vel = velocity_uniform_floats(cam.view_projection(sw.to_f32() / sh.to_f32()), 0.0, 0.0, 0.0, 0.0, 1.0 / sw.to_f32(), 1.0 / sh.to_f32(), true)
         ctx.set_velocity(vel.view_of(), true)?
         color.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?

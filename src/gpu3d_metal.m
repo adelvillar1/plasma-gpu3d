@@ -73,6 +73,10 @@ int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_l
     // v0.19.0: separate base+velocity/TAA MSL module (compiled lazily only when
     // velocity/TAA is used, so the shared module's codegen stays untouched).
     id<MTLLibrary> vel_library;
+    // v0.25.0: separate G-buffer-lite MSL module (base + g3d_mesh_gb_fs) and
+    // RT accumulation MSL module (base + g3d_rt_accum_fs).
+    id<MTLLibrary> gb_library;
+    id<MTLLibrary> rtacc_library;
     // v0.19.0: packed velocity uniform (24 floats), enabled flag and camera
     // jitter in pixels (used by every main mesh/point draw for its VP).
     float vel_params[24];
@@ -249,6 +253,15 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
     id<MTLTexture> velocity;
     id<MTLTexture> vel_msaa;
     BOOL has_velocity;
+    // v0.25.0: G-buffer-lite MRT attachments (RGBA16F, single-sample, cleared
+    // when the target has no G-buffer). has_gbuffer gates PSO selection and
+    // the extra colour attachments in begin_frame.
+    id<MTLTexture> gb_normal;
+    id<MTLTexture> gb_rough;
+    id<MTLTexture> gb_diffuse;
+    id<MTLTexture> gb_specular;
+    id<MTLTexture> gb_ray;
+    BOOL has_gbuffer;
     uint32_t samples;            // v0.7.0: 1 or 4
     BOOL depth_readable;         // v0.7.0: depth ShaderRead + resolve + readback allowed
     G3DShadowObj *shadow;
@@ -2392,6 +2405,169 @@ static NSString *const kG3DVelSource =
     @"    return float4(saturate(o), c.a);\n"
     @"}\n";
 
+// v0.25.0: G-buffer-lite MRT fragment variant (separate module, base + this
+// source). Same bindings as g3d_mesh_fs; writes the lit colour to color(0) and
+// the material G-buffer to color(1..5): normal (world xyz, a=1), roughness (r),
+// diffuse albedo (linear rgb, a=1), specular albedo / F0 (rgb, a=1), ray aux
+// (r = specular hit distance default 0, g = hit flag 0).
+static NSString *const kG3DGbSource =
+    @"struct G3DGbFragOut {\n"
+    @"    float4 c0 [[color(0)]];\n"
+    @"    float4 gn [[color(1)]];\n"
+    @"    float4 gr [[color(2)]];\n"
+    @"    float4 gd [[color(3)]];\n"
+    @"    float4 gs [[color(4)]];\n"
+    @"    float4 ga [[color(5)]];\n"
+    @"};\n"
+    @"fragment G3DGbFragOut g3d_mesh_gb_fs(G3DMeshOut in [[stage_in]],\n"
+    @"                            bool is_front [[front_facing]],\n"
+    @"                            constant G3DMeshUniforms &u [[buffer(1)]],\n"
+    @"                            constant float4 &mf [[buffer(2)]],\n"
+    @"                            texture2d<float> albedo_tex [[texture(0)]],\n"
+    @"                            texture2d<float> emissive_tex [[texture(1)]],\n"
+    @"                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                            texture2d<float> ao_tex [[texture(3)]],\n"
+    @"                            texture2d<float> normal_tex [[texture(4)]],\n"
+    @"                            texture2d<float> orm_tex [[texture(5)]],\n"
+    @"                            texture2d<float> env_sharp_tex [[texture(6)]],\n"
+    @"                            texture2d<float> env_rough_tex [[texture(7)]],\n"
+    @"                            texture2d<float> detail2_tex [[texture(8)]],\n"
+    @"                            texture2d<float> detail_tex [[texture(9)]],\n"
+    @"                            texture2d<float> probe_tex [[texture(10)]],\n"
+    @"                            sampler samp [[sampler(0)]],\n"
+    @"                            sampler shadow_samp [[sampler(1)]],\n"
+    @"                            sampler ao_samp [[sampler(2)]],\n"
+    @"                            sampler normal_samp [[sampler(3)]],\n"
+    @"                            sampler orm_samp [[sampler(4)]],\n"
+    @"                            sampler env_samp [[sampler(5)]],\n"
+    @"                            sampler detail2_samp [[sampler(6)]],\n"
+    @"                            sampler detail_samp [[sampler(7)]],\n"
+    @"                            sampler probe_samp [[sampler(8)]],\n"
+    @"                            texture2d<float> planar_tex [[texture(11)]],\n"
+    @"                            sampler planar_samp [[sampler(9)]]) {\n"
+    @"    G3DGbFragOut o;\n"
+    @"    o.c0 = g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, ao_tex,\n"
+    @"                          normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
+    @"                          detail_tex, probe_tex, samp, shadow_samp, ao_samp, normal_samp,\n"
+    @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
+    @"                          planar_tex, planar_samp);\n"
+    @"    int xflags = int(u.mat_params5.w + 0.5);\n"
+    @"    float4 alb = albedo_tex.sample(samp, in.uv);\n"
+    @"    float3 a = alb.rgb * u.tint.rgb;\n"
+    @"    if (u.mat_params2.w > 0.5) { a *= in.inst_tint; }\n"
+    @"    float rough = clamp(u.mat_params.x, 0.0, 1.0);\n"
+    @"    float spec = clamp(u.mat_params.y, 0.0, 1.0);\n"
+    @"    float metal = clamp(u.mat_params.z, 0.0, 1.0);\n"
+    @"    if ((xflags & 1) != 0) {\n"
+    @"        float4 orm = orm_tex.sample(orm_samp, in.uv);\n"
+    @"        rough = clamp(rough * clamp(orm.g, 0.0, 1.0), 0.0, 1.0);\n"
+    @"        metal = clamp(metal + clamp(orm.b, 0.0, 1.0), 0.0, 1.0);\n"
+    @"    }\n"
+    @"    float3 n = in.nrm * rsqrt(max(dot(in.nrm, in.nrm), 1e-12));\n"
+    @"    if (mf.z > 0.5 && !is_front) { n = -n; }\n"
+    @"    float3 f0 = mix(float3(0.04 * spec), a, metal);\n"
+    @"    o.gn = float4(n, 1.0);\n"
+    @"    o.gr = float4(rough, 0.0, 0.0, 1.0);\n"
+    @"    o.gd = float4(a * (1.0 - metal), 1.0);\n"
+    @"    o.gs = float4(f0, 1.0);\n"
+    @"    o.ga = float4(0.0, 0.0, 0.0, 0.0);\n"
+    @"    return o;\n"
+    @"}\n";
+
+// v0.25.0: depth-reprojected RT accumulation fragment (appended to base MSL;
+// g3d_post_vs is the fullscreen vertex). u layout (40 floats):
+//   0..16 vp_prev, 16..32 inv_vp_cur, 32 blend_min, 33 blend_max,
+//   34 clamp_gamma, 35 reset, 36 use_depth, 37 use_velocity, 38 frame_index,
+//   39 unused.
+static NSString *const kG3DRtAccumSource =
+    @"fragment float4 g3d_rt_accum_fs(G3DPostOut in [[stage_in]],\n"
+    @"                              constant float *u [[buffer(0)]],\n"
+    @"                              texture2d<float> cur [[texture(0)]],\n"
+    @"                              texture2d<float> hist [[texture(1)]],\n"
+    @"                              texture2d<float> depth_tex [[texture(2)]],\n"
+    @"                              texture2d<float> vel_tex [[texture(3)]],\n"
+    @"                              sampler s [[sampler(0)]],\n"
+    @"                              sampler ps [[sampler(1)]]) {\n"
+    @"    float2 uv = in.uv;\n"
+    @"    float4 c = cur.sample(s, uv);\n"
+    @"    bool reset = (u[35] > 0.5) || (u[38] < 0.5);\n"
+    @"    if (reset) { return c; }\n"
+    @"    float2 uv_prev = uv;\n"
+    @"    if (u[36] > 0.5) {\n"
+    @"        float d = depth_tex.sample(s, uv).r;\n"
+    @"        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);\n"
+    @"        float4x4 invp = float4x4(float4(u[16], u[17], u[18], u[19]),\n"
+    @"                                 float4(u[20], u[21], u[22], u[23]),\n"
+    @"                                 float4(u[24], u[25], u[26], u[27]),\n"
+    @"                                 float4(u[28], u[29], u[30], u[31]));\n"
+    @"        float4 wp = invp * float4(ndc, d, 1.0);\n"
+    @"        wp = wp / max(fabs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);\n"
+    @"        float4x4 vpp = float4x4(float4(u[0], u[1], u[2], u[3]),\n"
+    @"                                float4(u[4], u[5], u[6], u[7]),\n"
+    @"                                float4(u[8], u[9], u[10], u[11]),\n"
+    @"                                float4(u[12], u[13], u[14], u[15]));\n"
+    @"        float4 pc = vpp * wp;\n"
+    @"        uv_prev = float2(pc.x / max(pc.w, 1e-6) * 0.5 + 0.5,\n"
+    @"                         0.5 - pc.y / max(pc.w, 1e-6) * 0.5);\n"
+    @"    } else if (u[37] > 0.5) {\n"
+    @"        uv_prev = uv - vel_tex.sample(s, uv).xy;\n"
+    @"    }\n"
+    @"    uv_prev = clamp(uv_prev, 0.0, 1.0);\n"
+    @"    float2 texel = float2(1.0 / max(float(cur.get_width()), 1.0),\n"
+    @"                          1.0 / max(float(cur.get_height()), 1.0));\n"
+    @"    float3 mn = c.rgb;\n"
+    @"    float3 mx = c.rgb;\n"
+    @"    float3 sum = c.rgb;\n"
+    @"    float3 sq = c.rgb * c.rgb;\n"
+    @"    for (int j = -1; j <= 1; j++) {\n"
+    @"        for (int i = -1; i <= 1; i++) {\n"
+    @"            if (i == 0 && j == 0) { continue; }\n"
+    @"            float3 n = cur.sample(s, clamp(uv + float2(float(i), float(j)) * texel, 0.0, 1.0)).rgb;\n"
+    @"            mn = min(mn, n);\n"
+    @"            mx = max(mx, n);\n"
+    @"            sum += n;\n"
+    @"            sq += n * n;\n"
+    @"        }\n"
+    @"    }\n"
+    @"    float3 mean = sum / 9.0;\n"
+    @"    float3 var = max(sq / 9.0 - mean * mean, float3(0.0));\n"
+    @"    float3 sigma = sqrt(var);\n"
+    @"    float g = max(u[34], 0.0);\n"
+    @"    float3 lo = max(mn, mean - g * sigma);\n"
+    @"    float3 hi = min(mx, mean + g * sigma);\n"
+    @"    float4 h = hist.sample(ps, uv_prev);\n"
+    @"    h.rgb = clamp(h.rgb, lo, hi);\n"
+    @"    float cur_w = clamp(1.0 - u[33], u[32], 1.0);\n"
+    @"    float3 outc = mix(h.rgb, c.rgb, cur_w);\n"
+    @"    return float4(outc, c.a);\n"
+    @"}\n";
+
+static id<MTLLibrary> g3d_gb_library(G3DContextObj *c) {
+    if (c->gb_library) return c->gb_library;
+    NSError *err = nil;
+    NSString *src = [kG3DMslSource stringByAppendingString:kG3DGbSource];
+    c->gb_library = [c->device newLibraryWithSource:src options:nil error:&err];
+    if (!c->gb_library) {
+        fprintf(stderr, "gpu3d: G-buffer MSL compile failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    return c->gb_library;
+}
+
+static id<MTLLibrary> g3d_rtacc_library(G3DContextObj *c) {
+    if (c->rtacc_library) return c->rtacc_library;
+    NSError *err = nil;
+    NSString *src = [kG3DMslSource stringByAppendingString:kG3DRtAccumSource];
+    c->rtacc_library = [c->device newLibraryWithSource:src options:nil error:&err];
+    if (!c->rtacc_library) {
+        fprintf(stderr, "gpu3d: RT accumulation MSL compile failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    return c->rtacc_library;
+}
+
 static id<MTLLibrary> g3d_vel_library(G3DContextObj *c) {
     if (c->vel_library) return c->vel_library;
     NSError *err = nil;
@@ -3234,7 +3410,7 @@ static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_
 static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL blend_alpha,
                                              uint32_t samples, BOOL alpha_test, BOOL double_sided,
                                              BOOL alpha_to_coverage, BOOL instanced, BOOL velocity,
-                                             BOOL bindless) {
+                                             BOOL bindless, BOOL gbuffer) {
     // v0.10.0: the cutout/double-sided flags are part of the cache key so a
     // material never reuses a stale pipeline (the fragment shader also reads
     // them from float4 mf at buffer(2); cull mode is encoder state).
@@ -3245,20 +3421,22 @@ static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_ki
     // v0.19.0: velocity variants come from the separate base+velocity MSL
     // module, write [[color(1)]] RG16F and join the key.
     BOOL a2c_eff = alpha_to_coverage && samples > 1u;
-    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u:%d:%d:%d",
+    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u:%d:%d:%d:%d",
                      fmt_kind, blend_alpha ? 1 : 0, alpha_test ? 1 : 0,
                      double_sided ? 1 : 0, a2c_eff ? 1 : 0, samples, instanced ? 1 : 0,
-                     velocity ? 1 : 0, bindless ? 1 : 0];
+                     velocity ? 1 : 0, bindless ? 1 : 0, gbuffer ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
-    id<MTLLibrary> lib = velocity ? g3d_vel_library(c) : (bindless ? g3d_bindless_library(c) : g3d_library(c));
+    id<MTLLibrary> lib = velocity ? g3d_vel_library(c) : (bindless ? g3d_bindless_library(c)
+                        : (gbuffer ? g3d_gb_library(c) : g3d_library(c)));
     if (!lib) return nil;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
     NSString *vs_name = instanced
         ? (velocity ? @"g3d_mesh_inst_vel_vs" : @"g3d_mesh_inst_vs")
         : (velocity ? @"g3d_mesh_vel_vs" : @"g3d_mesh_vs");
     pd.vertexFunction = [lib newFunctionWithName:vs_name];
-    NSString *fs_name = velocity ? @"g3d_mesh_vel_fs" : (bindless ? @"g3d_mesh_bindless_fs" : @"g3d_mesh_fs");
+    NSString *fs_name = velocity ? @"g3d_mesh_vel_fs" : (bindless ? @"g3d_mesh_bindless_fs"
+                          : (gbuffer ? @"g3d_mesh_gb_fs" : @"g3d_mesh_fs"));
     pd.fragmentFunction = [lib newFunctionWithName:fs_name];
     if (!pd.vertexFunction || !pd.fragmentFunction) {
         fprintf(stderr, "gpu3d: mesh shader functions missing\n");
@@ -3269,6 +3447,13 @@ static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_ki
     if (velocity) {
         // v0.19.0 MRT: second colour attachment holds the per-vertex velocity.
         pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
+    }
+    if (gbuffer) {
+        // v0.25.0 G-buffer-lite MRT: 5 RGBA16F attachments (normal, rough,
+        // diffuse, specular, ray aux).
+        for (NSUInteger gbi = 1u; gbi <= 5u; gbi++) {
+            pd.colorAttachments[gbi].pixelFormat = MTLPixelFormatRGBA16Float;
+        }
     }
     if (fmt_kind != 2u) {
         if (blend_alpha) {
@@ -5333,7 +5518,7 @@ int64_t gpu3d_ctx_planar_on(uint64_t ch) {
 
 // --- targets -----------------------------------------------------------------------------------
 
-int64_t gpu3d_target_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind, uint64_t samples, uint64_t depth_readable, uint64_t velocity) {
+int64_t gpu3d_target_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind, uint64_t samples, uint64_t depth_readable, uint64_t velocity, uint64_t gbuffer) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
     if (fmt_kind > 2u) return G3D_E_FORMAT;
@@ -5348,6 +5533,9 @@ int64_t gpu3d_target_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind,
     if (fmt_kind == 2u && samples != 1u) return G3D_E_INPUT;
     // v0.19.0: a depth-only target cannot carry the velocity MRT.
     if (fmt_kind == 2u && velocity != 0u) return G3D_E_INPUT;
+    // v0.25.0: G-buffer-lite needs 5 extra colour attachments at 1x; cannot
+    // combine with depth-only or velocity (attachment slot 1 conflict).
+    if (gbuffer != 0u && (samples != 1u || fmt_kind == 2u || velocity != 0u)) return G3D_E_INPUT;
     @autoreleasepool {
         id<MTLTexture> tex = nil;
         id<MTLTexture> depth = nil;
@@ -5454,6 +5642,19 @@ int64_t gpu3d_target_new(uint64_t ch, uint64_t w, uint64_t h, uint64_t fmt_kind,
         t->velocity = vel_tex;
         t->vel_msaa = vel_msaa;
         t->has_velocity = velocity != 0u ? YES : NO;
+        if (gbuffer != 0u) {
+            MTLTextureDescriptor *gd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                          width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+            gd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            gd.storageMode = MTLStorageModePrivate;
+            t->gb_normal = [c->device newTextureWithDescriptor:gd];
+            t->gb_rough = [c->device newTextureWithDescriptor:gd];
+            t->gb_diffuse = [c->device newTextureWithDescriptor:gd];
+            t->gb_specular = [c->device newTextureWithDescriptor:gd];
+            t->gb_ray = [c->device newTextureWithDescriptor:gd];
+            if (!t->gb_normal || !t->gb_rough || !t->gb_diffuse || !t->gb_specular || !t->gb_ray) return G3D_E_ALLOC;
+            t->has_gbuffer = YES;
+        }
         t->samples = (uint32_t)samples;
         t->depth_readable = depth_readable != 0u ? YES : NO;
         t->w = (uint32_t)w;
@@ -6094,6 +6295,20 @@ int64_t gpu3d_target_begin(uint64_t ch, uint64_t tid, float r, float g, float b,
                 rp.colorAttachments[1].storeAction = MTLStoreActionStore;
                 rp.colorAttachments[1].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             }
+            if (t->has_gbuffer && t->gb_normal != nil) {
+                // v0.25.0: G-buffer-lite MRT attachments 1..5, cleared to 0 so
+                // points/quads/custom/meshlet draws leave zeros.
+                rp.colorAttachments[1].texture = t->gb_normal;
+                rp.colorAttachments[2].texture = t->gb_rough;
+                rp.colorAttachments[3].texture = t->gb_diffuse;
+                rp.colorAttachments[4].texture = t->gb_specular;
+                rp.colorAttachments[5].texture = t->gb_ray;
+                for (NSUInteger gbi = 1u; gbi <= 5u; gbi++) {
+                    rp.colorAttachments[gbi].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[gbi].storeAction = MTLStoreActionStore;
+                    rp.colorAttachments[gbi].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+                }
+            }
             rp.depthAttachment.texture = t->depth;
             rp.depthAttachment.loadAction = MTLLoadActionClear;
             // v0.7.0: keep the depth contents when depth_readable (v0.8 SSAO / readback).
@@ -6718,18 +6933,22 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     }
     uu[180] = (c->planar_tex_id != 0u) ? c->planar_strength : 0.0f;
     BOOL vel = t->has_velocity && c->vel_on != 0u;
+    // v0.25.0: G-buffer-lite variant (mesh/instanced lit draw; not combined with
+    // bindless/velocity/meshlet paths — those are rejected or fall back below).
+    BOOL gb = t->has_gbuffer;
     // v0.22.0: bindless albedo variant (not combined with the velocity MRT).
-    BOOL bindless = bl_req && !vel;
+    BOOL bindless = bl_req && !vel && !gb;
     id<MTLRenderPipelineState> pso = nil;
     if (mpipe != nil) {
         // v0.23.0: mesh/object pipeline path (single pipeline, no vertex buffers).
         if (t->samples != mpipe->samples || t->fmt_kind != mpipe->fmt_kind || groups == nil || gen == nil) {
             return G3D_E_INPUT;
         }
+        if (gb) return G3D_E_INPUT;
         pso = mpipe->pso;
     } else {
         pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples,
-                           alpha_test, double_sided, a2c, inst != nil, vel, bindless);
+                           alpha_test, double_sided, a2c, inst != nil, vel, bindless, gb);
     }
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
@@ -7287,6 +7506,191 @@ int64_t gpu3d_target_readback_depth(uint64_t ch, uint64_t tid, float *out, size_
         for (uint64_t y = 0; y < h; y++) {
             memcpy(out + y * w, src + y * bpr, (size_t)row);
         }
+        return G3D_OK;
+    }
+}
+
+// v0.25.0: decode an RGBA16F colour target to 4*w*h f32 values.
+int64_t gpu3d_target_readback_f32(uint64_t ch, uint64_t tid, float *out, size_t n_floats) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, tid);
+    if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)o;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
+    if (t->open) return G3D_E_FRAME;
+    if (!t->has_frame) return G3D_E_FRAME;
+    if (t->fmt_kind != 1u || !t->tex) return G3D_E_FORMAT;
+    uint64_t w = t->w, h = t->h;
+    uint64_t total = w * h * 4u;
+    if (!out || (uint64_t)n_floats < total) return G3D_E_INPUT;
+    uint64_t row = w * 8u; // RGBA16F = 8 bytes per texel
+    uint64_t bpr = (row + 255u) & ~255u;
+    uint64_t need = bpr * h;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [c->device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
+        if (!buf) return G3D_E_ALLOC;
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        if (!cb) return G3D_E_GPU;
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        if (!bl) return G3D_E_GPU;
+        [bl copyFromTexture:t->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
+         destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)need];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return G3D_E_READBACK;
+        const uint8_t *src = (const uint8_t *)buf.contents;
+        for (uint64_t y = 0; y < h; y++) {
+            const uint16_t *hp = (const uint16_t *)(src + y * bpr);
+            float *dp = out + y * w * 4u;
+            for (uint64_t i = 0; i < w * 4u; i++) dp[i] = (float)(*(const __fp16 *)&hp[i]);
+        }
+        return G3D_OK;
+    }
+}
+
+// v0.25.0: decode one G-buffer attachment (0 normal, 1 rough, 2 diffuse,
+// 3 specular, 4 ray) to 4*w*h f32 values.
+int64_t gpu3d_target_readback_gb(uint64_t ch, uint64_t tid, uint64_t which, float *out, size_t n_floats) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, tid);
+    if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)o;
+    if (c->batch_open != 0u) return G3D_E_FRAME;
+    if (t->open) return G3D_E_FRAME;
+    if (!t->has_frame) return G3D_E_FRAME;
+    if (!t->has_gbuffer || which > 4u) return G3D_E_FORMAT;
+    id<MTLTexture> src_tex = nil;
+    switch (which) {
+        case 0u: src_tex = t->gb_normal; break;
+        case 1u: src_tex = t->gb_rough; break;
+        case 2u: src_tex = t->gb_diffuse; break;
+        case 3u: src_tex = t->gb_specular; break;
+        default: src_tex = t->gb_ray; break;
+    }
+    if (!src_tex) return G3D_E_FORMAT;
+    uint64_t w = t->w, h = t->h;
+    uint64_t total = w * h * 4u;
+    if (!out || (uint64_t)n_floats < total) return G3D_E_INPUT;
+    uint64_t row = w * 8u;
+    uint64_t bpr = (row + 255u) & ~255u;
+    uint64_t need = bpr * h;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [c->device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
+        if (!buf) return G3D_E_ALLOC;
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        if (!cb) return G3D_E_GPU;
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        if (!bl) return G3D_E_GPU;
+        [bl copyFromTexture:src_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
+         destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)need];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return G3D_E_READBACK;
+        const uint8_t *src = (const uint8_t *)buf.contents;
+        for (uint64_t y = 0; y < h; y++) {
+            const uint16_t *hp = (const uint16_t *)(src + y * bpr);
+            float *dp = out + y * w * 4u;
+            for (uint64_t i = 0; i < w * 4u; i++) dp[i] = (float)(*(const __fp16 *)&hp[i]);
+        }
+        return G3D_OK;
+    }
+}
+
+// v0.25.0: depth-reprojected RT accumulation pass. history/current/out are
+// Rgba16f targets of the same size; depth_or_motion supplies depth (its own or
+// the current target's readable depth) and/or the velocity attachment. params
+// (40 floats): 0..16 vp_prev, 16..32 inv_vp_cur, 32 blend_min, 33 blend_max,
+// 34 clamp_gamma, 35 reset, 36 use_depth, 37 use_velocity, 38 frame_index, 39 pad.
+int64_t gpu3d_rt_accumulate(uint64_t ch, uint64_t hist_tid, uint64_t cur_tid,
+                            uint64_t depth_tid, uint64_t out_tid,
+                            const float *params, size_t n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id ho = g3d_obj_get(c, hist_tid);
+    id co = g3d_obj_get(c, cur_tid);
+    id do_ = g3d_obj_get(c, depth_tid);
+    id oo = g3d_obj_get(c, out_tid);
+    if (![ho isKindOfClass:[G3DTargetObj class]] || ![co isKindOfClass:[G3DTargetObj class]] ||
+        ![do_ isKindOfClass:[G3DTargetObj class]] || ![oo isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *hist = (G3DTargetObj *)ho;
+    G3DTargetObj *cur = (G3DTargetObj *)co;
+    G3DTargetObj *dep = (G3DTargetObj *)do_;
+    G3DTargetObj *out = (G3DTargetObj *)oo;
+    if (!params || n < 40u) return G3D_E_INPUT;
+    if (hist == cur || out == cur || out == hist) return G3D_E_INPUT;
+    if (hist->open || cur->open || dep->open || out->open) return G3D_E_FRAME;
+    if (hist->fmt_kind != 1u || cur->fmt_kind != 1u || out->fmt_kind != 1u) return G3D_E_FORMAT;
+    if (!cur->has_frame) return G3D_E_FRAME;
+    if (hist->w != cur->w || hist->h != cur->h || out->w != cur->w || out->h != cur->h) return G3D_E_INPUT;
+    for (size_t i = 0; i < 40u; i++) {
+        if (!isfinite(params[i])) return G3D_E_INPUT;
+    }
+    BOOL use_depth = params[36] > 0.5f;
+    BOOL use_vel = params[37] > 0.5f;
+    id<MTLTexture> depth_tex = nil;
+    if (use_depth) {
+        if (dep->depth_readable) depth_tex = (dep->samples > 1u) ? dep->depth_res : dep->depth;
+        else if (cur->depth_readable) depth_tex = (cur->samples > 1u) ? cur->depth_res : cur->depth;
+        if (!depth_tex) return G3D_E_FORMAT;
+    }
+    id<MTLTexture> vel_tex = nil;
+    if (use_vel) {
+        if (dep->has_velocity && dep->velocity) vel_tex = dep->velocity;
+        else if (cur->has_velocity && cur->velocity) vel_tex = cur->velocity;
+        if (!vel_tex) return G3D_E_FORMAT;
+    }
+    if (!cur->tex || !hist->tex || !out->tex) return G3D_E_FORMAT;
+    @autoreleasepool {
+        NSString *key = @"rt_accum";
+        id<MTLRenderPipelineState> pso = c->pipelines[key];
+        if (!pso) {
+            id<MTLLibrary> lib = g3d_rtacc_library(c);
+            if (!lib) return G3D_E_SHADER;
+            MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+            pd.vertexFunction = [lib newFunctionWithName:@"g3d_post_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"g3d_rt_accum_fs"];
+            if (!pd.vertexFunction || !pd.fragmentFunction) return G3D_E_PIPELINE;
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            pso = g3d_finish_pso(c, key, pd);
+            if (!pso) return G3D_E_PIPELINE;
+        }
+        float rp[40];
+        memcpy(rp, params, 40u * sizeof(float));
+        if (!hist->has_frame) {
+            rp[35] = 1.0f; // force reset: first frame / fresh history target
+        }
+        id<MTLSamplerState> samp = g3d_sampler(c);
+        if (!samp) return G3D_E_ALLOC;
+        id<MTLCommandBuffer> cb = g3d_cb_new(c);
+        if (!cb) return G3D_E_GPU;
+        MTLRenderPassDescriptor *rp_d = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp_d.colorAttachments[0].texture = out->tex;
+        rp_d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp_d.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp_d];
+        if (!enc) return G3D_E_GPU;
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentBytes:rp length:sizeof(rp) atIndex:0];
+        [enc setFragmentTexture:cur->tex atIndex:0];
+        [enc setFragmentTexture:hist->tex atIndex:1];
+        [enc setFragmentTexture:(depth_tex ? depth_tex : g3d_depth_unit_tex(c)) atIndex:2];
+        [enc setFragmentTexture:(vel_tex ? vel_tex : g3d_white_tex(c)) atIndex:3];
+        [enc setFragmentSamplerState:samp atIndex:0];
+        [enc setFragmentSamplerState:samp atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        double ms = 0.0;
+        int64_t fin = g3d_cb_finish(c, cb, "RT accumulate", &ms);
+        if (fin != G3D_OK) return fin;
+        out->gpu_ms = ms;
+        out->has_frame = YES;
+        if (!g3d_batching(c)) c->gpu_ms_last = ms;
         return G3D_OK;
     }
 }

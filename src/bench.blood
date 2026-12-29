@@ -281,7 +281,7 @@ priv fn bench_hdr_post(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.Gpu
         h: BENCH_H,
         format: .Rgba16f,
         samples: TARGET_SAMPLES_4X,
-        depth_readable: true, depth_only: false, velocity: false }
+        depth_readable: true, depth_only: false, velocity: false, gbuffer: false }
     let hdr = ctx.target_opts(opts)?
     let out = ctx.target(BENCH_W, BENCH_H)?
     let chain = ctx.post_chain()?
@@ -454,7 +454,7 @@ priv fn bench_build_ao_meshes(ctx: GpuContext) -> (Mesh, Mesh) needs { gpu3d.Gpu
 }
 
 priv fn bench_ao(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let opts = TargetOpts { w: BENCH_W, h: BENCH_H, format: .Srgba8, samples: TARGET_SAMPLES_1X, depth_readable: true, depth_only: false, velocity: false }
+    let opts = TargetOpts { w: BENCH_W, h: BENCH_H, format: .Srgba8, samples: TARGET_SAMPLES_1X, depth_readable: true, depth_only: false, velocity: false, gbuffer: false }
     let rt = ctx.target_opts(opts)?
     let (ground, box) = bench_build_ao_meshes(ctx)?
     let cam = Camera.new(
@@ -716,7 +716,7 @@ priv fn bench_cards_variant(
 /// PostChain ACES-only) comparing no-mip cutoff vs mip+Aniso8 cutoff vs
 /// mip+Aniso8+A2C. Reports wall/GPU ms per variant and gates each >= 30 fps.
 priv fn bench_cards(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let hdr = ctx.target_opts(TargetOpts { w: BENCH_W, h: BENCH_H, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false, velocity: false })?
+    let hdr = ctx.target_opts(TargetOpts { w: BENCH_W, h: BENCH_H, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
     let out = ctx.target(BENCH_W, BENCH_H)?
     let chain = ctx.post_chain()?
     let settings = PostSettings {
@@ -815,8 +815,9 @@ priv fn bench_run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, gpu3d.
     let okv22 = bench_v22(ctx)?
     let okv23 = bench_v23(ctx)?
     let okv24 = bench_v24(ctx)?
+    let okv25 = bench_v25(ctx)?
     ctx.drop()
-    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 && okv15 && okv16 && okv18 && okv20 && okv21 && okv22 && okv23 && okv24 {
+    if ok200 && ok280 && okmesh && okhdr && okao && okcards && okmat && okinst && okv13 && okv14 && okv15 && okv16 && okv18 && okv20 && okv21 && okv22 && okv23 && okv24 && okv25 {
         out_b("gate: PASS (all scenes >= 30 fps wall at 1280x880)\n")
         0u8
     } else {

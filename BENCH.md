@@ -1011,6 +1011,19 @@ v023 mesh meshlets=1024 classic_ms=0.370084 meshsh_ms=20.372833 rt256_plain_ms=0
   setup cached per scene, 2× intersection calls per ray) (KI-93).
 
 
+## v0.25.0 — G-buffer-lite MRT + depth-reprojected RT accumulation (loaded, annotated)
+
+Host: Apple M4, `blood run --release gpu3d.main -- --bench`, **host load average ~1.5–2.5** (shared machine; 1–2 warm-ups + min-of-5 GPU ms via `RenderTarget.gpu_ms_last()`):
+
+```text
+v025 gbuffer screen=1280x880 draws=6 off_gpu_ms=0.3751249751076102 on_gpu_ms=0.40241668466478586 delta_ms=0.027291709557175636
+v025 rt_accum screen=1280x880 iters=6 accum_gpu_ms=0.04991667810827494
+```
+
+- **G-buffer-lite overhead:** 6 overdraw draws of a full-screen textured lit quad into 1280×880 `Rgba16f`: 0.375 ms without G-buffer → 0.402 ms with all five `RGBA16F` attachments (**+0.027 ms**, ~7% on this overdraw-heavy micro-scene; the attachments are 45 MB of private memory).
+- **RT accumulation:** one 1280×880 `Rgba16f` depth-reprojected accumulate pass (9-tap neighbourhood statistics + history resample + clamp) **0.050 ms GPU**.
+- Correctness numbers (tests): G-buffer quad normal z 1.0 / roughness 0.2998 / diffuse 0.502,0.251,0.125 / specular 0.020; RT accum static 16-frame converged diff 0.022 DN, 0.1°/frame 8-frame pan ghost **1.50 DN** mean (0R3's screen-space blend measured 24.4 DN), hard-cut reset 0.0 DN.
+
 ## v0.24.0 — variable-rate rasterization (loaded, annotated)
 
 Host: Apple M4, `blood test . --release -k "release bench" --show-output`, **host load average 3.07 / 3.15 / 3.05** (shared machine; 2 warm-ups + min-of-5 GPU ms from `RenderTarget.gpu_ms_last()`):

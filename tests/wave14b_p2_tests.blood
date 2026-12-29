@@ -97,6 +97,7 @@ priv fn w14b2_vel_opts(w: u64, h: u64, samples: u64, depth_readable: bool) -> Ta
         depth_readable: depth_readable,
         depth_only: false,
         velocity: true,
+        gbuffer: false,
     }
 }
 

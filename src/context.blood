@@ -114,10 +114,23 @@ pub struct TargetOpts {
     /// default draw path binds one colour attachment exactly as v0.18.0.
     /// Memory: `w * h * 4` bytes (`RenderTarget.velocity_bytes`).
     pub velocity: bool
+    /// G-buffer-lite MRT (v0.25.0; default `false`): allocate five
+    /// single-sample `RGBA16F` colour attachments next to the colour target —
+    /// `colorAttachments[1..5]` = normal (world xyz, a=1), roughness (r),
+    /// diffuse albedo (linear rgb, a=1), specular albedo / F0 (rgb, a=1) and
+    /// ray aux (r = specular hit distance, g = hit flag). Lit mesh/instanced
+    /// draws into a G-buffer target use a variant fragment shader
+    /// (`g3d_mesh_gb_fs`) that writes the lit colour plus all five G-buffers;
+    /// other draws leave them cleared to 0. Requires `samples = 1`, is
+    /// incompatible with `depth_only` and `velocity` (`.BadInput`). Memory:
+    /// `w * h * 8 * 5` bytes (`RenderTarget.gb_bytes`). Full-res only (no
+    /// half-res variant; KI-96).
+    pub gbuffer: bool
 }
 
 /// Default target options for `w` x `h`: `format = .Srgba8`, `samples = 1`,
-/// `depth_readable = false`, `depth_only = false` (identical to `GpuContext.target(w, h)`).
+/// `depth_readable = false`, `depth_only = false`, `velocity = false`,
+/// `gbuffer = false` (identical to `GpuContext.target(w, h)`).
 pub fn TargetOpts.new(w: u64, h: u64) -> TargetOpts {
     TargetOpts {
         w: w,
@@ -127,6 +140,7 @@ pub fn TargetOpts.new(w: u64, h: u64) -> TargetOpts {
         depth_readable: false,
         depth_only: false,
         velocity: false,
+        gbuffer: false,
     }
 }
 
@@ -225,6 +239,9 @@ pub struct RenderTarget {
     /// True when the target has the v0.19.0 MRT velocity attachment (`RG16F`
     /// colour attachment 1). See `TargetOpts.velocity`.
     pub velocity: bool
+    /// True when the target has the v0.25.0 G-buffer-lite MRT attachments
+    /// (`colorAttachments[1..5]`, RGBA16F). See `TargetOpts.gbuffer`.
+    pub gbuffer: bool
     priv ctx: GpuContext
     priv id: u64
 }
@@ -254,7 +271,7 @@ pub fn GpuContext.target_with_format(
         .Srgba8 => 0u64
         .Rgba16f => 1u64
     }
-    let rc = GpuMetal.gpu3d_target_new(ctx.handle, w, h, kind, TARGET_SAMPLES_1X, 0u64, 0u64)
+    let rc = GpuMetal.gpu3d_target_new(ctx.handle, w, h, kind, TARGET_SAMPLES_1X, 0u64, 0u64, 0u64)
     if rc < 0i64 {
         fail map_error(rc)
     }
@@ -266,6 +283,7 @@ pub fn GpuContext.target_with_format(
         depth_readable: false,
         depth_only: false,
         velocity: false,
+        gbuffer: false,
         ctx: ctx,
         id: rc.to_u64(),
     }
@@ -307,6 +325,9 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
     if opts.depth_only && opts.velocity {
         fail .BadInput
     }
+    if opts.gbuffer && (opts.samples != TARGET_SAMPLES_1X || opts.depth_only || opts.velocity) {
+        fail .BadInput
+    }
     let kind: u64 = 0u64
     if opts.depth_only {
         kind = 2u64
@@ -318,7 +339,8 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
     }
     let dr: u64 = if opts.depth_readable || opts.depth_only { 1u64 } else { 0u64 }
     let vel: u64 = if opts.velocity { 1u64 } else { 0u64 }
-    let rc = GpuMetal.gpu3d_target_new(ctx.handle, opts.w, opts.h, kind, opts.samples, dr, vel)
+    let gb: u64 = if opts.gbuffer { 1u64 } else { 0u64 }
+    let rc = GpuMetal.gpu3d_target_new(ctx.handle, opts.w, opts.h, kind, opts.samples, dr, vel, gb)
     if rc < 0i64 {
         fail map_error(rc)
     }
@@ -330,6 +352,7 @@ pub fn GpuContext.target_opts(ctx: GpuContext, opts: TargetOpts) -> RenderTarget
         depth_readable: opts.depth_readable || opts.depth_only,
         depth_only: opts.depth_only,
         velocity: opts.velocity,
+        gbuffer: opts.gbuffer,
         ctx: ctx,
         id: rc.to_u64(),
     }
@@ -858,5 +881,95 @@ pub fn GpuContext.clear_planar(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } {
 /// True when a planar reflection texture is bound (`set_planar(.Some(..))`).
 pub fn GpuContext.planar_on(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
     GpuMetal.gpu3d_ctx_planar_on(ctx.handle) == 1i64
+}
+
+// --- v0.25.0: G-buffer-lite MRT accessors + RGBA16F readback ------------------
+
+/// Snapshot of a target's G-buffer-lite MRT state (`TargetOpts.gbuffer`).
+@derive(Copy, Eq, Show)
+pub struct GbufferInfo {
+    /// True when the target was created with `TargetOpts.gbuffer = true`.
+    pub enabled: bool
+    /// Attachment width (equal to the colour target width; full-res only).
+    pub w: u64
+    /// Attachment height.
+    pub h: u64
+    /// Total bytes of the five RGBA16F attachments (`w * h * 8 * 5`), 0 when off.
+    pub bytes: u64
+}
+
+/// Bytes of the five G-buffer-lite attachments (`w * h * 8 * 5`), or 0 when
+/// the target was not created with `TargetOpts.gbuffer` (v0.25.0).
+pub fn RenderTarget.gb_bytes(rt: RenderTarget) -> u64 {
+    if rt.gbuffer { rt.w * rt.h * 8u64 * 5u64 } else { 0u64 }
+}
+
+/// G-buffer-lite info for a target (v0.25.0).
+pub fn RenderTarget.gb_info(rt: RenderTarget) -> GbufferInfo {
+    GbufferInfo { enabled: rt.gbuffer, w: rt.w, h: rt.h, bytes: rt.gb_bytes() }
+}
+
+/// Reads an `Rgba16f` colour target as `4 * w * h` linear f32 values in RGBA
+/// order, row-major top-to-bottom (v0.25.0). The texture is decoded from
+/// `RGBA16Float` on the CPU after a blit into a shared staging buffer, so the
+/// values carry the Apple half-float store truncation (KI-21). Fails
+/// `.UnsupportedFormat` for a non-`Rgba16f` or depth-only target, `.FrameState`
+/// while open / before the first frame, `.BadHandle` for a stale target.
+pub fn RenderTarget.readback_rgba16f(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !(rt.format is .Rgba16f) || rt.depth_only {
+        fail .UnsupportedFormat
+    }
+    let n = rt.w * rt.h * 4u64
+    let buf = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        buf.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_target_readback_f32(rt.ctx.handle, rt.id, mut buf)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    buf
+}
+
+/// Reads one G-buffer-lite attachment as `4 * w * h` f32 values (v0.25.0):
+/// `which` 0 = normal (xyz, a=1), 1 = roughness (r), 2 = diffuse albedo (rgb),
+/// 3 = specular albedo / F0 (rgb), 4 = ray aux (r = specular hit distance,
+/// g = hit flag). Fails `.UnsupportedFormat` when the target has no G-buffer
+/// or `which > 4`, `.FrameState` while open / before the first frame.
+pub fn RenderTarget.readback_gb(rt: RenderTarget, which: u64) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !rt.gbuffer || which > 4u64 {
+        fail .UnsupportedFormat
+    }
+    let n = rt.w * rt.h * 4u64
+    let buf = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        buf.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_target_readback_gb(rt.ctx.handle, rt.id, which, mut buf)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    buf
+}
+
+/// Alias accessor for the packed normal attachment (channel 0).
+pub fn RenderTarget.gb_normal(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.readback_gb(0u64)?
+}
+/// Alias accessor for the roughness attachment (channel 1, value in R).
+pub fn RenderTarget.gb_rough(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.readback_gb(1u64)?
+}
+/// Alias accessor for the diffuse-albedo attachment (channel 2).
+pub fn RenderTarget.gb_diffuse(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.readback_gb(2u64)?
+}
+/// Alias accessor for the specular-albedo attachment (channel 3).
+pub fn RenderTarget.gb_specular(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.readback_gb(3u64)?
+}
+/// Alias accessor for the ray-aux attachment (channel 4).
+pub fn RenderTarget.gb_ray(rt: RenderTarget) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.readback_gb(4u64)?
 }
 

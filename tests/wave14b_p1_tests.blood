@@ -162,7 +162,7 @@ test "wave14b p1 depth-only target: no colour, readable 1x depth, typed readback
         assert centre > 0.0 && centre < 1.0
         assert corner == 1.0
         // `TargetOpts.depth_only` with 4x MSAA is a typed BadInput.
-        let bad = TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: true, velocity: false }
+        let bad = TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: TARGET_SAMPLES_4X, depth_readable: true, depth_only: true, velocity: false, gbuffer: false }
         let e = try {
             let t = ctx.target_opts(bad)?
             let _ = t.id
@@ -194,7 +194,7 @@ test "wave14b p1 equal depth gate: only fragments matching the 1x prepass depth 
 
         // ---- run A: prepass (both quads depth-only) then a far-quad draw with
         // EQUAL: it must paint only where the far quad is front-most.
-        let rt_a = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let rt_a = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
         let po = MeshOpts.default()
         rt_a.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt_a.draw_mesh_depth(near, cam, po)?
@@ -214,7 +214,7 @@ test "wave14b p1 equal depth gate: only fragments matching the 1x prepass depth 
 
         // ---- run B: same scene, far-quad draw with ALWAYS (no write): the whole
         // far quad paints, proving EQUAL is what rejected the centre.
-        let rt_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let rt_b = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
         rt_b.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt_b.draw_mesh_depth(near, cam, po)?
         rt_b.draw_mesh_depth(far, cam, po)?
@@ -229,7 +229,7 @@ test "wave14b p1 equal depth gate: only fragments matching the 1x prepass depth 
 
         // ---- run C: default depth state (LessEqualWrite) still depth-tests: the
         // near quad drawn second must win in the centre.
-        let rt_c = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let rt_c = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
         rt_c.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt_c.draw_mesh(far, cam, w14b_emit(0.0, 1.0, 0.0))?
         rt_c.draw_mesh(near, cam, w14b_emit(1.0, 0.0, 0.0))?
@@ -246,7 +246,7 @@ test "wave14b p1 equal depth gate: only fragments matching the 1x prepass depth 
         dt.draw_mesh_depth(far, cam, po)?
         dt.end_frame()?
         let d_only = dt.readback_depth_f32()?
-        let rt_d = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let rt_d = ctx.target_opts(TargetOpts { w: w, h: h, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
         rt_d.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt_d.draw_mesh_depth(near, cam, po)?
         rt_d.draw_mesh_depth(far, cam, po)?
@@ -498,7 +498,7 @@ test "wave14b p1 downsample: box mean is exact on a 2x block pattern, determinis
         let sh = 32u64
         let dw = 16u64
         let dh = 16u64
-        let src = ctx.target_opts(TargetOpts { w: sw, h: sh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
+        let src = ctx.target_opts(TargetOpts { w: sw, h: sh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
         // 4x4 blocks of 8x8 px, alternating 0.25 / 0.75 linear grey.
         let t_dark = w14b_solid_tex(ctx, 64u8, 64u8, 64u8)?     // 64/255 = 0.251 (sRGB decode)
         let t_light = w14b_solid_tex(ctx, 191u8, 191u8, 191u8)? // 191/255

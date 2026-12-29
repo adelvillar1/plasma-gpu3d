@@ -150,6 +150,7 @@ pub fn GpuContext.metalfx_target(ctx: GpuContext, w: u64, h: u64, format: Target
         depth_readable: false,
         depth_only: false,
         velocity: false,
+        gbuffer: false,
         ctx: ctx,
         id: rc.to_u64(),
     }

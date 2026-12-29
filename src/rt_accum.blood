@@ -1,0 +1,169 @@
+/// Depth-reprojected RT temporal accumulation for gpu3d (v0.25.0, Wave 15 A7-adjacent).
+///
+/// `process_rt_accumulate` blends a noisy current HDR frame with a history
+/// frame reprojected through the previous view-projection and the current
+/// depth buffer (`uv_prev = project(vp_prev * world(pos, depth))`), or through
+/// the existing velocity attachment when a depth buffer is unavailable. A 3x3
+/// neighbourhood clamp (`mean ± clamp_gamma·sigma`, bounded by min/max) rejects
+/// history that disagrees with the current frame; sky/distant pixels
+/// (`depth >= 0.99999`) reproject through the far plane (camera-only
+/// reprojection). The caller ping-pongs history/accumulation targets; the
+/// helper owns no history textures and does not retire them (post-chain
+/// targets stay caller-owned).
+namespace gpu3d
+
+/// Options for `process_rt_accumulate` (v0.25.0).
+///
+/// Defaults: `blend_min 0.1`, `blend_max 0.9` (current weight
+/// `clamp(1 - blend_max, blend_min, 1)`), `clamp_gamma 1.0`, `reset true`,
+/// `frame_index 0` (frame 0 always resets), identity matrices, depth
+/// reprojection on.
+@derive(Copy)
+pub struct RtAccumOpts {
+    /// Minimum current-frame weight (clamp floor).
+    pub blend_min: f32
+    /// Maximum history weight ceiling: current weight is
+    /// `clamp(1 - blend_max, blend_min, 1)`.
+    pub blend_max: f32
+    /// Neighbourhood clamp width around `mean ± gamma * sigma` (0 = tight).
+    pub clamp_gamma: f32
+    /// Force a history reset this frame (hard cut / camera jump / JD change).
+    pub reset: bool
+    /// Monotonic frame index (0 = first frame → reset).
+    pub frame_index: u64
+    /// Previous frame's un-jittered camera view-projection.
+    pub vp_prev: geom.Mat4
+    /// Inverse of the current frame's un-jittered camera view-projection.
+    pub inv_vp_cur: geom.Mat4
+    /// Use depth-based world reprojection when a readable depth is available
+    /// (`true` default).
+    pub use_depth: bool
+    /// Use the velocity attachment (`depth_or_motion` or `current` with
+    /// `TargetOpts.velocity`) when depth reprojection is off/unavailable.
+    pub use_velocity: bool
+}
+
+/// Default accumulation options: 0.1/0.9 blend, clamp gamma 1.0, reset on,
+/// frame 0, identity matrices, depth reprojection preferred.
+pub fn RtAccumOpts.default() -> RtAccumOpts {
+    RtAccumOpts {
+        blend_min: 0.1,
+        blend_max: 0.9,
+        clamp_gamma: 1.0,
+        reset: true,
+        frame_index: 0u64,
+        vp_prev: geom.Mat4.identity(),
+        inv_vp_cur: geom.Mat4.identity(),
+        use_depth: true,
+        use_velocity: false,
+    }
+}
+
+/// True when `opts` has valid accumulation settings (v0.25.0): finite blends
+/// in `[0, 1]` with `blend_min <= blend_max`, finite `clamp_gamma >= 0`, and
+/// finite matrix entries when depth reprojection is enabled.
+pub fn rt_accum_opts_valid(opts: RtAccumOpts) -> bool {
+    let ok = opts.blend_min >= 0.0 && opts.blend_min <= 1.0
+    let ok = ok && opts.blend_max >= 0.0 && opts.blend_max <= 1.0
+    let ok = ok && opts.blend_min <= opts.blend_max
+    let ok = ok && opts.clamp_gamma - opts.clamp_gamma == 0.0 && opts.clamp_gamma >= 0.0
+    if !ok {
+        return false
+    }
+    if !opts.use_depth {
+        return true
+    }
+    for i in 0..16u64 {
+        let a = opts.vp_prev.m[i]
+        let b = opts.inv_vp_cur.m[i]
+        if a - a != 0.0 || b - b != 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Bytes of one `RGBA16F` ping-pong accumulation target for a `w x h` frame
+/// (`w * h * 8`).
+pub fn rt_accum_target_bytes(w: u64, h: u64) -> u64 {
+    w * h * 8u64
+}
+
+/// Depth-reprojected temporal accumulation (v0.25.0): blends `history`
+/// (previous accumulated frame) with `current` into `out`, reprojecting
+/// history through `depth_or_motion`.
+///
+/// `history`, `current` and `out` are 1x `Rgba16f` targets of the same size,
+/// `out` distinct from `history` and `current`; `depth_or_motion` is the
+/// target that supplies the depth (`depth_readable` on it or on `current`, 1x
+/// or 4x resolved) and/or the velocity attachment (`TargetOpts.velocity`).
+/// Reprojection: depth path reconstructs the world position from NDC + depth
+/// with `opts.inv_vp_cur` and projects it with `opts.vp_prev` (sky depth
+/// `>= 0.99999` uses the far plane, i.e. camera-only rotation); velocity path
+/// uses `uv_prev = uv - velocity`. History is clamped to the 3x3 current
+/// neighbourhood (`mean ± clamp_gamma·sigma` inside min/max). Reset (returns
+/// the current frame) when `opts.reset`, `opts.frame_index == 0`, or history
+/// has no completed frame. Deterministic byte-identical across runs.
+///
+/// Failures: `.BadInput` for size mismatch, non-finite/invalid options, or
+/// when no depth/velocity source is available; `.UnsupportedFormat` for a
+/// non-`Rgba16f` target; `.FrameState` for an open frame or a missing current
+/// frame; `.BadHandle` for stale targets.
+pub fn process_rt_accumulate(
+    history: RenderTarget,
+    current: RenderTarget,
+    depth_or_motion: RenderTarget,
+    out: RenderTarget,
+    opts: RtAccumOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !(history.format is .Rgba16f) || !(current.format is .Rgba16f) || !(out.format is .Rgba16f) {
+        fail .UnsupportedFormat
+    }
+    if history.w != current.w || history.h != current.h || out.w != current.w || out.h != current.h {
+        fail .BadInput
+    }
+    if out.id == history.id || out.id == current.id || history.id == current.id {
+        fail .BadInput
+    }
+    if !rt_accum_opts_valid(opts) {
+        fail .BadInput
+    }
+    let d_depth = depth_or_motion.depth_readable || current.depth_readable
+    let d_vel = depth_or_motion.velocity || current.velocity
+    let use_depth: bool = opts.use_depth && d_depth
+    let use_vel: bool = !use_depth && d_vel
+    if !use_depth && !use_vel {
+        fail .BadInput
+    }
+    let params = Vec.with_capacity<f32>(40u64)
+    for i in 0..16u64 {
+        params.push(opts.vp_prev.m[i])
+    }
+    for i in 0..16u64 {
+        params.push(opts.inv_vp_cur.m[i])
+    }
+    params.push(opts.blend_min)
+    params.push(opts.blend_max)
+    params.push(opts.clamp_gamma)
+    params.push(if opts.reset { 1.0 } else { 0.0 })
+    params.push(if use_depth { 1.0 } else { 0.0 })
+    params.push(if use_vel { 1.0 } else { 0.0 })
+    params.push(opts.frame_index.to_f32())
+    params.push(0.0)
+    let depth_tid: u64 = if depth_or_motion.depth_readable || depth_or_motion.velocity {
+        depth_or_motion.id
+    } else {
+        current.id
+    }
+    let rc = GpuMetal.gpu3d_rt_accumulate(
+        history.ctx.handle,
+        history.id,
+        current.id,
+        depth_tid,
+        out.id,
+        params,
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}

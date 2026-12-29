@@ -254,7 +254,7 @@ test "wave13 pure: 192-float tail, extra flags 1024/4096/8192, Aerial.new_sky" {
 test "wave13 frame batch: one command buffer byte-identical, timings, readback refused" {
     provide { std.sys.Host, gpu3d.GpuMetal } {
         let ctx = GpuContext.new()?
-        let hdr = ctx.target_opts(TargetOpts { w: 96u64, h: 64u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: 96u64, h: 64u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
         let out = ctx.target(96u64, 64u64)?
         let ground = w13_ground(ctx, 30.0)?
         let cam = w13_cam([0.0, 8.0, 18.0], [0.0, 0.0, 0.0], 0.9)
@@ -399,7 +399,7 @@ test "wave13 frame batch: one command buffer byte-identical, timings, readback r
 test "wave13 frame batch: pass tags fold shadow, prepass, ao, scene, ssr, post" {
     provide { std.sys.Host, gpu3d.GpuMetal } {
         let ctx = GpuContext.new()?
-        let hdr = ctx.target_opts(TargetOpts { w: 64u64, h: 48u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: 64u64, h: 48u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false })?
         let out = ctx.target(64u64, 48u64)?
         let ground = w13_ground(ctx, 30.0)?
         let cam = w13_cam([0.0, 8.0, 18.0], [0.0, 0.0, 0.0], 0.9)

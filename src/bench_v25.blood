@@ -1,0 +1,181 @@
+/// v0.25.0 feature bench scene (Wave 15 batch 3): G-buffer-lite MRT overhead
+/// and depth-reprojected RT accumulation cost at 1280×880. Min-of-N GPU ms
+/// after warm-ups via `RenderTarget.gpu_ms_last()`. Called from `bench_run`.
+namespace gpu3d
+
+const B25_FRAMES: u64 = 5
+const B25_WARMUP: u64 = 1
+const B25_DRAWS: u64 = 6
+const B25_ACCUM_ITERS: u64 = 6
+
+priv fn b25_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b25_grad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 64u64 * 64u64 * 4u64
+    let v = Vec.with_capacity<u8>(n)
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            let r = x * 4u64
+            let g = y * 4u64
+            v.push(if r > 255u64 { 255u8 } else { r.to_u8() })
+            v.push(if g > 255u64 { 255u8 } else { g.to_u8() })
+            v.push(96u8)
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 64u64, 64u64, false)?
+}
+
+priv fn b25_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(-3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn b25_opts(tex: Texture, gbuffer: bool, depth_readable: bool) -> TargetOpts {
+    TargetOpts { w: 1280u64, h: 880u64, format: .Rgba16f, samples: 1u64, depth_readable: depth_readable, depth_only: false, velocity: false, gbuffer: gbuffer }
+}
+
+pub fn bench_v25(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let W = 1280u64
+    let H = 880u64
+    let tex = b25_grad_tex(ctx)?
+    let quad = b25_quad(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.2, 0.2, 0.2]
+    o.roughness = 0.35
+    o.specular = 0.5
+    o.depth_write = false
+    o.depth_func = .Always
+
+    let rt_off = ctx.target_opts(b25_opts(tex, false, false))?
+    let rt_on = ctx.target_opts(b25_opts(tex, true, false))?
+    // warmup
+    let w = 0u64
+    while w < B25_WARMUP {
+        rt_off.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k = 0u64
+        while k < B25_DRAWS {
+            rt_off.draw_mesh(quad, cam, o)?
+            k += 1u64
+        }
+        rt_off.end_frame()?
+        rt_on.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k2 = 0u64
+        while k2 < B25_DRAWS {
+            rt_on.draw_mesh(quad, cam, o)?
+            k2 += 1u64
+        }
+        rt_on.end_frame()?
+        w += 1u64
+    }
+    let off_min = 1.0e9
+    let on_min = 1.0e9
+    let i = 0u64
+    while i < B25_FRAMES {
+        rt_off.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k = 0u64
+        while k < B25_DRAWS {
+            rt_off.draw_mesh(quad, cam, o)?
+            k += 1u64
+        }
+        rt_off.end_frame()?
+        let g0 = rt_off.gpu_ms_last()
+        rt_on.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k2 = 0u64
+        while k2 < B25_DRAWS {
+            rt_on.draw_mesh(quad, cam, o)?
+            k2 += 1u64
+        }
+        rt_on.end_frame()?
+        let g1 = rt_on.gpu_ms_last()
+        if g0 < off_min { off_min = g0 }
+        if g1 < on_min { on_min = g1 }
+        i += 1u64
+    }
+
+    // RT accumulation cost: 1280×880 Rgba16f current/history/out, static pose.
+    let cur = ctx.target_opts(b25_opts(tex, false, true))?
+    let hist = ctx.target_opts(b25_opts(tex, false, true))?
+    let outp = ctx.target_opts(b25_opts(tex, false, true))?
+    cur.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    cur.draw_mesh(quad, cam, o)?
+    cur.end_frame()?
+    let aspect = W.to_f32() / H.to_f32()
+    let vp = cam.view_projection(aspect)
+    let inv = match geom.Mat4.inverse(vp) {
+        .Some(m) => m
+        .None => geom.Mat4.identity()
+    }
+    let ao = RtAccumOpts.default()
+    ao.vp_prev = vp
+    ao.inv_vp_cur = inv
+    ao.frame_index = 2u64
+    ao.reset = false
+    // seed history with one reset frame
+    ao.reset = true
+    process_rt_accumulate(hist, cur, cur, outp, ao)?
+    ao.reset = false
+    let accum_min = 1.0e9
+    let j = 0u64
+    while j < B25_ACCUM_ITERS {
+        process_rt_accumulate(hist, cur, cur, outp, ao)?
+        let gm = outp.gpu_ms_last()
+        if gm < accum_min { accum_min = gm }
+        j += 1u64
+    }
+    let ok = off_min > 0.0 && off_min < 1.0e8 && on_min > 0.0 && on_min < 1.0e8 && accum_min > 0.0 && accum_min < 1.0e8
+    b25_out("v025 gbuffer screen=${W}x${H} draws=${B25_DRAWS} off_gpu_ms=${off_min} on_gpu_ms=${on_min} delta_ms=${on_min - off_min}\n")
+    b25_out("v025 rt_accum screen=${W}x${H} iters=${B25_ACCUM_ITERS} accum_gpu_ms=${accum_min}\n")
+    outp.release()?
+    hist.release()?
+    cur.release()?
+    rt_on.release()?
+    rt_off.release()?
+    quad.release(ctx)?
+    tex.release(ctx)?
+    ok
+}

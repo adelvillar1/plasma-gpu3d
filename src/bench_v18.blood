@@ -87,10 +87,10 @@ priv fn b18_tile(ctx: GpuContext, base: u8) -> Texture needs { gpu3d.GpuMetal } 
 /// Linear-HDR downsample: a 2x HDR source rendered at 1280x880 and downsampled
 /// to 640x440 with Box2x2 and Lanczos2 (the SSAA flow keeps bloom/tonemap at 1x).
 priv fn b18_downsample(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
-    let src = ctx.target_opts(TargetOpts { w: B18_W, h: B18_H, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
+    let src = ctx.target_opts(TargetOpts { w: B18_W, h: B18_H, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
     let dw = B18_W / 2u64
     let dh = B18_H / 2u64
-    let dst = ctx.target_opts(TargetOpts { w: dw, h: dh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
+    let dst = ctx.target_opts(TargetOpts { w: dw, h: dh, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
     let quad = b18_quad(ctx, 6.0, 0.0)?
     let tile = b18_tile(ctx, 96u8)?
     let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 8.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9f32, 0.1, 100.0)
@@ -233,7 +233,7 @@ priv fn b18_rt_trace(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMe
 priv fn b18_taa(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
     let w = B18_W
     let h = B18_H
-    let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true })?
+    let hdr = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false })?
     let out = ctx.target(w, h)?
     let chain = ctx.post_chain()?
     let quad = b18_quad(ctx, 6.0, 0.0)?

@@ -95,7 +95,7 @@ pub extern service GpuMetal {
     fn gpu3d_rate_map_physical_to_screen(ctx: u64, rid: u64, layer: u64, x: f32, y: f32, mut out: [f32]) -> i64 = "gpu3d_rate_map_physical_to_screen"
     fn gpu3d_ctx_set_rate_map(ctx: u64, rid: u64, layer: u64) -> i64 = "gpu3d_ctx_set_rate_map"
 
-    fn gpu3d_target_new(ctx: u64, w: u64, h: u64, format: u64, samples: u64, depth_readable: u64, velocity: u64) -> i64 = "gpu3d_target_new"
+    fn gpu3d_target_new(ctx: u64, w: u64, h: u64, format: u64, samples: u64, depth_readable: u64, velocity: u64, gbuffer: u64) -> i64 = "gpu3d_target_new"
     fn gpu3d_target_free(ctx: u64, id: u64) -> i64 = "gpu3d_target_free"
     fn gpu3d_target_texture_ptr(ctx: u64, id: u64) -> u64 = "gpu3d_target_texture_ptr"
     fn gpu3d_target_begin(ctx: u64, id: u64, r: f32, g: f32, b: f32, a: f32, depth: f32) -> i64 = "gpu3d_target_begin"
@@ -103,6 +103,11 @@ pub extern service GpuMetal {
     fn gpu3d_target_gpu_ms(ctx: u64, id: u64) -> f64 = "gpu3d_target_gpu_ms"
     fn gpu3d_target_readback(ctx: u64, id: u64, mut out: [u8]) -> i64 = "gpu3d_target_readback"
     fn gpu3d_target_readback_depth(ctx: u64, id: u64, mut out: [f32]) -> i64 = "gpu3d_target_readback_depth"
+    // v0.25.0: decode an RGBA16F colour target / G-buffer attachment to 4*w*h f32.
+    fn gpu3d_target_readback_f32(ctx: u64, id: u64, mut out: [f32]) -> i64 = "gpu3d_target_readback_f32"
+    fn gpu3d_target_readback_gb(ctx: u64, id: u64, which: u64, mut out: [f32]) -> i64 = "gpu3d_target_readback_gb"
+    // v0.25.0: depth-reprojected RT accumulation pass.
+    fn gpu3d_rt_accumulate(ctx: u64, hist: u64, cur: u64, depth_tid: u64, out: u64, params: [f32]) -> i64 = "gpu3d_rt_accumulate"
     // v0.19.0: decode the RG16F velocity attachment into 2*w*h floats (UV units).
     fn gpu3d_target_readback_velocity(ctx: u64, id: u64, mut out: [f32]) -> i64 = "gpu3d_target_readback_velocity"
 

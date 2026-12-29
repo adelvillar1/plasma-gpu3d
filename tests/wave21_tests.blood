@@ -255,6 +255,7 @@ priv fn w21_temporal_seq(ctx: GpuContext) -> (f64, u64, u64) needs { gpu3d.GpuMe
         depth_readable: true,
         depth_only: false,
         velocity: true,
+        gbuffer: false,
     }
     let color = ctx.target_opts(opts)?
     let dst = ctx.metalfx_target(w * 2u64, h * 2u64, .Srgba8)?
@@ -312,7 +313,7 @@ test "wave15 v021 metalfx temporal: 16-frame jitter+velocity+depth sequence is v
             _ => 2u64
         }
         assert e_fmt == 1u64
-        let good = ctx.target_opts(TargetOpts { w: 64u64, h: 44u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true })?
+        let good = ctx.target_opts(TargetOpts { w: 64u64, h: 44u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false })?
         good.begin_frame([0.1, 0.2, 0.3, 1.0], 1.0)?
         good.end_frame()?
         let no_vel = ctx.target_with_format(64u64, 44u64, .Rgba16f)?

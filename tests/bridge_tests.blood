@@ -180,7 +180,7 @@ test "post chain output reads back and presents through the pkg/ui bridge" {
         // Old KI-5 (Rgba16f has no readback/presentation) is closed by routing
         // HDR through PostChain into an Srgba8 target, which reads back and
         // presents through pkg/ui exactly like any other Srgba8 target.
-        let hdr = ctx.target_opts(TargetOpts { w: 320u64, h: 220u64, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false })?
+        let hdr = ctx.target_opts(TargetOpts { w: 320u64, h: 220u64, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
         let out = ctx.target(320u64, 220u64)?
         let chain = ctx.post_chain()?
         let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return U[0];\n}\n"

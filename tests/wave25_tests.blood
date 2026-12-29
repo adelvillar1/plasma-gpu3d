@@ -1,0 +1,468 @@
+/// Wave 15 feature batch 3 — v0.25.0: G-buffer-lite MRT + depth-reprojected RT
+/// accumulation.
+///
+/// - G-buffer: a known-material quad writes normal/roughness/diffuse/specular/
+///   ray attachments (tolerance-checked), repeatable byte-identical, memory
+///   accounting, defaults off, typed validation errors.
+/// - RT accumulation: static 16-frame convergence ≤ 1.5 DN, deterministic
+///   across two runs; 0.1°/frame pan ghost ≤ 3 DN mean; hard-cut reset;
+///   typed errors; default blend values.
+namespace gpu3d
+
+priv fn w25_absdiff(a: f32, b: f32) -> f32 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn w25_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Quad in the plane z = `z`, half-size `half`, normal +Z, UV 0..1.
+priv fn w25_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Solid linear texture (w×h) of one RGB value.
+priv fn w25_solid_tex(ctx: GpuContext, w: u64, h: u64, r: u8, g: u8, b: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = w * h * 4u64
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..(w * h) {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(255u8)
+    }
+    ctx.texture(v.view_of(), w, h, false)?
+}
+
+/// 32×32 linear checker/ramp pattern (contrast for the pan-ghost probe).
+priv fn w25_pattern_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let w = 32u64
+    let h = 32u64
+    let v = Vec.with_capacity<u8>(w * h * 4u64)
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let checker = (((x / 8u64) + (y / 8u64)) % 2u64) == 0u64
+            let ramp = x * 8u64
+            let r = if checker { 180u64 + ramp / 4u64 } else { 40u64 + ramp / 8u64 }
+            let g = if checker { 60u64 + ramp / 4u64 } else { 160u64 + ramp / 8u64 }
+            let b = if checker { 90u64 } else { 210u64 }
+            v.push(r.to_u8())
+            v.push(g.to_u8())
+            v.push(b.to_u8())
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), w, h, false)?
+}
+
+priv fn w25_cam_yaw(yaw: f32) -> Camera {
+    let d = 4.0f32
+    let s = std.f64.sin(yaw.to_f64()).to_f32()
+    let c = std.f64.cos(yaw.to_f64()).to_f32()
+    Camera.new(
+        geom.Vec3.new(s.to_f64() * d.to_f64(), 0.0, c.to_f64() * d.to_f64()),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.9,
+        0.1,
+        200.0,
+    )
+}
+
+priv fn w25_emit_tex(tex: Texture, r: f32, g: f32, b: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [r, g, b]
+    o
+}
+
+priv fn w25_gb_opts(w: u64, h: u64) -> TargetOpts {
+    TargetOpts {
+        w: w,
+        h: h,
+        format: .Rgba16f,
+        samples: 1u64,
+        depth_readable: true,
+        depth_only: false,
+        velocity: false,
+        gbuffer: true,
+    }
+}
+
+test "wave25 gbuffer pure + validation: info/bytes, typed errors, defaults off" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target_opts(w25_gb_opts(32u64, 24u64))?
+        assert rt.gbuffer
+        assert rt.gb_bytes() == 32u64 * 24u64 * 8u64 * 5u64
+        let inf = rt.gb_info()
+        assert inf.enabled && inf.w == 32u64 && inf.h == 24u64 && inf.bytes == rt.gb_bytes()
+        // defaults off: no gbuffer attachments
+        let off = ctx.target(32u64, 24u64)?
+        assert !off.gbuffer && off.gb_bytes() == 0u64
+        let e_gb = try { let _ = off.readback_gb(0u64)?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_gb == 1u64
+        // gbuffer cannot combine with MSAA / velocity / depth-only
+        let o1 = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 4u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: true }
+        let e1 = try { let _ = ctx.target_opts(o1)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e1 == 1u64
+        let o2 = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: true }
+        let e2 = try { let _ = ctx.target_opts(o2)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e2 == 1u64
+        let o3 = TargetOpts { w: 16u64, h: 16u64, format: .Srgba8, samples: 1u64, depth_readable: true, depth_only: true, velocity: false, gbuffer: true }
+        let e3 = try { let _ = ctx.target_opts(o3)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e3 == 1u64
+        // readback before any frame -> FrameState; invalid channel -> UnsupportedFormat
+        let e_fr = try { let _ = rt.readback_gb(0u64)?; 0u64 } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fr == 1u64
+        rt.release()?
+        off.release()?
+        ctx.drop()
+    }
+}
+
+test "wave25 gbuffer quad: normal, roughness, diffuse, specular read back within tolerance and repeatable" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let rt = ctx.target_opts(w25_gb_opts(w, h))?
+        let tex = w25_solid_tex(ctx, 4u64, 4u64, 128u8, 64u8, 32u8)?
+        let mesh = w25_quad(ctx, 1.0, 0.0)?
+        let cam = w25_cam_yaw(0.0)
+        let o = MeshOpts.default()
+        o.albedo = .Some(tex)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.1, 0.1, 0.1]
+        o.roughness = 0.3
+        o.specular = 0.5
+        o.metallic = 0.0
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        let nrm = rt.gb_normal()?
+        let rough = rt.gb_rough()?
+        let diff = rt.gb_diffuse()?
+        let spec = rt.gb_specular()?
+        let ray = rt.gb_ray()?
+        assert nrm.len() == w * h * 4u64
+        assert w25_absdiff(nrm[px + 2u64], 1.0) <= 0.01
+        assert w25_absdiff(nrm[px + 0u64], 0.0) <= 0.01
+        assert w25_absdiff(rough[px], 0.3) <= 0.01
+        // linear texture bytes 128/64/32 -> 0.50196/0.25098/0.12549
+        assert w25_absdiff(diff[px], 128.0 / 255.0) <= 0.02
+        assert w25_absdiff(diff[px + 1u64], 64.0 / 255.0) <= 0.02
+        assert w25_absdiff(diff[px + 2u64], 32.0 / 255.0) <= 0.02
+        assert w25_absdiff(spec[px], 0.02) <= 0.01
+        assert w25_absdiff(ray[px], 0.0) <= 0.001
+        // repeatable byte-identical on a second frame
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, cam, o)?
+        rt.end_frame()?
+        let nrm2 = rt.gb_normal()?
+        let diff2 = rt.gb_diffuse()?
+        let same = 1u64
+        for i in 0..nrm.len() {
+            if nrm[i] != nrm2[i] || diff[i] != diff2[i] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        w25_out("w25 gbuffer normal_z=${nrm[px + 2u64]} rough=${rough[px]} diffuse_r=${diff[px]} spec_r=${spec[px]} bytes=${rt.gb_bytes()}\n")
+        mesh.release(ctx)?
+        tex.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+priv fn w25_accum_frame(
+    cur: RenderTarget,
+    hist: RenderTarget,
+    out: RenderTarget,
+    mesh: Mesh,
+    cam: Camera,
+    o: MeshOpts,
+    vp_prev: geom.Mat4,
+    vp_cur: geom.Mat4,
+    w: u64,
+    h: u64,
+    frame_index: u64,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    cur.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    cur.draw_mesh(mesh, cam, o)?
+    cur.end_frame()?
+    let inv = match geom.Mat4.inverse(vp_cur) {
+        .Some(m) => m
+        .None => fail .BadInput
+    }
+    let opts = RtAccumOpts.default()
+    opts.vp_prev = vp_prev
+    opts.inv_vp_cur = inv
+    opts.frame_index = frame_index
+    opts.reset = frame_index == 0u64
+    process_rt_accumulate(hist, cur, cur, out, opts)?
+}
+
+priv fn w25_mean_diff_dn(a: Vec<f32>, b: Vec<f32>, w: u64, h: u64) -> f64 {
+    let sum = 0.0
+    let n = w * h
+    let i = 0u64
+    while i < n {
+        let p = i * 4u64
+        sum += w25_absdiff(a[p], b[p]).to_f64()
+        sum += w25_absdiff(a[p + 1u64], b[p + 1u64]).to_f64()
+        sum += w25_absdiff(a[p + 2u64], b[p + 2u64]).to_f64()
+        i += 1u64
+    }
+    sum / (n.to_f64() * 3.0) * 255.0
+}
+
+priv fn w25_ghost_pan(ctx: GpuContext, mesh: Mesh, pat: Texture, w: u64, h: u64) -> f64 needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let aspect = w.to_f32() / h.to_f32()
+    let opts = w25_gb_opts(w, h)
+    opts.gbuffer = false
+    let cur = ctx.target_opts(opts)?
+    let hist = ctx.target_opts(opts)?
+    let out = ctx.target_opts(opts)?
+    let o = MeshOpts.default()
+    o.albedo = .Some(pat)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [1.0, 1.0, 1.0]
+    // 8 frames panning 0.1 deg per frame; ping-pong history/out.
+    let frames = 8u64
+    let step = 0.1 * 3.14159265358979 / 180.0
+    let mut_h = hist
+    let mut_o = out
+    let i = 0u64
+    let prev_vp = w25_cam_yaw(0.0).view_projection(aspect)
+    let last_vp = prev_vp
+    while i < frames {
+        let yaw = (i.to_f64() * step).to_f32()
+        let cam = w25_cam_yaw(yaw)
+        let vp = cam.view_projection(aspect)
+        let vp_prev = if i == 0u64 { vp } else { last_vp }
+        w25_accum_frame(cur, mut_h, mut_o, mesh, cam, o, vp_prev, vp, w, h, i)?
+        let tmp = mut_h
+        mut_h = mut_o
+        mut_o = tmp
+        last_vp = vp
+        i += 1u64
+    }
+    // mut_h holds the final accumulated frame; render a fresh single frame at the final pose.
+    let cam_last = w25_cam_yaw(((frames - 1u64).to_f64() * step).to_f32())
+    let mut_single = mut_o
+    mut_single.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    mut_single.draw_mesh(mesh, cam_last, o)?
+    mut_single.end_frame()?
+    let acc = mut_h.readback_rgba16f()?
+    let single = mut_single.readback_rgba16f()?
+    let d = w25_mean_diff_dn(acc, single, w, h)
+    w25_out("w25 rt_accum pan ghost mean_dn=${d}\n")
+    cur.release()?
+    hist.release()?
+    out.release()?
+    d
+}
+
+test "wave25 rt accum: static 16-frame convergence, determinism, pan ghost <= 3 DN, hard-cut reset" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let aspect = w.to_f32() / h.to_f32()
+        let pat = w25_pattern_tex(ctx)?
+        let mesh = w25_quad(ctx, 1.5, 0.0)?
+        let base_opts = TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false }
+        let cur = ctx.target_opts(base_opts)?
+        let hist = ctx.target_opts(base_opts)?
+        let out = ctx.target_opts(base_opts)?
+        let cam = w25_cam_yaw(0.0)
+        let vp = cam.view_projection(aspect)
+        let o = MeshOpts.default()
+        o.albedo = .Some(pat)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.05, 0.05, 0.05]
+        o.emissive = [0.1, 0.05, 0.02]
+        // Static 16-frame accumulation, twice for determinism.
+        let run_static = 0u64
+        let acc1: Vec<f32> = Vec.with_capacity<f32>(4u64)
+        let acc2: Vec<f32> = Vec.with_capacity<f32>(4u64)
+        while run_static < 2u64 {
+            let mut_h = hist
+            let mut_o = out
+            let i = 0u64
+            while i < 16u64 {
+                w25_accum_frame(cur, mut_h, mut_o, mesh, cam, o, vp, vp, w, h, i)?
+                let tmp = mut_h
+                mut_h = mut_o
+                mut_o = tmp
+                i += 1u64
+            }
+            let res = mut_h.readback_rgba16f()?
+            if run_static == 0u64 {
+                for k in 0..res.len() {
+                    acc1.push(res[k])
+                }
+            } else {
+                for k in 0..res.len() {
+                    acc2.push(res[k])
+                }
+            }
+            run_static += 1u64
+        }
+        // 1-spp (single frame at same pose) reference.
+        cur.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        cur.draw_mesh(mesh, cam, o)?
+        cur.end_frame()?
+        let single = cur.readback_rgba16f()?
+        let conv_dn = w25_mean_diff_dn(acc1, single, w, h)
+        assert conv_dn <= 1.5
+        let det = 1u64
+        for k in 0..acc1.len() {
+            if acc1[k] != acc2[k] {
+                det = 0u64
+            }
+        }
+        assert det == 1u64
+        // Pan ghost probe (0.1 deg/frame).
+        let ghost = w25_ghost_pan(ctx, mesh, pat, w, h)?
+        assert ghost <= 3.0
+        // Hard-cut reset: red history -> green current with reset.
+        let red = w25_solid_tex(ctx, 4u64, 4u64, 255u8, 0u8, 0u8)?
+        let green = w25_solid_tex(ctx, 4u64, 4u64, 0u8, 255u8, 0u8)?
+        let o_red = w25_emit_tex(red, 1.0, 0.0, 0.0)
+        let o_green = w25_emit_tex(green, 0.0, 1.0, 0.0)
+        let i2 = 0u64
+        let mut_h2 = hist
+        let mut_o2 = out
+        while i2 < 4u64 {
+            w25_accum_frame(cur, mut_h2, mut_o2, mesh, cam, o_red, vp, vp, w, h, i2)?
+            let tmp2 = mut_h2
+            mut_h2 = mut_o2
+            mut_o2 = tmp2
+            i2 += 1u64
+        }
+        // hard cut to green
+        cur.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        cur.draw_mesh(mesh, cam, o_green)?
+        cur.end_frame()?
+        let inv2 = match geom.Mat4.inverse(vp) {
+            .Some(m) => m
+            .None => geom.Mat4.identity()
+        }
+        let ro = RtAccumOpts.default()
+        ro.vp_prev = vp
+        ro.inv_vp_cur = inv2
+        ro.frame_index = 5u64
+        ro.reset = true
+        process_rt_accumulate(mut_h2, cur, cur, mut_o2, ro)?
+        let cut_res = mut_o2.readback_rgba16f()?
+        let cut_single = cur.readback_rgba16f()?
+        let cut_dn = w25_mean_diff_dn(cut_res, cut_single, w, h)
+        assert cut_dn <= 0.5
+        w25_out("w25 rt_accum static mean_dn=${conv_dn} ghost_dn=${ghost} cut_reset_dn=${cut_dn} det=${det}\n")
+        red.release(ctx)?
+        green.release(ctx)?
+        pat.release(ctx)?
+        mesh.release(ctx)?
+        cur.release()?
+        hist.release()?
+        out.release()?
+        ctx.drop()
+    }
+}
+
+test "wave25 rt accum options pure: defaults, validation, target bytes" {
+    let o = RtAccumOpts.default()
+    assert o.blend_min == 0.1 && o.blend_max == 0.9 && o.clamp_gamma == 1.0
+    assert o.reset && o.frame_index == 0u64 && o.use_depth && !o.use_velocity
+    assert rt_accum_opts_valid(o)
+    let bad = RtAccumOpts.default()
+    bad.blend_min = 0.8
+    bad.blend_max = 0.2
+    assert !rt_accum_opts_valid(bad)
+    let bad2 = RtAccumOpts.default()
+    bad2.clamp_gamma = 0.0 / 0.0
+    assert !rt_accum_opts_valid(bad2)
+    assert rt_accum_target_bytes(64u64, 32u64) == 64u64 * 32u64 * 8u64
+    // resolution mismatch fails BadInput
+    provide { gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let o1 = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false }
+        let o2 = TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: false, gbuffer: false }
+        let a = ctx.target_opts(o1)?
+        let b = ctx.target_opts(o2)?
+        let opts = RtAccumOpts.default()
+        let e = try { process_rt_accumulate(a, a, a, b, opts)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e == 1u64
+        a.release()?
+        b.release()?
+        ctx.drop()
+    }
+}
