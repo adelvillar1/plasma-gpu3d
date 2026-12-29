@@ -559,6 +559,16 @@ pub struct MeshOpts {
     /// (`.BadInput` otherwise). Extra-flag bit **131072**, draw flag bit
     /// **2048**. Not combined with the bindless/velocity/G-buffer variants.
     pub decal_depth_equal: bool
+    /// BC5 normal-map reconstruction (v0.31.0; default `false`). When `true`
+    /// and a normal map is bound, the sampled XY are treated as a BC5
+    /// `RG` pair and `nz = sqrt(max(0, 1 - nx² - ny²))` is reconstructed
+    /// before `normal_strength` is applied (a BC5 map stores only XY; its
+    /// blue channel would otherwise decode z = -1). With `false` the map is
+    /// read as RGB = n*0.5+1 and the stored z is used (v0.12 path). Extra-flag
+    /// bit **262144**. Ignored when no normal map is bound or
+    /// `normal_strength = 0`; not used by Wave 15 content (available for the
+    /// Wave 16 A/B).
+    pub normal_xy_only: bool
 }
 
 /// Linear aerial fog applied to a lit mesh per draw (v0.4.0, extended v0.5.0):
@@ -682,6 +692,7 @@ pub fn MeshOpts.default() -> MeshOpts {
         bindless_textures: false,
         bindless_slot: 0u64,
         decal_depth_equal: false,
+        normal_xy_only: false,
     }
 }
 

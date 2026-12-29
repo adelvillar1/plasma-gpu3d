@@ -1,0 +1,381 @@
+/// Wave 15 Phase L2 — gpu3d v0.31.0: `TexFormat` / `.bcn` container / BC7-BC5-BC4
+/// upload, bindless BCn, RT-slice typed rejection and `normal_xy_only`.
+namespace gpu3d
+
+priv fn w31_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// One BC7 mode-6 block that decodes to the flat colour (128, 64, 32, 254):
+/// mode bits, 7-bit endpoints (all channels even so the endpoint p-bit is 0),
+/// p-bits 0, anchor index 0, 15 x 4-bit indices 0.
+priv fn w31_bc7_solid_block(mut v: Vec<u8>) {
+    v.push(64u8)
+    v.push(32u8)
+    v.push(16u8)
+    v.push(4u8)
+    v.push(130u8)
+    v.push(64u8)
+    v.push(254u8)
+    v.push(127u8)
+    for _ in 0..8u64 {
+        v.push(0u8)
+    }
+}
+
+/// One BC4 block that decodes every texel to `c` (`r0 == r1 == c`, indices 0).
+priv fn w31_bc4_solid_block(mut v: Vec<u8>, c: u8) {
+    v.push(c)
+    v.push(c)
+    for _ in 0..6u64 {
+        v.push(0u8)
+    }
+}
+
+/// 8x8 single-level BCn image (four 4x4 blocks of the same solid block).
+priv fn w31_img_bc7() -> BcnImage {
+    let data = Vec.with_capacity<u8>(107u64)
+    for _ in 0..43u64 {
+        data.push(0u8)
+    }
+    for _ in 0..4u64 {
+        w31_bc7_solid_block(mut data)
+    }
+    let levels = Vec.with_capacity<BcnLevel>(1u64)
+    levels.push(BcnLevel { w: 8u64, h: 8u64, offset: 43u64, size: 64u64 })
+    BcnImage { w: 8u64, h: 8u64, format: .Bc7, srgb: false, wrap: false, levels: levels, data: data }
+}
+
+priv fn w31_img_bc5(r: u8, g: u8) -> BcnImage {
+    let data = Vec.with_capacity<u8>(107u64)
+    for _ in 0..43u64 {
+        data.push(0u8)
+    }
+    for _ in 0..4u64 {
+        w31_bc4_solid_block(mut data, r)
+        w31_bc4_solid_block(mut data, g)
+    }
+    let levels = Vec.with_capacity<BcnLevel>(1u64)
+    levels.push(BcnLevel { w: 8u64, h: 8u64, offset: 43u64, size: 64u64 })
+    BcnImage { w: 8u64, h: 8u64, format: .Bc5, srgb: false, wrap: false, levels: levels, data: data }
+}
+
+priv fn w31_img_bc4(c: u8) -> BcnImage {
+    let data = Vec.with_capacity<u8>(75u64)
+    for _ in 0..43u64 {
+        data.push(0u8)
+    }
+    for _ in 0..4u64 {
+        w31_bc4_solid_block(mut data, c)
+    }
+    let levels = Vec.with_capacity<BcnLevel>(1u64)
+    levels.push(BcnLevel { w: 8u64, h: 8u64, offset: 43u64, size: 32u64 })
+    BcnImage { w: 8u64, h: 8u64, format: .Bc4, srgb: false, wrap: false, levels: levels, data: data }
+}
+
+/// 8x8 RGBA8 solid texture.
+priv fn w31_solid_tex(ctx: GpuContext, r: u8, g: u8, b: u8, a: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    for _ in 0..64u64 {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(a)
+    }
+    ctx.texture(v.view_of(), 8u64, 8u64, false)?
+}
+
+priv fn w31_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-1.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    pos.push(-1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w31_cam() -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 200.0)
+}
+
+priv fn w31_render(ctx: GpuContext, mesh: Mesh, tex: Texture, bindless: bool) -> png.Image needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rt = ctx.target(32u64, 24u64)?
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    if bindless {
+        o.bindless_textures = true
+        o.bindless_slot = 0u64
+    }
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(mesh, w31_cam(), o)?
+    rt.end_frame()?
+    let img = rt.readback_rgba8()?
+    rt.release()?
+    img
+}
+
+test "wave31 bcn container: magic/layout round trip, level sizes, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        // 8x8 BC7: header 19 + one 24-byte entry + 4 blocks * 16 = 107 bytes.
+        let file = bcn_build(w31_img_bc7())?
+        assert file.len() == 107u64
+        assert file[0] == 66u8 && file[1] == 67u8 && file[2] == 78u8 && file[3] == 49u8
+        assert file[4] == 1u8 && file[5] == 0u8 && file[6] == 0u8
+        let parsed = bcn_parse(file.view_of())?
+        assert parsed.w == 8u64 && parsed.h == 8u64 && parsed.format is .Bc7
+        assert !parsed.srgb && !parsed.wrap && parsed.levels.len() == 1u64
+        assert parsed.levels[0].offset == 43u64 && parsed.levels[0].size == 64u64
+        // rebuild is deterministic
+        let again = bcn_build(parsed)?
+        assert again.len() == file.len()
+        let same = 1u64
+        for i in 0..file.len() {
+            if file[i] != again[i] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        // two-level chain: 8x8 + 4x4 BC7 = 64 + 16
+        assert bcn_level_size(8u64, 8u64, .Bc7) == 64u64
+        assert bcn_level_size(4u64, 4u64, .Bc7) == 16u64
+        assert bcn_level_size(5u64, 3u64, .Bc4) == 16u64
+        assert bcn_level_count(8u64, 8u64) == 4u64
+        assert bcn_chain_bytes(8u64, 8u64, .Bc7) == 64u64 + 16u64 + 16u64 + 16u64
+        assert texture_level_bytes(8u64, 8u64, .Bc7, 0u64) == 64u64
+        assert texture_level_bytes(8u64, 8u64, .Rgba8, 0u64) == 256u64
+        // typed errors
+        let bad_file = Vec.with_capacity<u8>(file.len())
+        for i in 0..file.len() {
+            bad_file.push(if i == 0u64 { 65u8 } else { file[i] })
+        }
+        let e_magic = try { let _ = bcn_parse(bad_file.view_of())?; 0u64 } catch {
+            BcnError.BadMagic => 1u64
+            _ => 2u64
+        }
+        assert e_magic == 1u64
+        let e_trunc = try { let _ = bcn_parse(file.view_range(0u64, 60u64))?; 0u64 } catch {
+            BcnError.Truncated => 1u64
+            _ => 2u64
+        }
+        assert e_trunc == 1u64
+        // sRGB is BC7-only
+        let img = w31_img_bc5(100u8, 150u8)
+        img.srgb = true
+        let e_srgb = try { let _ = bcn_build(img)?; 0u64 } catch {
+            BcnError.BadFormat => 1u64
+            _ => 2u64
+        }
+        assert e_srgb == 1u64
+        // wrong level dimensions
+        let bad = w31_img_bc7()
+        bad.levels[0].w = 4u64
+        let e_lv = try { let _ = bcn_build(bad)?; 0u64 } catch {
+            BcnError.BadLevel => 1u64
+            _ => 2u64
+        }
+        assert e_lv == 1u64
+        w30_out("w31 bcn file_bytes=${file.len()} level0=${parsed.levels[0].size} roundtrip=${same}\n")
+        w30_out("w31 bcn errors magic=${e_magic} trunc=${e_trunc} srgb=${e_srgb} level=${e_lv}\n")
+    }
+}
+
+priv fn w31_psnr(a: png.Image, b: png.Image) -> f64 {
+    let se = 0.0
+    let n = 0u64
+    for i in 0..a.rgba.len() {
+        if i % 4u64 != 3u64 {
+            let d = a.rgba[i].to_f64() - b.rgba[i].to_f64()
+            se += d * d
+            n += 1u64
+        }
+    }
+    let mse = se / n.to_f64()
+    if mse <= 0.0 {
+        return 99.0
+    }
+    10.0 * std.f64.log10(255.0 * 255.0 / mse)
+}
+
+priv fn w31_maxdiff(a: png.Image, b: png.Image) -> u64 {
+    let m = 0u64
+    for i in 0..a.rgba.len() {
+        let da = a.rgba[i].to_f64()
+        let db = b.rgba[i].to_f64()
+        let d = if da > db { da - db } else { db - da }
+        if d.to_u64() > m {
+            m = d.to_u64()
+        }
+    }
+    m
+}
+
+test "wave31 BC7/BC5/BC4 upload renders within PSNR 40 dB of the RGBA8 source and reports level bytes" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = w31_quad(ctx)?
+        // BC7 (128,64,32,254) vs the RGBA8 twin
+        let bcn7 = ctx.texture_from_bcn(w31_img_bc7(), TextureOpts.new(8u64, 8u64))?
+        assert bcn7.format is .Bc7 && bcn7.block_bytes == 16u64 && bcn7.mip_levels == 1u64
+        assert Texture.bytes(bcn7) == 64u64
+        let ref7 = w31_solid_tex(ctx, 128u8, 64u8, 32u8, 254u8)?
+        let i_bcn = w31_render(ctx, mesh, bcn7, false)?
+        let i_ref = w31_render(ctx, mesh, ref7, false)?
+        let psnr7 = w31_psnr(i_bcn, i_ref)
+        let md7 = w31_maxdiff(i_bcn, i_ref)
+        assert psnr7 >= 40.0
+        assert md7 <= 2u64
+        // BC5 (100,150,0) vs RGBA8
+        let bcn5 = ctx.texture_from_bcn(w31_img_bc5(100u8, 150u8), TextureOpts.new(8u64, 8u64))?
+        assert bcn5.format is .Bc5 && bcn5.block_bytes == 16u64 && Texture.bytes(bcn5) == 64u64
+        let ref5 = w31_solid_tex(ctx, 100u8, 150u8, 0u8, 255u8)?
+        let i5 = w31_render(ctx, mesh, bcn5, false)?
+        let r5 = w31_render(ctx, mesh, ref5, false)?
+        let psnr5 = w31_psnr(i5, r5)
+        assert psnr5 >= 40.0
+        // BC4 (77,0,0) vs RGBA8
+        let bcn4 = ctx.texture_from_bcn(w31_img_bc4(77u8), TextureOpts.new(8u64, 8u64))?
+        assert bcn4.format is .Bc4 && bcn4.block_bytes == 8u64 && Texture.bytes(bcn4) == 32u64
+        let ref4 = w31_solid_tex(ctx, 77u8, 0u8, 0u8, 255u8)?
+        let i4 = w31_render(ctx, mesh, bcn4, false)?
+        let r4 = w31_render(ctx, mesh, ref4, false)?
+        let psnr4 = w31_psnr(i4, r4)
+        assert psnr4 >= 40.0
+        // RGBA8 texture_opts rejects a compressed format
+        let px8 = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+        for _ in 0..64u64 {
+            px8.push(128u8)
+            px8.push(64u8)
+            px8.push(32u8)
+            px8.push(254u8)
+        }
+        let e_fmt = try {
+            let _ = ctx.texture_opts(px8.view_of(), TextureOpts { w: 8u64, h: 8u64, srgb: false, wrap: false, mip: .None, format: .Bc7 })?;
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fmt == 1u64
+        w30_out("w31 bcn render psnr_bc7=${psnr7} maxdiff=${md7} psnr_bc5=${psnr5} psnr_bc4=${psnr4}\n")
+        mesh.release(ctx)?
+        bcn7.release(ctx)?
+        bcn5.release(ctx)?
+        bcn4.release(ctx)?
+        ref7.release(ctx)?
+        ref5.release(ctx)?
+        ref4.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave31 bindless BCn draw is byte-identical to the fixed-bind BCn draw; RT slices reject BCn" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = w31_quad(ctx)?
+        let bcn7 = ctx.texture_from_bcn(w31_img_bc7(), TextureOpts.new(8u64, 8u64))?
+        let fixed_img = w31_render(ctx, mesh, bcn7, false)?
+        ctx.bindless_init(4u64)?
+        ctx.bindless_set_texture(0u64, bcn7, .Clamp)?
+        let bl_img = w31_render(ctx, mesh, bcn7, true)?
+        let same = w31_maxdiff(fixed_img, bl_img)
+        assert same == 0u64
+        // RT material slices cannot transcode BCn -> typed UnsupportedFormat
+        // (an sRGB BC7 texture passes the srgb=true material pre-check, so the
+        // failure comes from the bridge's compressed-format rejection).
+        let img_s = w31_img_bc7()
+        img_s.srgb = true
+        let opts_s = TextureOpts.new(8u64, 8u64)
+        opts_s.srgb = true
+        opts_s.format = .Bc7
+        let bcn7s = ctx.texture_from_bcn(img_s, opts_s)?
+        let mat = RtMaterial.mesh_uv(bcn7s, 0.5)
+        let part = rt_part_material(mesh, mat)
+        let parts = Vec.with_capacity<RtPart>(1u64)
+        parts.push(part)
+        let e_rt = try {
+            let _ = ctx.rt_scene_hits(parts.view_of())?;
+            0u64
+        } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            GpuError.BadInput { .. } => 3u64
+            _ => 2u64
+        }
+        assert e_rt == 1u64
+        w30_out("w31 bcn bindless_maxdiff=${same} rt_slice_err=${e_rt}\n")
+        mesh.release(ctx)?
+        bcn7.release(ctx)?
+        bcn7s.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave31 normal_xy_only reconstructs z from a BC5 normal map" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let mesh = w31_quad(ctx)?
+        // BC5 normal map with XY = 0.6 (stored 0.8 -> 204/255); blue is 0.
+        let nmap = ctx.texture_from_bcn(w31_img_bc5(204u8, 204u8), TextureOpts.new(8u64, 8u64))?
+        let rt = ctx.target(32u64, 24u64)?
+        let off = MeshOpts.default()
+        off.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        off.sun_color = [1.0, 1.0, 1.0]
+        off.ambient = [0.0, 0.0, 0.0]
+        off.normal_texture = .Some(nmap)
+        off.normal_strength = 1.0
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, w31_cam(), off)?
+        rt.end_frame()?
+        let i_off = rt.readback_rgba8()?
+        let on = MeshOpts.default()
+        on.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        on.sun_color = [1.0, 1.0, 1.0]
+        on.ambient = [0.0, 0.0, 0.0]
+        on.normal_texture = .Some(nmap)
+        on.normal_strength = 1.0
+        on.normal_xy_only = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(mesh, w31_cam(), on)?
+        rt.end_frame()?
+        let i_on = rt.readback_rgba8()?
+        let px = ((24u64 / 2u64) * 32u64 + 16u64) * 4u64
+        assert i_on.rgba[px].to_u64() > i_off.rgba[px].to_u64() + 20u64
+        w30_out("w31 normal_xy_only off=${i_off.rgba[px]} on=${i_on.rgba[px]}\n")
+        nmap.release(ctx)?
+        mesh.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

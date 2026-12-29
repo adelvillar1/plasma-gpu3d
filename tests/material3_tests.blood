@@ -249,7 +249,7 @@ priv fn m3_detail_normal_split_tex() -> Vec<u8> {
 }
 
 priv fn m3_dummy_tex() -> Texture {
-    Texture { id: 7u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None }
+    Texture { id: 7u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None, format: .Rgba8, block_bytes: 4u64, level_bytes: 64u64 }
 }
 
 /// Fills one face cell of an EnvAtlas sharp or rough atlas with a solid colour.

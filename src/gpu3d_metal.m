@@ -350,6 +350,11 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
     uint32_t wrap;
     uint32_t mip_mode;   // v0.11.0: 0 None, 1 Linear, 2 Aniso4, 3 Aniso8
     uint32_t mip_levels; // v0.11.0: 1 for non-mip textures
+    // v0.31.0: storage format (0 RGBA8, 1 BC7, 2 BC5, 3 BC4). BCn textures
+    // are upload-only and are rejected by the RT material-slice path.
+    uint32_t fmt;
+    uint32_t block_bytes;
+    uint64_t level_bytes;
 }
 @end
 
@@ -1296,6 +1301,11 @@ static NSString *const kG3DMslSource =
     "            float3 nm = float3(0.0, 0.0, 1.0);\n"
     "            if (has_nmap) {\n"
     "                nm = normal_tex.sample(normal_samp, in.uv).rgb * 2.0 - 1.0;\n"
+    "                if ((xflags & 262144) != 0) {\n"
+    "                    // v0.31.0 BC5: reconstruct z from the raw stored XY.\n"
+    "                    float xy2 = clamp(dot(nm.xy, nm.xy), 0.0, 1.0);\n"
+    "                    nm.z = sqrt(1.0 - xy2);\n"
+    "                }\n"
     "                nm.xy *= u.mat_params2.x;\n"
     "            }\n"
     "            if (detail_nrm) {\n"
@@ -4849,6 +4859,9 @@ static int64_t g3d_rt_scene_new_hits_impl(uint64_t ch, const uint64_t *mesh_ids,
             if (tex_ids[i] != 0u) {
                 id to = g3d_obj_get(c, tex_ids[i]);
                 if (![to isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
+                // v0.31.0: compressed (BCn) sources cannot be blitted into an
+                // RGBA8 slice; a GPU BC7 decode kernel is a Wave 16 item.
+                if (((G3DTextureObj *)to)->fmt != 0u) return G3D_E_FORMAT;
                 rec->slice = (uint32_t)slice_srcs.count;
                 [slice_srcs addObject:(G3DTextureObj *)to];
             }
@@ -7144,6 +7157,77 @@ int64_t gpu3d_tex_free(uint64_t ch, uint64_t texid) {
     if (![o isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
     [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:texid]];
     return G3D_OK;
+}
+
+// v0.31.0: BCn upload with a pre-baked mip chain. `info` is 4 u64 per level
+// (w, h, offset, size) indexing `data`; fmt 1 BC7, 2 BC5, 3 BC4. One
+// replaceRegion per level, no generateMipmaps; sRGB BC7 only.
+int64_t gpu3d_tex_new_bcn(uint64_t ch, const uint8_t *data, size_t n_bytes,
+                          const uint64_t *info, size_t n_info,
+                          uint64_t n_levels, uint64_t fmt, uint64_t srgb,
+                          uint64_t wrap, uint64_t mip_mode) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (!data || n_bytes == 0u || !info || n_levels == 0u || n_levels > 16u) return G3D_E_INPUT;
+    if (n_info < n_levels * 4u) return G3D_E_INPUT;
+    if (fmt < 1u || fmt > 3u) return G3D_E_INPUT;
+    if (srgb != 0u && fmt != 1u) return G3D_E_INPUT;
+    if (mip_mode > 3u || wrap > 1u) return G3D_E_INPUT;
+    uint64_t block = (fmt == 3u) ? 8u : 16u;
+    MTLPixelFormat pf = MTLPixelFormatInvalid;
+    if (fmt == 1u) pf = srgb != 0u ? MTLPixelFormatBC7_RGBAUnorm_sRGB : MTLPixelFormatBC7_RGBAUnorm;
+    else if (fmt == 2u) pf = MTLPixelFormatBC5_RGUnorm;
+    else pf = MTLPixelFormatBC4_RUnorm;
+    uint64_t w = info[0];
+    uint64_t h = info[1];
+    if (w == 0u || h == 0u || w > G3D_MAX_DIM || h > G3D_MAX_DIM || w * h > G3D_MAX_PIXELS) return G3D_E_INPUT;
+    // Validate the whole table before allocating.
+    uint64_t total = 0u;
+    for (size_t i = 0; i < (size_t)n_levels; i++) {
+        uint64_t lw = info[i * 4u];
+        uint64_t lh = info[i * 4u + 1u];
+        uint64_t off = info[i * 4u + 2u];
+        uint64_t size = info[i * 4u + 3u];
+        if (lw == 0u || lh == 0u) return G3D_E_INPUT;
+        uint64_t want = ((lw + 3u) / 4u) * ((lh + 3u) / 4u) * block;
+        if (size != want) return G3D_E_INPUT;
+        if (off > (uint64_t)n_bytes || size > (uint64_t)n_bytes - off) return G3D_E_INPUT;
+        total += size;
+    }
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+        td.textureType = MTLTextureType2D;
+        td.pixelFormat = pf;
+        td.width = (NSUInteger)w;
+        td.height = (NSUInteger)h;
+        td.mipmapLevelCount = (NSUInteger)n_levels;
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [c->device newTextureWithDescriptor:td];
+        if (!tex) return G3D_E_ALLOC;
+        for (size_t i = 0; i < (size_t)n_levels; i++) {
+            uint64_t lw = info[i * 4u];
+            uint64_t lh = info[i * 4u + 1u];
+            uint64_t off = info[i * 4u + 2u];
+            uint64_t bpr = ((lw + 3u) / 4u) * block;
+            [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)lw, (NSUInteger)lh)
+                   mipmapLevel:(NSUInteger)i
+                     withBytes:(const void *)(data + off)
+                   bytesPerRow:(NSUInteger)bpr];
+        }
+        G3DTextureObj *t = [[G3DTextureObj alloc] init];
+        t->tex = tex;
+        t->w = (uint32_t)w;
+        t->h = (uint32_t)h;
+        t->srgb = (uint32_t)srgb;
+        t->wrap = (uint32_t)wrap;
+        t->mip_mode = (uint32_t)mip_mode;
+        t->mip_levels = (uint32_t)n_levels;
+        t->fmt = (uint32_t)fmt;
+        t->block_bytes = (uint32_t)block;
+        t->level_bytes = total;
+        return (int64_t)g3d_obj_put(c, t);
+    }
 }
 
 // --- draws -------------------------------------------------------------------------------------

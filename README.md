@@ -54,10 +54,17 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.30.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.31.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.31.0 adds the **Wave 15 Phase L2 compressed-texture pipeline** (opt-in; every default path untouched → byte-identical to v0.30.0, all 199 prior tests and pinned hashes unchanged; 203 tests):
+- **`TexFormat { Rgba8, Bc7, Bc5, Bc4 }`** (`src/buffers.blood`): `TextureOpts.format` (default `.Rgba8`; the RGBA8 upload paths reject a compressed format `.BadInput`), and `Texture` gains `format`, `block_bytes` (16 BC7/BC5, 8 BC4) and `level_bytes` (sum over stored levels; `Texture.bytes(tex)` returns it). Pure helpers `texture_level_bytes(w, h, format, level)` and `tex_format_block_bytes(format)`. This is a **consumer-visible struct-literal change** (every `Texture { … }` literal must add the three fields).
+- **`.bcn` container** (`src/bcn.blood`, pure): `BcnImage { w, h, format, srgb, wrap, levels, data }`, `BcnLevel { w, h, offset, size }`, `bcn_parse(bytes)` / `bcn_build(img)` with typed `BcnError` (magic, format, size, truncation, level layout) and magic `BCN1`, format codes 1 BC7 / 2 BC5 / 3 BC4, little-endian header + per-level table + block-padded payload (partial trailing block allowed, exact mip-chain dimensions enforced). Helpers `bcn_level_size`, `bcn_level_count`, `bcn_chain_bytes`, `bcn_level_dim`.
+- **`GpuContext.texture_from_bcn(img, opts)`**: uploads `BC7_RGBAUnorm(_sRGB)` / `BC5_RGUnorm` / `BC4_RUnorm` with **one `replaceRegion` per pre-baked level** (`bytesPerRow = ceil(w/4)·block_bytes`), no `generateMipmaps`; the sampler follows `opts.mip` (`.None`/`.Linear`/`.Aniso4/8`) and `opts.wrap`; sRGB only for BC7. Bindless accepts BCn (fixed-bind and bindless BC7 draws are byte-identical). RT material slices reject a BCn source with typed `.UnsupportedFormat` (no GPU BC7 decode in v0.31 — Wave 16 item).
+- **`MeshOpts.normal_xy_only`** (extra-flag 262144, default off): the lit shader reconstructs `nz = sqrt(max(0, 1 − nx² − ny²))` from a BC5 normal map's XY before `normal_strength`; the default path keeps the stored z (byte-identical). Available for the Wave 16 A/B, unused by Wave 15 content.
+- Verification: BC7/BC5/BC4 solid-block textures render **PSNR 99.0 dB / max diff 0** against their RGBA8 twins (BC7 mode-6 solid block, BC4 `r0 = r1` blocks); container round trip 107 B / deterministic; bindless BCn max diff 0; RT slice `.UnsupportedFormat`; `normal_xy_only` on-vs-off 0 → 192 DN under a +Z sun. Limits/KIs: KI-105 (BCn format limits), KI-106 (RT slices), KI-107 (`normal_xy_only` semantics). No bench row (upload-only feature; first-frame delta is measured in the app pass).
 
 v0.30.0 adds the **Wave 15 Phase L1 renderer-v2 foundation** (opt-in; every default path is untouched → byte-identical to v0.29.0, all 194 prior tests and pinned hashes unchanged; 199 tests):
 - **Single-pass G-buffer + velocity target**: `TargetOpts { gbuffer: true, velocity: true }` is allowed at 1× (was `.BadInput`) — the five G-buffer-lite attachments stay at `colorAttachments[1..5]` and the `RG16F` velocity moves to **`colorAttachments[6]`**. Lit/instanced draws into it use the new `g3d_mesh_gb_vel_fs` fragment (separate base+velocity MSL module) writing the same G-buffer values and the per-vertex velocity in one pass. New accessors: `RenderTarget.mrt_bytes()` (`velocity_bytes + gb_bytes`, `w*h*44`), `RenderTarget.gb_with_velocity()`, `RenderTarget.velocity_texture() -> Texture`, `RenderTarget.depth_texture() -> Texture`. `RenderTarget.readback_velocity` / `readback_gb(0..4)` work unchanged; memory 45 MiB @1280×880 (40 G-buffer + 4.3 velocity).
@@ -1652,6 +1659,17 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.31.0: compressed texture formats, `.bcn` container, BCn upload, `normal_xy_only` (`src/buffers.blood`, `src/bcn.blood`, `src/draw.blood`, `src/pack.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/rt.blood` via the bridge, `tests/wave31_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `TexFormat { Rgba8, Bc7, Bc5, Bc4 }`, `TextureOpts.format`, `Texture { …, format, block_bytes, level_bytes }`, `Texture.bytes(tex) -> u64` | Storage format (default RGBA8), per-block bytes (16 BC7/BC5, 8 BC4) and total level bytes; `texture_level_bytes(w, h, format, level)` / `tex_format_block_bytes(format)` pure helpers. |
+| `BcnImage { w, h, format, srgb, wrap, levels, data }`, `BcnLevel { w, h, offset, size }`, `bcn_parse(bytes) -> BcnImage`, `bcn_build(img) -> Vec<u8>`, `BcnError { BadMagic, BadFormat, BadSize, Truncated, BadLevel, SizeMismatch }` | Pure `.bcn` container (`BCN1`): header 19 B + 24 B per level + block-padded payload, little-endian; exact mip-chain dims and level sizes validated; `BCN_HEADER_BYTES`, `BCN_LEVEL_ENTRY_BYTES`, `BCN_MAX_LEVELS` 16. |
+| `GpuContext.texture_from_bcn(ctx, img, opts) -> Texture` | BC7/BC5/BC4 upload with pre-baked levels (one `replaceRegion` per level, no GPU mip generation), sampler from `opts.mip`/`opts.wrap`, sRGB only BC7. Bindless accepts the texture; RT material slices reject it `.UnsupportedFormat`. |
+| `MeshOpts.normal_xy_only: bool` | BC5 normal-map reconstruction (`nz` from XY) before `normal_strength`; extra-flag 262144; default off. |
+
+FFI: `gpu3d_tex_new_bcn(ctx, data, level_info, n_levels, fmt, srgb, wrap, mip_mode)` (level_info = 4 u64 per level: w, h, offset, size).
+
 ### v0.30.0: combined G-buffer + velocity target, depth-equal decal draw (`src/context.blood`, `src/draw.blood`, `src/pack.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v30.blood`, `tests/wave30_tests.blood`)
 
 | Signature | Meaning |
@@ -2491,6 +2509,8 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **Compressed textures (v0.31.0):** BC7/BC5/BC4 are upload-only from a `.bcn` image — no GPU `generateMipmaps` (the chain must be pre-baked; a partial chain is sampled over its stored levels), no BC1/2/3/6, no RGBA16F BCn, sRGB only for BC7, `bytesPerRow` = `ceil(w/4)·block_bytes` with a partial trailing block allowed. The `.bcn` container carries one image per file (no arrays/cubes/KTX2, no metadata), enforces the exact mip-chain dimensions and block-padded level sizes, and `bcn_parse` copies the whole file (~2× transient memory). Bindless samples BCn normally, but RT material slices **cannot** transcode a BCn source (`.UnsupportedFormat`) — a GPU BC7 decode kernel is a Wave 16 item for RT glass. `Texture` gained three fields (consumer-visible struct literals). See KI-105/KI-106.
+- **`normal_xy_only` (v0.31.0):** reconstructs z from the sampled XY before `normal_strength`; useful with BC5 maps only (an RGBA8 map loses its authored z), and the detail-normal addend still runs after it. Not used by Wave 15 content. See KI-107.
 - **Combined G-buffer + velocity (v0.30.0):** 1× single-sample only (`samples = 4` / `depth_only` → `.BadInput`); full-res (MetalFX inputs are source-scale; the half-res AO/SSGI pass is the consumer's); 7 colour attachments (0 colour, 1–5 G-buffer, 6 velocity); the G-buffer values are written only by lit mesh/instanced draws (`g3d_mesh_gb_vel_fs`), points/quads/custom/meshlet draws leave them cleared; velocity requires `GpuContext.set_velocity(..., on = true)` and the velocity-enabled PSOs. The tier-2 bindless G-buffer variant is **not implemented** — bindless draws on a G-buffer target fall back to the fixed albedo path (their G-buffer stays 0) and are rejected on a combined target (KI-104). No MetalFX/RT consumer decodes the combined target's G-buffer at half-res.
 - **Depth-equal decal (v0.30.0):** view-space metres compared against a 1× depth texture sampled at the pixel centre (nearest sampler); a per-fragment discard under 4× MSAA, so decal edges can fringe where a sloped receiver's per-sample depth differs by more than ε (ε 0.02 m default recommendation; raise, do not lift geometry). Depth reconstruction assumes the gpu3d perspective camera (`w = −z_view`, Metal `[0, 1]` depth); the bound depth must come from a `depth_readable`/`depth_only` target that already has a completed frame. `ε = 0` matches only bit-identical reconstruction. Not combined with bindless/velocity/G-buffer draws, and the decal draw is not a shadow caster. See KI-102/KI-103.
 
@@ -3455,6 +3475,16 @@ window):
   range, 3 drawables, display sync, typed errors` (paused true, 30–120/60,
   `max_drawable_count` 3, `display_sync` true, 640×480, pause/rate setters, `.BadInput`
   validation).
+- `tests/wave31_tests.blood` (4, v0.31.0, headless Metal): `wave31 bcn
+  container: magic/layout round trip, level sizes, typed errors` (107-byte
+  8×8 BC7 file, deterministic rebuild, level-size/chain helpers, `.BadMagic` /
+  `.Truncated` / `.BadFormat` sRGB-BC5 / `.BadLevel`); `wave31 BC7/BC5/BC4
+  upload renders within PSNR 40 dB of the RGBA8 source and reports level bytes`
+  (PSNR 99.0 dB / max diff 0 for all three; `Texture.bytes` 64/64/32 B; the
+  RGBA8 path rejects `.Bc7` with `.BadInput`); `wave31 bindless BCn draw is
+  byte-identical to the fixed-bind BCn draw; RT slices reject BCn` (max diff 0;
+  sRGB BC7 material slice → `.UnsupportedFormat`); `wave31 normal_xy_only
+  reconstructs z from a BC5 normal map` (+Z sun: off 0 DN → on 192 DN).
 - `tests/wave30_tests.blood` (5, v0.30.0, headless Metal): `wave30 combined
   gbuffer+velocity: layout, bytes, attachment accessors, typed errors` (mrt bytes
   `w*h*44`, `velocity_texture`/`depth_texture` wrappers, `.UnsupportedFormat` on a

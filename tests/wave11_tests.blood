@@ -278,10 +278,10 @@ test "wave11 uniform layout: detail2/parallax/flutter lanes and validation" {
     let o = MeshOpts.default()
     assert o.detail2_texture is .None && o.detail2_strength == 0.0 && o.detail_parallax == 0.0
     assert o.detail_parallax_steps == 8u64 && !o.leaf_transmission && !o.ssr
-    o.detail_texture = .Some(Texture { id: 1u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None })
+    o.detail_texture = .Some(Texture { id: 1u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None, format: .Rgba8, block_bytes: 4u64, level_bytes: 64u64 })
     o.detail_normal = true
     o.detail_world_uv = false
-    o.detail2_texture = .Some(Texture { id: 2u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None })
+    o.detail2_texture = .Some(Texture { id: 2u64, w: 4u64, h: 4u64, srgb: false, mip_levels: 1u64, mip_mode: .None, format: .Rgba8, block_bytes: 4u64, level_bytes: 64u64 })
     o.detail2_scale = 8.0
     o.detail2_strength = 0.4
     o.detail_parallax = 0.04

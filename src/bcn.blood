@@ -1,0 +1,340 @@
+/// `.bcn` compressed-texture container and BCn upload path (v0.31.0).
+///
+/// Pure container module (`bcn_parse` / `bcn_build`, no GPU work) plus the
+/// `GpuContext.texture_from_bcn` adapter that uploads every pre-baked level
+/// with one `replaceRegion:mipmapLevel:` per level (no `generateMipmaps`).
+///
+/// File layout (little-endian):
+/// ```text
+/// magic "BCN1" (4 bytes) | format u8 (1 BC7, 2 BC5, 3 BC4) | srgb u8 | wrap u8
+/// w u32 | h u32 | level_count u32
+/// per level: { offset u64, size u64, w u32, h u32 }
+/// payload (level bytes, block-padded: ceil(w/4)*ceil(h/4)*block_bytes)
+/// ```
+/// Level 0 is the base, level `i` has `max(1, w>>i) x max(1, h>>i)`; a partial
+/// trailing block is allowed (BC rules), so sizes are block-padded.
+namespace gpu3d
+
+/// Bytes of the fixed `.bcn` header before the per-level table.
+pub const BCN_HEADER_BYTES: u64 = 19
+/// Bytes of one per-level table entry.
+pub const BCN_LEVEL_ENTRY_BYTES: u64 = 24
+/// Maximum accepted level count in a `.bcn` file.
+pub const BCN_MAX_LEVELS: u64 = 16
+
+/// Typed `.bcn` container failures.
+@derive(Eq, Show)
+pub enum BcnError {
+    /// The first four bytes are not `BCN1`.
+    BadMagic
+    /// Unknown format code, or an sRGB flag on a BC5/BC4 image.
+    BadFormat
+    /// Zero dimensions, zero levels or more than `BCN_MAX_LEVELS` levels.
+    BadSize
+    /// The file ends before the header/level table/payload.
+    Truncated
+    /// A level's dimensions are not the mip chain of the base size, or its
+    /// size does not match the block-padded level layout.
+    BadLevel
+    /// A payload slice lies outside the data buffer.
+    SizeMismatch
+}
+
+/// One mip level inside a `.bcn` image: dimensions, absolute byte offset from
+/// the file start and byte size (block-padded).
+@derive(Copy, Eq, Show)
+pub struct BcnLevel {
+    /// Level width in texels (`max(1, base_w >> level)`).
+    pub w: u64
+    /// Level height in texels (`max(1, base_h >> level)`).
+    pub h: u64
+    /// Absolute file offset of this level's bytes.
+    pub offset: u64
+    /// Byte size of this level (`bcn_level_size(w, h, format)`).
+    pub size: u64
+}
+
+/// A parsed `.bcn` image. `data` owns a copy of the whole file (so the level
+/// offsets index into it directly); `levels` describes the table.
+pub struct BcnImage {
+    /// Base width in texels.
+    pub w: u64
+    /// Base height in texels.
+    pub h: u64
+    /// Compressed format (`Bc7`, `Bc5` or `Bc4`).
+    pub format: TexFormat
+    /// sRGB sampling flag (BC7 only).
+    pub srgb: bool
+    /// Repeat addressing flag (sampler hint).
+    pub wrap: bool
+    /// Mip levels, base first.
+    pub levels: Vec<BcnLevel>
+    /// Full file bytes (offsets in `levels` index this buffer).
+    pub data: Vec<u8>
+}
+
+/// Container format code for `format` (1 BC7, 2 BC5, 3 BC4; 0 for `Rgba8`).
+pub fn bcn_format_code(format: TexFormat) -> u64 {
+    match format {
+        .Rgba8 => 0u64
+        .Bc7 => 1u64
+        .Bc5 => 2u64
+        .Bc4 => 3u64
+    }
+}
+
+/// `TexFormat` for a container format code (`.None` for an unknown code or
+/// `Rgba8`'s 0).
+pub fn bcn_format_from_code(code: u64) -> Option<TexFormat> {
+    match code {
+        1u64 => .Some(.Bc7)
+        2u64 => .Some(.Bc5)
+        3u64 => .Some(.Bc4)
+        _ => .None
+    }
+}
+
+/// Block-padded byte size of one `w x h` level (BC allows a partial trailing
+/// block): `ceil(w/4) * ceil(h/4) * block_bytes`.
+pub fn bcn_level_size(w: u64, h: u64, format: TexFormat) -> u64 {
+    if w == 0u64 || h == 0u64 {
+        return 0u64
+    }
+    ((w + 3u64) / 4u64) * ((h + 3u64) / 4u64) * tex_format_block_bytes(format)
+}
+
+/// Full mip chain length of a `w x h` image: `floor(log2(max(w,h))) + 1`
+/// (`mip_levels_for`), i.e. down to 1×1.
+pub fn bcn_level_count(w: u64, h: u64) -> u64 {
+    mip_levels_for(w, h)
+}
+
+/// Expected dimension at `level` for a `base` extent: `max(1, base >> level)`.
+pub fn bcn_level_dim(base: u64, level: u64) -> u64 {
+    if base == 0u64 {
+        return 0u64
+    }
+    let s = base >> level
+    if s == 0u64 { 1u64 } else { s }
+}
+
+/// Total payload bytes of a full mip chain of `w x h` in `format`.
+pub fn bcn_chain_bytes(w: u64, h: u64, format: TexFormat) -> u64 {
+    let n = bcn_level_count(w, h)
+    let sum = 0u64
+    for i in 0..n {
+        sum += bcn_level_size(bcn_level_dim(w, i), bcn_level_dim(h, i), format)
+    }
+    sum
+}
+
+priv fn bcn_put_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn bcn_put_u64(mut v: Vec<u8>, x: u64) {
+    bcn_put_u32(mut v, (x & 0xFFFFFFFFu64).to_u32())
+    bcn_put_u32(mut v, (x >> 32u64).to_u32())
+}
+
+/// Parses a `.bcn` file (`bytes` is the whole file). Validates the magic,
+/// format code, base dimensions, level count, the exact mip-chain dimensions
+/// of every level, the block-padded size of every level and that every level
+/// lies inside the buffer. Returns an image whose `data` is a copy of `bytes`.
+/// Fails `BcnError` (`.BadMagic`, `.BadFormat`, `.BadSize`, `.Truncated`,
+/// `.BadLevel`).
+pub fn bcn_parse(bytes: [u8]) -> BcnImage fails { BcnError } {
+    if bytes.len() < BCN_HEADER_BYTES {
+        fail .Truncated
+    }
+    if bytes[0] != 66u8 || bytes[1] != 67u8 || bytes[2] != 78u8 || bytes[3] != 49u8 {
+        fail .BadMagic
+    }
+    let .Some(format) = bcn_format_from_code(bytes[4].to_u64()) else {
+        fail .BadFormat
+    }
+    let srgb = bytes[5] != 0u8
+    let wrap = bytes[6] != 0u8
+    if srgb && !(format is .Bc7) {
+        fail .BadFormat
+    }
+    let w = std.bytes.load_u32_le(bytes, 7u64).to_u64()
+    let h = std.bytes.load_u32_le(bytes, 11u64).to_u64()
+    let n = std.bytes.load_u32_le(bytes, 15u64).to_u64()
+    if w == 0u64 || h == 0u64 || n == 0u64 || n > BCN_MAX_LEVELS {
+        fail .BadSize
+    }
+    let hdr = BCN_HEADER_BYTES + BCN_LEVEL_ENTRY_BYTES * n
+    if bytes.len() < hdr {
+        fail .Truncated
+    }
+    let levels = Vec.with_capacity<BcnLevel>(n)
+    let end = hdr
+    for i in 0..n {
+        let base = BCN_HEADER_BYTES + BCN_LEVEL_ENTRY_BYTES * i
+        let off = std.bytes.load_u64_le(bytes, base)
+        let size = std.bytes.load_u64_le(bytes, base + 8u64)
+        let lw = std.bytes.load_u32_le(bytes, base + 16u64).to_u64()
+        let lh = std.bytes.load_u32_le(bytes, base + 20u64).to_u64()
+        let ew = bcn_level_dim(w, i)
+        let eh = bcn_level_dim(h, i)
+        if lw != ew || lh != eh {
+            fail .BadLevel
+        }
+        if size != bcn_level_size(lw, lh, format) {
+            fail .BadLevel
+        }
+        if off < hdr || off < end {
+            fail .BadLevel
+        }
+        if off > bytes.len() || size > bytes.len() - off {
+            fail .Truncated
+        }
+        levels.push(BcnLevel { w: lw, h: lh, offset: off, size: size })
+        end = off + size
+    }
+    let data = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        data.push(bytes[i])
+    }
+    BcnImage { w: w, h: h, format: format, srgb: srgb, wrap: wrap, levels: levels, data: data }
+}
+
+/// Builds a `.bcn` file from `img` (payload copied from `img.data` at each
+/// level's `offset`/`size`; offsets in the output are assigned sequentially
+/// after the header + level table). Validates dimensions, levels and slices;
+/// fails `BcnError` (`.BadFormat`, `.BadSize`, `.BadLevel`, `.SizeMismatch`).
+pub fn bcn_build(img: BcnImage) -> Vec<u8> fails { BcnError } {
+    if img.format is .Rgba8 {
+        fail .BadFormat
+    }
+    if img.srgb && !(img.format is .Bc7) {
+        fail .BadFormat
+    }
+    let n = img.levels.len()
+    if img.w == 0u64 || img.h == 0u64 || n == 0u64 || n > BCN_MAX_LEVELS {
+        fail .BadSize
+    }
+    let hdr = BCN_HEADER_BYTES + BCN_LEVEL_ENTRY_BYTES * n
+    let out = Vec.with_capacity<u8>(hdr + bcn_chain_bytes(img.w, img.h, img.format))
+    out.push(66u8)
+    out.push(67u8)
+    out.push(78u8)
+    out.push(49u8)
+    out.push(bcn_format_code(img.format).to_u8())
+    out.push(if img.srgb { 1u8 } else { 0u8 })
+    out.push(if img.wrap { 1u8 } else { 0u8 })
+    bcn_put_u32(mut out, img.w.to_u32())
+    bcn_put_u32(mut out, img.h.to_u32())
+    bcn_put_u32(mut out, n.to_u32())
+    let cursor = hdr
+    for i in 0..n {
+        let lv = img.levels[i]
+        let ew = bcn_level_dim(img.w, i)
+        let eh = bcn_level_dim(img.h, i)
+        if lv.w != ew || lv.h != eh {
+            fail .BadLevel
+        }
+        if lv.size != bcn_level_size(lv.w, lv.h, img.format) {
+            fail .BadLevel
+        }
+        if lv.offset > img.data.len() || lv.size > img.data.len() - lv.offset {
+            fail .SizeMismatch
+        }
+        bcn_put_u64(mut out, cursor)
+        bcn_put_u64(mut out, lv.size)
+        bcn_put_u32(mut out, lv.w.to_u32())
+        bcn_put_u32(mut out, lv.h.to_u32())
+        cursor += lv.size
+    }
+    for i in 0..n {
+        let lv = img.levels[i]
+        for k in 0..lv.size {
+            out.push(img.data[lv.offset + k])
+        }
+    }
+    out
+}
+
+priv fn bcn_mip_code(mode: MipMode) -> u64 {
+    match mode {
+        .None => 0u64
+        .Linear => 1u64
+        .Aniso4 => 2u64
+        .Aniso8 => 3u64
+    }
+}
+
+/// Uploads a parsed `.bcn` image with its pre-baked mip chain (v0.31.0): one
+/// `replaceRegion:mipmapLevel:` per level, `bytesPerRow = ceil(w/4) *
+/// block_bytes`, **no** `generateMipmaps` (the chain must be complete as
+/// authored; a partial chain uploads exactly its levels and samples with
+/// `mip_mode` over them). The Metal format is `BC7_RGBAUnorm(_sRGB)`,
+/// `BC5_RGUnorm` or `BC4_RUnorm`; `opts.wrap` selects repeat addressing and
+/// `opts.mip` the sampler (`.None` = linear clamp/repeat). BC7 accepts sRGB;
+/// BC5/BC4 must be linear (`.BadInput`). The returned `Texture` reports
+/// `format`, `block_bytes` and `level_bytes` (sum of the level sizes).
+///
+/// Fails `.BadInput` for a dimension mismatch between `opts` and the image, a
+/// compressed format on `opts` that disagrees with the image, or an sRGB BC5/
+/// BC4 image; `.BadHandle` on a stale context; `.OutOfMemory` when the texture
+/// allocation fails.
+pub fn GpuContext.texture_from_bcn(
+    ctx: GpuContext,
+    img: BcnImage,
+    opts: TextureOpts,
+) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if img.format is .Rgba8 {
+        fail .BadInput
+    }
+    if img.srgb && !(img.format is .Bc7) {
+        fail .BadInput
+    }
+    if !(opts.format is .Rgba8) && opts.format != img.format {
+        fail .BadInput
+    }
+    let n = img.levels.len()
+    if n == 0u64 || opts.w != img.w || opts.h != img.h {
+        fail .BadInput
+    }
+    let total = 0u64
+    let info = Vec.with_capacity<u64>(n * 4u64)
+    for i in 0..n {
+        let lv = img.levels[i]
+        if lv.w == 0u64 || lv.h == 0u64 || lv.offset > img.data.len() || lv.size > img.data.len() - lv.offset {
+            fail .BadInput
+        }
+        total += lv.size
+        info.push(lv.w)
+        info.push(lv.h)
+        info.push(lv.offset)
+        info.push(lv.size)
+    }
+    let rc = GpuMetal.gpu3d_tex_new_bcn(
+        ctx.handle,
+        img.data.view_of(),
+        info.view_of(),
+        n,
+        bcn_format_code(img.format),
+        if img.srgb { 1u64 } else { 0u64 },
+        if opts.wrap { 1u64 } else { 0u64 },
+        bcn_mip_code(opts.mip),
+    )
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Texture {
+        id: rc.to_u64(),
+        w: img.w,
+        h: img.h,
+        srgb: img.srgb,
+        mip_levels: n,
+        mip_mode: opts.mip,
+        format: img.format,
+        block_bytes: tex_format_block_bytes(img.format),
+        level_bytes: total,
+    }
+}

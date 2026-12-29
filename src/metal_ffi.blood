@@ -156,6 +156,8 @@ pub extern service GpuMetal {
     fn gpu3d_tex_new(ctx: u64, rgba: [u8], w: u64, h: u64, srgb: u64) -> i64 = "gpu3d_tex_new"
     fn gpu3d_tex_new_wrapped(ctx: u64, rgba: [u8], w: u64, h: u64, srgb: u64) -> i64 = "gpu3d_tex_new_wrapped"
     fn gpu3d_tex_new_mip(ctx: u64, rgba: [u8], w: u64, h: u64, srgb: u64, wrap: u64, mip_mode: u64) -> i64 = "gpu3d_tex_new_mip"
+    // v0.31.0: BC7/BC5/BC4 upload with a pre-baked mip chain (info = 4 u64 per level).
+    fn gpu3d_tex_new_bcn(ctx: u64, data: [u8], info: [u64], n_levels: u64, fmt: u64, srgb: u64, wrap: u64, mip_mode: u64) -> i64 = "gpu3d_tex_new_bcn"
     // v0.16.0: RGBA16F texture (bytes = w*h*8, little-endian half floats).
     fn gpu3d_tex_new_f16(ctx: u64, rgba: [u8], w: u64, h: u64) -> i64 = "gpu3d_tex_new_f16"
     fn gpu3d_tex_free(ctx: u64, id: u64) -> i64 = "gpu3d_tex_free"
