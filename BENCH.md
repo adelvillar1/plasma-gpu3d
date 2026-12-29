@@ -1009,3 +1009,15 @@ v023 mesh meshlets=1024 classic_ms=0.370084 meshsh_ms=20.372833 rt256_plain_ms=0
   drops 66,440 → 33,220 (cutout rays become misses and fall through to the
   clear/env). IF cost is per-trace overhead (function-table + argument-buffer
   setup cached per scene, 2× intersection calls per ray) (KI-93).
+
+
+## v0.24.0 — variable-rate rasterization (loaded, annotated)
+
+Host: Apple M4, `blood test . --release -k "release bench" --show-output`, **host load average 3.07 / 3.15 / 3.05** (shared machine; 2 warm-ups + min-of-5 GPU ms from `RenderTarget.gpu_ms_last()`):
+
+```text
+v024 vrs screen=1280x880 physical=994x696 overdraw=16 full_gpu_ms=0.5119999404996634 vrs_gpu_ms=0.32683333847671747 ratio=1.5665474730514266 centre_rate=1.0 edge_rate=0.5 gate_ok=true
+```
+
+- Rate map `[0.5, 1.0, 0.5]` on both axes over 1280×880 (centre full rate, periphery half rate) → physical **994×696**; 16 overdraw draws of a full-screen textured quad through `g3d_mesh_fs`: full-rate GPU **0.512 ms** vs VRS **0.327 ms** (**1.57×**). The win is fewer fragment invocations in the half-rate periphery — a fragment-bound frame is what VRS targets (without overdraw the frame is ~0.03 ms and ratio noise).
+- Correctness is not claimed by this bench: `tests/wave24_tests.blood` shows gradient parity (max 1 DN, mean 0.09 DN at mapped screen coordinates) and byte-identical detach. Same-run `v023` line (load 3.1): `classic_ms=0.371 meshsh_ms=20.496 rt256 0.265→0.304 rt512 0.270→0.313`.

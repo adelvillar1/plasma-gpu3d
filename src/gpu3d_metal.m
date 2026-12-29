@@ -216,6 +216,12 @@ int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_l
     id<MTLLibrary> rt_if_library;
     uint32_t rt_if_lib_checked;
     double rt_if_msl_ms;
+    // v0.24.0: VRS rate map attached to render passes (object id 0 = off).
+    // The render pass attaches the map's layer 0 (this SDK's classic
+    // MTLRenderPassDescriptor has only `rasterizationRateMap`, no layer field;
+    // layer selection is the default 0 / shader render_target_layer_index).
+    uint64_t rate_map_id;
+    uint32_t rate_map_layer;
 }
 @end
 
@@ -472,6 +478,18 @@ static void g3d_ts_attach_rp(G3DContextObj *c, MTLRenderPassDescriptor *rp);
 }
 @end
 @implementation G3DMeshPipeObj
+@end
+
+// v0.24.0: variable-rate rasterization wrapper (MTLRasterizationRateMap).
+@interface G3DRateMapObj : NSObject {
+@public
+    id<MTLRasterizationRateMap> map;
+    uint32_t screen_w;
+    uint32_t screen_h;
+    uint32_t layers;
+}
+@end
+@implementation G3DRateMapObj
 @end
 
 @implementation G3DRtObj
@@ -5799,6 +5817,157 @@ int64_t gpu3d_ctx_bindless_clear(uint64_t ch) {
 
 // --- v0.22.0: MTLTextureViewPool wrapper (macOS 26+, Metal 4 family) -------------------------
 
+static int64_t g3d_rate_map_get(uint64_t ch, uint64_t rid, G3DRateMapObj **out) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DRateMapObj class]]) return G3D_E_HANDLE;
+    G3DRateMapObj *rm = (G3DRateMapObj *)o;
+    if (!rm->map) return G3D_E_HANDLE;
+    *out = rm;
+    return G3D_OK;
+}
+
+// v0.24.0: true when the device supports a variable-rate rasterization map with
+// `layers` layers (1 or 2 supported here; 4 is unsupported on this M4).
+int64_t gpu3d_ctx_rate_map_supported(uint64_t ch, uint64_t layers) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    if (layers != 1u && layers != 2u) return 0;
+    return [c->device supportsRasterizationRateMapWithLayerCount:(NSUInteger)layers] ? 1 : 0;
+}
+
+// Builds a `MTLRasterizationRateMap` (v0.24.0). `h` holds `layers` layers of
+// `h_per_layer` horizontal quality samples (0..1, left→right); `v` likewise
+// vertical (top→bottom). Layers with different sample counts are not supported
+// (use the same count per layer). Returns a rate map handle (>= 1) or a
+// negative G3D_E_* (E_INPUT bad args, E_FORMAT unsupported device/layers or
+// map creation failure).
+int64_t gpu3d_rate_map_new(uint64_t ch, uint64_t screen_w, uint64_t screen_h, uint64_t layers,
+                           const float *h, size_t h_n, const float *v, size_t v_n) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (screen_w == 0u || screen_h == 0u || screen_w > G3D_MAX_DIM || screen_h > G3D_MAX_DIM) return G3D_E_INPUT;
+    if (layers != 1u && layers != 2u) return G3D_E_INPUT;
+    if (!h || !v || h_n == 0u || v_n == 0u) return G3D_E_INPUT;
+    if ((uint64_t)h_n % layers != 0u || (uint64_t)v_n % layers != 0u) return G3D_E_INPUT;
+    size_t h_per_layer = (size_t)h_n / (size_t)layers;
+    size_t v_per_layer = (size_t)v_n / (size_t)layers;
+    if (h_per_layer < 1u || v_per_layer < 1u) return G3D_E_INPUT;
+    for (size_t i = 0; i < h_n; i++) {
+        if (!(h[i] >= 0.0f && h[i] <= 1.0f)) return G3D_E_INPUT;
+    }
+    for (size_t i = 0; i < v_n; i++) {
+        if (!(v[i] >= 0.0f && v[i] <= 1.0f)) return G3D_E_INPUT;
+    }
+    if (![c->device supportsRasterizationRateMapWithLayerCount:(NSUInteger)layers]) return G3D_E_FORMAT;
+    @autoreleasepool {
+        MTLRasterizationRateMapDescriptor *md =
+            [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake((NSUInteger)screen_w, (NSUInteger)screen_h, 1)];
+        if (!md) return G3D_E_FORMAT;
+        for (uint32_t li = 0; li < (uint32_t)layers; li++) {
+            const float *hp = h + (size_t)li * h_per_layer;
+            const float *vp = v + (size_t)li * v_per_layer;
+            MTLRasterizationRateLayerDescriptor *ld =
+                [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(h_per_layer, v_per_layer, 1)
+                                                                      horizontal:hp
+                                                                        vertical:vp];
+            if (!ld) return G3D_E_INPUT;
+            [md setLayer:ld atIndex:li];
+        }
+        id<MTLRasterizationRateMap> map = [c->device newRasterizationRateMapWithDescriptor:md];
+        if (!map) return G3D_E_FORMAT;
+        G3DRateMapObj *rm = [[G3DRateMapObj alloc] init];
+        rm->map = map;
+        rm->screen_w = (uint32_t)screen_w;
+        rm->screen_h = (uint32_t)screen_h;
+        rm->layers = (uint32_t)layers;
+        return (int64_t)g3d_obj_put(c, rm);
+    }
+}
+
+int64_t gpu3d_rate_map_free(uint64_t ch, uint64_t rid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, rid);
+    if (![o isKindOfClass:[G3DRateMapObj class]]) return G3D_E_HANDLE;
+    if (c->rate_map_id == rid) { c->rate_map_id = 0u; c->rate_map_layer = 0u; }
+    [c->objects removeObjectForKey:[NSNumber numberWithUnsignedLongLong:rid]];
+    return G3D_OK;
+}
+
+// Fills out[0..7]: physical_w, physical_h (layer), screen_w, screen_h,
+// layer_count, granularity_w, granularity_h, parameter_bytes.
+int64_t gpu3d_rate_map_info(uint64_t ch, uint64_t rid, uint64_t layer, float *out, size_t out_n) {
+    G3DRateMapObj *rm = nil;
+    int64_t rc = g3d_rate_map_get(ch, rid, &rm);
+    if (rc != G3D_OK) return rc;
+    if (!out || out_n < 8u) return G3D_E_INPUT;
+    if (layer >= (uint64_t)rm->layers) return G3D_E_INPUT;
+    MTLSize ps = [rm->map physicalSizeForLayer:(NSUInteger)layer];
+    MTLSize gr = rm->map.physicalGranularity;
+    MTLSizeAndAlign pa = rm->map.parameterBufferSizeAndAlign;
+    out[0] = (float)ps.width;
+    out[1] = (float)ps.height;
+    out[2] = (float)rm->map.screenSize.width;
+    out[3] = (float)rm->map.screenSize.height;
+    out[4] = (float)rm->map.layerCount;
+    out[5] = (float)gr.width;
+    out[6] = (float)gr.height;
+    out[7] = (float)pa.size;
+    return G3D_OK;
+}
+
+int64_t gpu3d_rate_map_screen_to_physical(uint64_t ch, uint64_t rid, uint64_t layer, float x, float y,
+                                          float *out, size_t out_n) {
+    G3DRateMapObj *rm = nil;
+    int64_t rc = g3d_rate_map_get(ch, rid, &rm);
+    if (rc != G3D_OK) return rc;
+    if (!out || out_n < 2u) return G3D_E_INPUT;
+    if (layer >= (uint64_t)rm->layers) return G3D_E_INPUT;
+    if (!(x == x) || !(y == y)) return G3D_E_INPUT;
+    MTLCoordinate2D p = [rm->map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(x, y) forLayer:(NSUInteger)layer];
+    out[0] = (float)p.x;
+    out[1] = (float)p.y;
+    return G3D_OK;
+}
+
+int64_t gpu3d_rate_map_physical_to_screen(uint64_t ch, uint64_t rid, uint64_t layer, float x, float y,
+                                          float *out, size_t out_n) {
+    G3DRateMapObj *rm = nil;
+    int64_t rc = g3d_rate_map_get(ch, rid, &rm);
+    if (rc != G3D_OK) return rc;
+    if (!out || out_n < 2u) return G3D_E_INPUT;
+    if (layer >= (uint64_t)rm->layers) return G3D_E_INPUT;
+    if (!(x == x) || !(y == y)) return G3D_E_INPUT;
+    MTLCoordinate2D p = [rm->map mapPhysicalToScreenCoordinates:MTLCoordinate2DMake(x, y) forLayer:(NSUInteger)layer];
+    out[0] = (float)p.x;
+    out[1] = (float)p.y;
+    return G3D_OK;
+}
+
+// Attach a rate map to subsequent target renders (`rid` 0 clears). The pass
+// uses the map's layer 0; `layer` is validated against the map's layer count
+// and stored for query only (this SDK's classic render pass descriptor has no
+// layer property). Attaching a map requires the target's size to equal the
+// map's layer-0 physical size or target begin fails .BadInput.
+int64_t gpu3d_ctx_set_rate_map(uint64_t ch, uint64_t rid, uint64_t layer) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    if (rid == 0u) {
+        c->rate_map_id = 0u;
+        c->rate_map_layer = 0u;
+        return G3D_OK;
+    }
+    G3DRateMapObj *rm = nil;
+    int64_t rc = g3d_rate_map_get(ch, rid, &rm);
+    if (rc != G3D_OK) return rc;
+    if (layer >= (uint64_t)rm->layers) return G3D_E_INPUT;
+    c->rate_map_id = rid;
+    c->rate_map_layer = (uint32_t)layer;
+    return G3D_OK;
+}
+
 int64_t gpu3d_ctx_view_pool_init(uint64_t ch, uint64_t capacity) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
@@ -5933,6 +6102,17 @@ int64_t gpu3d_target_begin(uint64_t ch, uint64_t tid, float r, float g, float b,
         }
         id<MTLCommandBuffer> cb = g3d_cb_new(c);
         if (!cb) return G3D_E_GPU;
+        // v0.24.0: attach the context VRS rate map (layer 0) when set. The
+        // render target must have the map's physical size for layer 0.
+        if (c->rate_map_id != 0u) {
+            id rmo = g3d_obj_get(c, c->rate_map_id);
+            if (![rmo isKindOfClass:[G3DRateMapObj class]]) return G3D_E_HANDLE;
+            G3DRateMapObj *rm = (G3DRateMapObj *)rmo;
+            if (!rm->map) return G3D_E_HANDLE;
+            MTLSize ps = [rm->map physicalSizeForLayer:0];
+            if ((uint64_t)ps.width != (uint64_t)t->w || (uint64_t)ps.height != (uint64_t)t->h) return G3D_E_INPUT;
+            rp.rasterizationRateMap = rm->map;
+        }
         g3d_ts_attach_rp(c, rp);
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (!enc) {

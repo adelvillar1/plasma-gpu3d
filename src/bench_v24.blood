@@ -1,0 +1,164 @@
+/// v0.24.0 feature bench scene (Wave 15 A6): variable-rate rasterization on a
+/// fragment-bound mesh frame — 16 overdraw passes of a full-screen textured
+/// quad at 1280×880, full-rate target vs rate-mapped target (centre 1.0 /
+/// periphery 0.5 → physical 994×696). Min-of-5 GPU ms after 2 warm-ups via
+/// `RenderTarget.gpu_ms_last()`. Called from `bench_run` (src/bench.blood).
+namespace gpu3d
+
+const B24_FRAMES: u64 = 7
+const B24_WARMUP: u64 = 2
+const B24_DRAWS: u64 = 16
+
+priv fn b24_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn b24_grad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 64u64 * 64u64 * 4u64
+    let v = Vec.with_capacity<u8>(n)
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            let r = x * 4u64
+            let g = y * 4u64
+            v.push(if r > 255u64 { 255u8 } else { r.to_u8() })
+            v.push(if g > 255u64 { 255u8 } else { g.to_u8() })
+            v.push(96u8)
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 64u64, 64u64, true)?
+}
+
+priv fn b24_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(-3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+pub fn bench_v24(ctx: GpuContext) -> bool needs { std.sys.Stdio, gpu3d.GpuMetal } fails { GpuError } {
+    let W = 1280u64
+    let H = 880u64
+    let tex = b24_grad_tex(ctx)?
+    let quad = b24_quad(ctx)?
+    let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.depth_write = false
+    o.depth_func = .Always
+
+    let hm = Vec.with_capacity<f32>(3u64)
+    hm.push(0.5)
+    hm.push(1.0)
+    hm.push(0.5)
+    let vm = Vec.with_capacity<f32>(3u64)
+    vm.push(0.5)
+    vm.push(1.0)
+    vm.push(0.5)
+    let ok_sup = ctx.rate_map_supported(1u64)
+    let map = ctx.rate_map(hm.view_of(), vm.view_of(), 1u64, W, H)?
+    let inf = map.info(ctx, 0u64)?
+    let pw = inf.physical_w
+    let ph = inf.physical_h
+
+    let rt_full = ctx.target(W, H)?
+    let rt_vrs = ctx.target(pw, ph)?
+    // warm-ups
+    let w = 0u64
+    while w < B24_WARMUP {
+        rt_full.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k = 0u64
+        while k < B24_DRAWS {
+            rt_full.draw_mesh(quad, cam, o)?
+            k += 1u64
+        }
+        rt_full.end_frame()?
+        ctx.set_rate_map(.Some(map))?
+        rt_vrs.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k2 = 0u64
+        while k2 < B24_DRAWS {
+            rt_vrs.draw_mesh(quad, cam, o)?
+            k2 += 1u64
+        }
+        rt_vrs.end_frame()?
+        ctx.set_rate_map(.None)?
+        w += 1u64
+    }
+    let full_min = 1.0e9
+    let vrs_min = 1.0e9
+    let i = 0u64
+    while i < B24_FRAMES {
+        rt_full.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k = 0u64
+        while k < B24_DRAWS {
+            rt_full.draw_mesh(quad, cam, o)?
+            k += 1u64
+        }
+        rt_full.end_frame()?
+        let g0 = rt_full.gpu_ms_last()
+        ctx.set_rate_map(.Some(map))?
+        rt_vrs.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let k2 = 0u64
+        while k2 < B24_DRAWS {
+            rt_vrs.draw_mesh(quad, cam, o)?
+            k2 += 1u64
+        }
+        rt_vrs.end_frame()?
+        let g1 = rt_vrs.gpu_ms_last()
+        ctx.set_rate_map(.None)?
+        if i >= B24_WARMUP {
+            if g0 < full_min { full_min = g0 }
+            if g1 < vrs_min { vrs_min = g1 }
+        }
+        i += 1u64
+    }
+    let ratio = if vrs_min > 0.0 { full_min / vrs_min } else { 0.0 }
+    let ok = ok_sup && pw < W && ph < H && full_min > 0.0 && full_min < 1.0e8 && vrs_min > 0.0 && vrs_min < 1.0e8
+    b24_out("v024 vrs screen=${W}x${H} physical=${pw}x${ph} overdraw=${B24_DRAWS} full_gpu_ms=${full_min} vrs_gpu_ms=${vrs_min} ratio=${ratio} centre_rate=1.0 edge_rate=0.5 gate_ok=${ok}\n")
+    ctx.set_rate_map(.None)?
+    map.release(ctx)?
+    rt_vrs.release()?
+    rt_full.release()?
+    quad.release(ctx)?
+    tex.release(ctx)?
+    ok
+}

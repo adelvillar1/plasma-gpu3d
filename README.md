@@ -54,10 +54,14 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.23.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.24.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.24.0 adds the **Wave 15 A6 variable-rate rasterization (VRS) wrapper** (opt-in; defaults off → byte-identical to v0.23.0, all 176 prior tests and pinned hashes unchanged):
+- **RateMap** (`src/vrs.blood`, `src/gpu3d_metal.m`): `ctx.rate_map(horizontal, vertical, layers, screen_w, screen_h) -> RateMap` wraps `MTLRasterizationRateMap` (layers 1 or 2; per-layer piecewise-linear quality samples 0..=1; 32×32 physical granularity on M4); `rate_map_supported(layers)` (1/2 yes, 4 no), `RateMap.info(layer)` → `RateMapInfo` (`physical_w/h`, `screen_w/h`, `layers`, `granularity_w/h`, `parameter_bytes`), `RateMap.size(layer)`, coordinate mapping `map_screen_to_physical` / `map_physical_to_screen` (Metal's mapping functions), `RateMap.release`, and `ctx.set_rate_map(Some(map))` / `set_rate_map(None)`. Attached frames render into a target of the map's layer-0 physical size (1280×880 with centre 1.0 / edge 0.5 → **994×696**); a mismatched target fails `.BadInput` at `begin_frame`. Correctness: a full-screen gradient rendered through the map matches the full-rate render at mapped screen coordinates (max 1 DN, mean 0.09 DN over 177,800 physical pixels); detaching restores the byte-identical default frame. Bench (loaded): 16-draw fullscreen quad frame 1280×880 GPU 0.512 → 0.327 ms (1.57×). 2 new tests in `tests/wave24_tests.blood` (178 total). Limits/KIs: KI-94.
+- **TBDR/M4 probe** (scratch `TBDR_PROBE.md`; summary in README "M4 / TBDR note"): memoryless storage, tile render pipelines, imageblocks, raster order groups, framebuffer fetch, custom sample positions, VRS layers/granularity.
 
 v0.23.0 adds the **Wave 15 A4 mesh/object shader pipeline + RT alpha-cutout
 intersection functions** (opt-in; defaults untouched, all 172 prior tests and
@@ -1614,6 +1618,21 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.24.0: variable-rate rasterization wrapper (`src/vrs.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v24.blood`, `tests/wave24_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `GpuContext.rate_map_supported(layers) -> bool` | True when the device supports VRS maps with `layers` layers (`1`/`2` yes, `4` no on M4). |
+| `GpuContext.rate_map(horizontal, vertical, layers, screen_w, screen_h) -> RateMap` | Builds an `MTLRasterizationRateMap` (`layers` 1/2; arrays hold layers concatenated of equal per-layer sample counts, values 0..=1, left→right / top→bottom). `.BadInput` bad args; `.UnsupportedFormat` device cannot build. |
+| `RateMapInfo { physical_w, physical_h, screen_w, screen_h, layers, granularity_w, granularity_h, parameter_bytes }`, `RateMap.info(ctx, layer)` | Compiled map properties. |
+| `RateMap.size(ctx, layer) -> (u64, u64)` | Layer physical size; attached targets must equal it. |
+| `RateMap.map_screen_to_physical(ctx, layer, x, y) -> (f32, f32)` | Screen px → physical framebuffer position. |
+| `RateMap.map_physical_to_screen(ctx, layer, x, y) -> (f32, f32)` | Physical px → screen px. |
+| `RateMap.release(ctx)` | Frees the map and clears the attachment if attached. |
+| `GpuContext.set_rate_map(map: Option<RateMap>)` | Attaches (`Some`, layer 0 used) or detaches (`None`, default) VRS for following target frames. Attached `begin_frame` requires target size == layer-0 physical size (`.BadInput`). |
+
+FFI: `gpu3d_ctx_rate_map_supported(ctx, layers)`, `gpu3d_rate_map_new(ctx, screen_w, screen_h, layers, h[f32], v[f32])`, `gpu3d_rate_map_free`, `gpu3d_rate_map_info(ctx, id, layer, mut out[8])` (`[physical_w, physical_h, screen_w, screen_h, layer_count, gran_w, gran_h, param_bytes]`), `gpu3d_rate_map_screen_to_physical` / `gpu3d_rate_map_physical_to_screen` (`out[2]`), `gpu3d_ctx_set_rate_map(ctx, id, layer)`.
+
 ### v0.23.0: mesh/object shader pipeline + RT alpha-cutout intersection functions (`src/draw.blood`, `src/rt.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `src/bench_v23.blood`, `tests/wave23_tests.blood`)
 
 | Signature | Meaning |
@@ -2327,6 +2346,7 @@ with `capture_frame` and half-alpha frames via `capture_png`.
 
 ## Limits
 
+- **Variable-rate rasterization (v0.24.0):** opt-in, off by default (`set_rate_map(None)` early-returns to the exact full-rate pass). `RateMap` supports layers 1–2 (4 unsupported on M4); quality samples are piecewise linear per axis on the device's **32×32 physical granularity** (rounded up towards higher quality, never > 1:1). Classic `MTLRenderPassDescriptor` has **no `rasterizationRateMapLayer` field in this SDK**, so the pass always uses **layer 0**; `set_rate_map` accepts only the map, and `info`/`size`/mapping accept any valid layer, but layer 1 cannot be selected for rendering here. On M4 a 2-layer map's layer-1 horizontal rate shrinks width (1280 → 656 at 0.5) while its vertical rate did **not** shrink physical height (reported 880 for constant 0.5; single-layer 0.5 → 656×448) — a device quirk reported verbatim by `RateMap.info` (KI-94). The attached map applies to every target `begin_frame` in the context until detached; the target must be the layer-0 physical size (`.BadInput` otherwise) and depth shares that size. `RenderTarget.w/h` (and camera aspect uniforms built from them) are physical while logical screen coordinates are the map's `screenSize`; interpolation stays in screen space (parity: max 1 DN, mean 0.09 DN over 177,800 physical px). No MSAA+VRS test, no shader-side parameter-buffer sampling, no per-primitive `render_target_layer_index` selection.
 - **Mesh/object shaders (v0.23.0):** one built-in generator trio only —
   `g3d_mesh_obj` / `g3d_mesh_main` / `g3d_mesh_fs` with a fixed 4-float
   payload (`float4 cell`) and 1 object thread + 4 mesh threads per mesh
@@ -2384,7 +2404,14 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   depth (changed 1024 edge pixels). Budget for v0.25's on-chip G-buffer:
   ~32 B/px per 32 KB tile-memory limit (fits one float4 + overhead), so plan
   around `[[color(0)]]` fetch + memoryless attachments rather than one big
-  imageblock.
+  imageblock. VRS: maps compile with 1–2 layers (4 unsupported), 32×32
+  granularity, 1280×880 centre-1.0/edge-0.5 → 994×696; custom 4× sample
+  positions changed coverage (1024 differing edge pixels) but no visual
+  reference was validated; programmable blending equals plain `[[color(0)]]`
+  fetch. Depth-resolve probe returned 1.0 where 0.875 was expected (also with
+  private depth — unresolved, not used); threadgroup memory writes beyond the
+  reported `maxThreadgroupMemoryLength` (32 KB) completed `status=4` without
+  validation (not relied on).
 
 - **Bindless (v0.22.0):** argument-buffer/table path is **albedo only** (the
   separate `g3d_mesh_bindless_fs` module still takes the fixed texture/sampler

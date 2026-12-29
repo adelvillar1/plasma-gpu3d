@@ -1,0 +1,327 @@
+/// Wave 15 feature batch 2 — v0.24.0 (A6): variable-rate rasterization wrapper.
+///
+/// - Pure/API: `rate_map_supported` (layers 1 and 2 yes, 4 no), `RateMap.info`
+///   (`physicalSizeForLayer`, granularity 32×32, parameter bytes), coordinate
+///   mapping endpoints/monotonicity/roundtrip, 2-layer physical sizes differ,
+///   validation errors, attach/detach.
+/// - Correctness: a full-screen smooth gradient rendered through a rate map
+///   (physical target) matches the full-rate render when physical pixels are
+///   mapped back to screen coordinates (`map_physical_to_screen`) — fragment
+///   interpolation stays full-screen; physical size shrinks. Detaching restores
+///   the byte-identical default frame.
+namespace gpu3d
+
+priv fn w24_absdiff_f(a: f32, b: f32) -> f32 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn w24_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// 64x64 smooth gradient texture: R ramps left->right, G ramps top->bottom,
+/// B constant 96.
+priv fn w24_grad_tex(ctx: GpuContext) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = 64u64 * 64u64 * 4u64
+    let v = Vec.with_capacity<u8>(n)
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            let r = (x * 4u64)
+            let g = (y * 4u64)
+            v.push(if r > 255u64 { 255u8 } else { r.to_u8() })
+            v.push(if g > 255u64 { 255u8 } else { g.to_u8() })
+            v.push(96u8)
+            v.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ctx.texture(v.view_of(), 64u64, 64u64, true)?
+}
+
+/// Quad [-3, 3]^2 at z=0 facing +Z, 2 CCW triangles (covers the full 640x440 screen at z=4, fov 0.7).
+priv fn w24_quad(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(-3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(3.0)
+    pos.push(0.0)
+    pos.push(3.0)
+    pos.push(-3.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w24_opts(tex: Texture) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.albedo = .Some(tex)
+    o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+    o.sun_color = [1.0, 1.0, 1.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o
+}
+
+priv fn w24_cam() -> Camera {
+    Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+}
+
+test "wave15 v024 rate map pure: supported layers, size/granularity/mapping, 2 layers, validation" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        assert ctx.rate_map_supported(1u64)
+        assert ctx.rate_map_supported(2u64)
+        assert !ctx.rate_map_supported(4u64)
+        assert !ctx.rate_map_supported(3u64)
+
+        let h = Vec.with_capacity<f32>(3u64)
+        h.push(0.5)
+        h.push(1.0)
+        h.push(0.5)
+        let v = Vec.with_capacity<f32>(3u64)
+        v.push(0.5)
+        v.push(1.0)
+        v.push(0.5)
+        let m = ctx.rate_map(h.view_of(), v.view_of(), 1u64, 1280u64, 880u64)?
+        let inf = m.info(ctx, 0u64)?
+        w24_out("w24 map 1280x880 centre1.0 edge0.5: phys=${inf.physical_w}x${inf.physical_h} screen=${inf.screen_w}x${inf.screen_h} layers=${inf.layers} gran=${inf.granularity_w}x${inf.granularity_h} param=${inf.parameter_bytes}\n")
+        assert inf.screen_w == 1280u64 && inf.screen_h == 880u64
+        assert inf.layers == 1u64
+        assert inf.granularity_w == 32u64 && inf.granularity_h == 32u64
+        assert inf.physical_w > 0u64 && inf.physical_w < 1280u64
+        assert inf.physical_h > 0u64 && inf.physical_h < 880u64
+        assert inf.parameter_bytes > 0u64
+        let sz = m.size(ctx, 0u64)?
+        assert sz == (inf.physical_w, inf.physical_h)
+
+        // endpoints + monotonicity + compression + roundtrip
+        let (x0, y0) = m.map_screen_to_physical(ctx, 0u64, 0.0, 0.0)?
+        assert w24_absdiff_f(x0, 0.0) <= 0.001 && w24_absdiff_f(y0, 0.0) <= 0.001
+        let (xe, ye) = m.map_screen_to_physical(ctx, 0u64, 1280.0, 880.0)?
+        assert w24_absdiff_f(xe, inf.physical_w.to_f32()) <= 0.5
+        assert w24_absdiff_f(ye, inf.physical_h.to_f32()) <= 0.5
+        let (xm, ym) = m.map_screen_to_physical(ctx, 0u64, 640.0, 440.0)?
+        let (xe2, ye2) = m.map_screen_to_physical(ctx, 0u64, 100.0, 100.0)?
+        w24_out("w24 map centre: phys=(${xm},${ym}) edge(100,100)=(${xe2},${ye2})\n")
+        assert xm > 400.0 && xm < inf.physical_w.to_f32()
+        assert ym > 200.0 && ym < inf.physical_h.to_f32()
+        // half-rate left edge: 100 screen px map to fewer than 100 physical px
+        assert xe2 < 100.0 && ye2 < 100.0
+        let (bx, by) = m.map_physical_to_screen(ctx, 0u64, xm, ym)?
+        assert w24_absdiff_f(bx, 640.0) <= 1.0 && w24_absdiff_f(by, 440.0) <= 1.0
+        let (sx, sy) = m.map_physical_to_screen(ctx, 0u64, 50.0, 50.0)?
+        assert sx >= 50.0 && sy >= 50.0 && sx <= 1280.0 && sy <= 880.0
+        let (rx, ry) = m.map_screen_to_physical(ctx, 0u64, sx, sy)?
+        assert w24_absdiff_f(rx, 50.0) <= 1.0 && w24_absdiff_f(ry, 50.0) <= 1.0
+
+        // 2-layer map: layer 1 at constant 0.5 is smaller than layer 0 at 1.0
+        let h2 = Vec.with_capacity<f32>(4u64)
+        h2.push(1.0)
+        h2.push(1.0)
+        h2.push(0.5)
+        h2.push(0.5)
+        let v2 = Vec.with_capacity<f32>(4u64)
+        v2.push(1.0)
+        v2.push(1.0)
+        v2.push(0.5)
+        v2.push(0.5)
+        let m2 = ctx.rate_map(h2.view_of(), v2.view_of(), 2u64, 1280u64, 880u64)?
+        let i0 = m2.info(ctx, 0u64)?
+        let i1 = m2.info(ctx, 1u64)?
+        w24_out("w24 map 2-layer: layer0=${i0.physical_w}x${i0.physical_h} layer1=${i1.physical_w}x${i1.physical_h}\n")
+        assert i0.layers == 2u64 && i1.layers == 2u64
+        assert i0.physical_w == 1280u64 && i0.physical_h == 880u64
+        assert i1.physical_w < i0.physical_w && i1.physical_h <= i0.physical_h
+        let (p1x, p1y) = m2.map_screen_to_physical(ctx, 1u64, 640.0, 440.0)?
+        // M4 quirk: on a 2-layer map layer 1 horizontal rate shrinks width,
+        // but vertical rate did not shrink physical height (880 reported).
+        assert p1x < 400.0 && p1y <= 440.0
+        // layer 2 out of range -> BadInput
+        let e_l = try { let _ = m2.info(ctx, 2u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_l == 1u64
+        m2.release(ctx)?
+        m.release(ctx)?
+
+        // validation: layers 3, non-divisible arrays, rate > 1, NaN, screen 0
+        let bad_layers = try { let _ = ctx.rate_map(h.view_of(), v.view_of(), 3u64, 640u64, 440u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert bad_layers == 1u64
+        let e_div = try { let _ = ctx.rate_map(h.view_of(), v.view_of(), 2u64, 640u64, 440u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_div == 1u64
+        let hbad = Vec.with_capacity<f32>(3u64)
+        hbad.push(0.5)
+        hbad.push(1.5)
+        hbad.push(0.5)
+        let e_hi = try { let _ = ctx.rate_map(hbad.view_of(), v.view_of(), 1u64, 640u64, 440u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_hi == 1u64
+        let hnan = Vec.with_capacity<f32>(3u64)
+        hnan.push(0.5)
+        hnan.push(0.0 / 0.0)
+        hnan.push(0.5)
+        let e_nan = try { let _ = ctx.rate_map(hnan.view_of(), v.view_of(), 1u64, 640u64, 440u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_nan == 1u64
+        let e_zero = try { let _ = ctx.rate_map(h.view_of(), v.view_of(), 1u64, 0u64, 440u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_zero == 1u64
+        ctx.drop()
+    }
+}
+
+test "wave15 v024 rate map render: gradient parity with full-rate via physical<->screen mapping; attach size check; detach restores identical frame" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        if !ctx.rate_map_supported(1u64) {
+            ctx.drop()
+            return
+        }
+        let W = 640u64
+        let H = 440u64
+        let tex = w24_grad_tex(ctx)?
+        let quad = w24_quad(ctx)?
+        let cam = w24_cam()
+        let o = w24_opts(tex)
+
+        // full-rate reference
+        let rt_full = ctx.target(W, H)?
+        rt_full.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_full.draw_mesh(quad, cam, o)?
+        rt_full.end_frame()?
+        let img_full = rt_full.readback_rgba8()?
+
+        // map: centre 1.0, periphery 0.5
+        let hm = Vec.with_capacity<f32>(3u64)
+        hm.push(0.5)
+        hm.push(1.0)
+        hm.push(0.5)
+        let vm = Vec.with_capacity<f32>(3u64)
+        vm.push(0.5)
+        vm.push(1.0)
+        vm.push(0.5)
+        let map = ctx.rate_map(hm.view_of(), vm.view_of(), 1u64, W, H)?
+        let inf = map.info(ctx, 0u64)?
+        let pw = inf.physical_w
+        let ph = inf.physical_h
+        w24_out("w24 parity: screen=${W}x${H} physical=${pw}x${ph}\n")
+        assert pw < W && ph < H && pw > 0u64 && ph > 0u64
+
+        // attach the map: a mismatched target size fails BadInput
+        ctx.set_rate_map(.Some(map))?
+        let rt_bad = ctx.target(W, H)?
+        let e_sz = try { rt_bad.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_sz == 1u64
+        rt_bad.release()?
+
+        // correct physical-size target
+        let rt_vrs = ctx.target(pw, ph)?
+        rt_vrs.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_vrs.draw_mesh(quad, cam, o)?
+        rt_vrs.end_frame()?
+        let img_vrs = rt_vrs.readback_rgba8()?
+        ctx.set_rate_map(.None)?
+
+        // compare: every physical pixel maps to a screen point; compare to the
+        // full-rate pixel at that screen point (linear gradient -> small DN).
+        let maxd = 0u64
+        let sumd = 0u64
+        let n = 0u64
+        let lit = 0u64
+        let big = 0u64
+        let y = 2u64
+        while y < ph - 2u64 {
+            let x = 2u64
+            while x < pw - 2u64 {
+                let (sxf, syf) = map.map_physical_to_screen(ctx, 0u64, x.to_f32() + 0.5, y.to_f32() + 0.5)?
+                let sx = if sxf < 0.0 { 0u64 } else if sxf >= W.to_f32() { W - 1u64 } else { sxf.to_u64() }
+                let sy = if syf < 0.0 { 0u64 } else if syf >= H.to_f32() { H - 1u64 } else { syf.to_u64() }
+                let ia = (y * pw + x) * 4u64
+                let ib = (sy * W + sx) * 4u64
+                let pmax = 0u64
+                let c = 0u64
+                while c < 3u64 {
+                    let va = img_vrs.rgba[ia + c]
+                    let vb = img_full.rgba[ib + c]
+                    let d = if va > vb { (va - vb).to_u64() } else { (vb - va).to_u64() }
+                    if d > maxd { maxd = d }
+                    if d > pmax { pmax = d }
+                    sumd += d
+                    c += 1u64
+                }
+                if pmax > 8u64 { big += 1u64 }
+                if img_vrs.rgba[ia] > 20u8 || img_vrs.rgba[ia + 1u64] > 20u8 {
+                    lit += 1u64
+                }
+                n += 3u64
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let meand = sumd.to_f64() / n.to_f64()
+        w24_out("w24 parity: compared=${n} max_dn=${maxd} mean_dn=${meand} lit_physical_px=${lit} big_px=${big}\n")
+        assert lit > 1000u64
+        assert maxd <= 8u64
+        assert meand <= 2.0
+
+        // detach: default full-rate frame is byte-identical to the reference
+        let rt_after = ctx.target(W, H)?
+        rt_after.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt_after.draw_mesh(quad, cam, o)?
+        rt_after.end_frame()?
+        let img_after = rt_after.readback_rgba8()?
+        assert std.hash.fnv1a(img_after.rgba) == std.hash.fnv1a(img_full.rgba)
+
+        rt_after.release()?
+        rt_vrs.release()?
+        map.release(ctx)?
+        rt_full.release()?
+        tex.release(ctx)?
+        quad.release(ctx)?
+        ctx.drop()
+    }
+}

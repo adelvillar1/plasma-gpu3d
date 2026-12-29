@@ -1,0 +1,193 @@
+/// v0.24.0 (Wave 15 A6): variable-rate rasterization (VRS) wrapper around
+/// `MTLRasterizationRateMap`.
+///
+/// A `RateMap` describes a piecewise-linear rasterization *quality* function
+/// per axis (values `0..=1`, left→right / top→bottom; quality is never > 1:1).
+/// Rendering through the map writes a smaller **physical** framebuffer while
+/// vertex/fragment screen coordinates stay in **screen** space, so the
+/// populated area shrinks (and fragment shading drops) in low-rate regions.
+/// `GpuContext.set_rate_map(Some(map))` attaches the map to following target
+/// frames; renders execute into a target whose size equals the map's layer-0
+/// physical size (`RateMap.size(map, 0)`). Defaults are off — without
+/// `set_rate_map` every frame is byte-identical to v0.23.0.
+namespace gpu3d
+
+/// Handle to a compiled `MTLRasterizationRateMap` (v0.24.0). Created by
+/// `GpuContext.rate_map`; released with `RateMap.release(ctx)` (or when its
+/// context is dropped). `@derive(Copy)` (handle is two u64s).
+@derive(Copy)
+pub struct RateMap {
+    priv id: u64
+}
+
+/// Compiled rate-map properties (v0.24.0): logical screen size, per-layer
+/// physical size, layer count and the device's physical granularity.
+@derive(Copy)
+pub struct RateMapInfo {
+    /// Physical framebuffer width for the queried layer (`physicalSizeForLayer`).
+    pub physical_w: u64
+    /// Physical framebuffer height for the queried layer.
+    pub physical_h: u64
+    /// Logical screen width the map was created for.
+    pub screen_w: u64
+    /// Logical screen height the map was created for.
+    pub screen_h: u64
+    /// Number of layers in the map (1 or 2).
+    pub layers: u64
+    /// Physical granularity width (32 on this M4; rates vary per 32×32 tile).
+    pub granularity_w: u64
+    /// Physical granularity height (32 on this M4).
+    pub granularity_h: u64
+    /// Size in bytes of the shader-visible rate-map parameter buffer.
+    pub parameter_bytes: u64
+}
+
+/// True when the device supports variable-rate rasterization maps with
+/// `layers` layers (`1` or `2` here; 4 is not supported on this M4). Reads a
+/// device capability only.
+pub fn GpuContext.rate_map_supported(ctx: GpuContext, layers: u64) -> bool needs { gpu3d.GpuMetal } {
+    if layers != 1u64 && layers != 2u64 {
+        return false
+    }
+    GpuMetal.gpu3d_ctx_rate_map_supported(ctx.handle, layers) != 0i64
+}
+
+/// Builds an `MTLRasterizationRateMap` (v0.24.0) over a `screen_w × screen_h`
+/// screen. `horizontal` holds `layers` layers of `n_h` quality samples each
+/// (concatenated: layer 0 first; `horizontal.len() % layers == 0`), values in
+/// `0..=1`, left→right; `vertical` likewise top→bottom with the same per-layer
+/// count rule (h and v counts may differ). All values must be finite and in
+/// `0..=1`; sample counts are limited by the device to the screen's granularity
+/// grid (`ceil(screen/granularity) + 1`, 41 for 1280 at 32 px). Typical
+/// one-layer "full-rate centre, half-rate periphery" at 1280×880:
+/// `horizontal = [0.5, 1.0, 0.5]`, `vertical = [0.5, 1.0, 0.5]` — the rate
+/// grid is piecewise linear between samples (granularity 32×32 on M4).
+/// Fails `.BadInput` for bad screen size, layer count, divisibility, non-finite
+/// or out-of-range rates, and `.UnsupportedFormat` when the device cannot make
+/// the map (layers unsupported or Metal returns nil).
+pub fn GpuContext.rate_map(
+    ctx: GpuContext,
+    horizontal: [f32],
+    vertical: [f32],
+    layers: u64,
+    screen_w: u64,
+    screen_h: u64,
+) -> RateMap needs { gpu3d.GpuMetal } fails { GpuError } {
+    if layers != 1u64 && layers != 2u64 {
+        fail .BadInput
+    }
+    if screen_w == 0u64 || screen_h == 0u64 || screen_w > 16384u64 || screen_h > 16384u64 {
+        fail .BadInput
+    }
+    if horizontal.len() == 0u64 || vertical.len() == 0u64 {
+        fail .BadInput
+    }
+    if horizontal.len() % layers != 0u64 || vertical.len() % layers != 0u64 {
+        fail .BadInput
+    }
+    let h = horizontal
+    let i = 0u64
+    while i < h.len() {
+        if !(h[i] >= 0.0) || !(h[i] <= 1.0) {
+            fail .BadInput
+        }
+        i += 1u64
+    }
+    let v = vertical
+    let j = 0u64
+    while j < v.len() {
+        if !(v[j] >= 0.0) || !(v[j] <= 1.0) {
+            fail .BadInput
+        }
+        j += 1u64
+    }
+    let rc = GpuMetal.gpu3d_rate_map_new(ctx.handle, screen_w, screen_h, layers, horizontal, vertical)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    RateMap { id: rc.to_u64() }
+}
+
+/// Queries a rate map's compiled properties for `layer` (v0.24.0). Fails
+/// `.BadHandle` for a stale handle, `.BadInput` for `layer >= layers()`.
+pub fn RateMap.info(m: RateMap, ctx: GpuContext, layer: u64) -> RateMapInfo needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(8u64)
+    for _ in 0..8u64 {
+        out.push(0.0)
+    }
+    let rc = GpuMetal.gpu3d_rate_map_info(ctx.handle, m.id, layer, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    RateMapInfo {
+        physical_w: out[0].to_u64(),
+        physical_h: out[1].to_u64(),
+        screen_w: out[2].to_u64(),
+        screen_h: out[3].to_u64(),
+        layers: out[4].to_u64(),
+        granularity_w: out[5].to_u64(),
+        granularity_h: out[6].to_u64(),
+        parameter_bytes: out[7].to_u64(),
+    }
+}
+
+/// Physical framebuffer size for `layer`: `(physical_w, physical_h)` from
+/// `MTLRasterizationRateMap.physicalSizeForLayer:` (v0.24.0). Render targets
+/// that attach the map must be exactly this size.
+pub fn RateMap.size(m: RateMap, ctx: GpuContext, layer: u64) -> (u64, u64) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let inf = m.info(ctx, layer)?
+    (inf.physical_w, inf.physical_h)
+}
+
+/// Maps a screen-space point `(x, y)` in pixels (origin top-left) to the
+/// framebuffer physical position for `layer` (v0.24.0): where screen pixel
+/// coordinates land in the rate-mapped attachment. Returned coordinates are
+/// ≤ the input (rates never exceed 1:1). Fails `.BadHandle`/`.BadInput`.
+pub fn RateMap.map_screen_to_physical(m: RateMap, ctx: GpuContext, layer: u64, x: f32, y: f32) -> (f32, f32) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(2u64)
+    out.push(0.0)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_rate_map_screen_to_physical(ctx.handle, m.id, layer, x, y, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    (out[0], out[1])
+}
+
+/// Maps a physical framebuffer position `(x, y)` in pixels back to screen
+/// space for `layer` (v0.24.0). Inverse of `map_screen_to_physical` up to
+/// piecewise-linear rounding; returned coordinates are ≥ the input.
+pub fn RateMap.map_physical_to_screen(m: RateMap, ctx: GpuContext, layer: u64, x: f32, y: f32) -> (f32, f32) needs { gpu3d.GpuMetal } fails { GpuError } {
+    let out = Vec.with_capacity<f32>(2u64)
+    out.push(0.0)
+    out.push(0.0)
+    let rc = GpuMetal.gpu3d_rate_map_physical_to_screen(ctx.handle, m.id, layer, x, y, mut out)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    (out[0], out[1])
+}
+
+/// Releases a rate map (v0.24.0). If it is the context's attached map, the
+/// attachment is cleared first; later frames render full-rate again.
+pub fn RateMap.release(m: RateMap, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_rate_map_free(ctx.handle, m.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Attaches (`Some(map)`) or detaches (`None`) a rate map for following frames
+/// in this context (v0.24.0; default `None`). The render pass uses the map's
+/// layer 0; targets opened while attached must be the layer-0 physical size
+/// (`RateMap.size`) or `begin_frame` fails `.BadInput`. Detaching restores
+/// the exact v0.23.0 full-rate path (byte-identical).
+pub fn GpuContext.set_rate_map(ctx: GpuContext, map: Option<RateMap>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = match map {
+        .Some(m) => GpuMetal.gpu3d_ctx_set_rate_map(ctx.handle, m.id, 0u64)
+        .None => GpuMetal.gpu3d_ctx_set_rate_map(ctx.handle, 0u64, 0u64)
+    }
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
