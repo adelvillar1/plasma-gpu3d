@@ -62,8 +62,8 @@ priv fn example_run() -> u8 needs { std.sys.Stdio, std.sys.Fs, gpu3d.GpuMetal } 
     0u8
 }
 
-fn main() -> u8 {
-    provide { std.sys.Host, gpu3d.GpuMetal } {
+fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { gpu3d.GpuMetal } {
         if wants_bench() {
             try {
                 bench()?
