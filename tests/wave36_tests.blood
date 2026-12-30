@@ -1,0 +1,168 @@
+/// Wave 16 KI-W16-29 — gpu3d v0.36.0: decal vertex depth push. Depth-equal
+/// decal draws (probe_pad0.z / `MeshOpts.decal_depth_equal`) move the decal
+/// vertex 5 cm toward the camera along its view ray in the vertex shader
+/// (screen position unchanged), so a receiver mesh that bulges a few cm above
+/// the decal still loses the `less_equal` test while a receiver/occluder more
+/// than 5 cm nearer still wins. The decal depth gate (`set_decal_depth` eps)
+/// keeps rejecting decals that are nowhere near the receiver.
+namespace gpu3d
+
+priv fn w36_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Quad in the plane z = `z`, half-size `half`, normal +Z, UV 0..1.
+priv fn w36_quad(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w36_cam() -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, 4.0),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.9,
+        0.1,
+        200.0,
+    )
+}
+
+priv fn w36_solid(col: [f32; 3]) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.emissive = col
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.specular = 0.0
+    o.env_reflect = 0.0
+    o
+}
+
+test "wave36 decal depth push: a decal 2 cm / 4 cm behind its receiver draws, 8 cm or 20 cm behind does not, and the gate still rejects far decals" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let cam = w36_cam()
+        let prepass = ctx.depth_target(w, h)?
+        let floor = w36_quad(ctx, 4.0, 0.0)?
+        let o0 = MeshOpts.default()
+        prepass.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        prepass.draw_mesh_depth(floor, cam, o0)?
+        prepass.end_frame()?
+        let dt = prepass.depth_texture()?
+        let main = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let recv_o = w36_solid([0.0, 0.0, 1.0])
+        let decal_o = w36_solid([1.0, 0.0, 0.0])
+        decal_o.depth_write = false
+        decal_o.decal_depth_equal = true
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        let d2 = w36_quad(ctx, 2.0, -0.02)?
+        let d4 = w36_quad(ctx, 2.0, -0.04)?
+        let d8 = w36_quad(ctx, 2.0, -0.08)?
+        let d20 = w36_quad(ctx, 2.0, -0.20)?
+        // eps 0.06: gate accepts up to 6 cm behind the receiver.
+        ctx.set_decal_depth(.Some(dt), 0.06f32)?
+        // 2 cm behind: gate passes, push (5 cm) makes it win the depth test.
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(floor, cam, recv_o)?
+        main.draw_mesh(d2, cam, decal_o)?
+        main.end_frame()?
+        let a = main.readback_rgba16f()?
+        w36_out("w36 push 2cm r=${a[px]} b=${a[px + 2u64]}\n")
+        assert a[px] > 0.5
+        assert a[px + 2u64] < 0.05
+        // 4 cm behind: gate passes, push still wins (5 cm > 4 cm).
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(floor, cam, recv_o)?
+        main.draw_mesh(d4, cam, decal_o)?
+        main.end_frame()?
+        let b = main.readback_rgba16f()?
+        w36_out("w36 push 4cm r=${b[px]} b=${b[px + 2u64]}\n")
+        assert b[px] > 0.5
+        // eps 0.10: gate accepts d8 (8 cm behind) but push 5 cm leaves it
+        // 3 cm behind the receiver -> the hardware depth test rejects it.
+        ctx.set_decal_depth(.Some(dt), 0.10f32)?
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(floor, cam, recv_o)?
+        main.draw_mesh(d8, cam, decal_o)?
+        main.end_frame()?
+        let c = main.readback_rgba16f()?
+        w36_out("w36 push 8cm r=${c[px]} b=${c[px + 2u64]}\n")
+        assert c[px] < 0.05
+        assert c[px + 2u64] > 0.5
+        // eps 0.30: gate accepts d20 (20 cm behind) but push leaves 15 cm ->
+        // rejected (this is the occluder case: a kerb 20 cm nearer still wins).
+        ctx.set_decal_depth(.Some(dt), 0.30f32)?
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(floor, cam, recv_o)?
+        main.draw_mesh(d20, cam, decal_o)?
+        main.end_frame()?
+        let d = main.readback_rgba16f()?
+        w36_out("w36 push 20cm r=${d[px]} b=${d[px + 2u64]}\n")
+        assert d[px] < 0.05
+        // Gate still rejects a decal beyond eps: d20 with eps 0.06 discarded.
+        ctx.set_decal_depth(.Some(dt), 0.06f32)?
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(floor, cam, recv_o)?
+        main.draw_mesh(d20, cam, decal_o)?
+        main.end_frame()?
+        let e = main.readback_rgba16f()?
+        assert e[px] < 0.05
+        // Non-decal draws are unchanged: a plain lit quad 2 cm behind the
+        // receiver still loses the depth test (push guarded by probe_pad0.z).
+        let plain = w36_solid([1.0, 0.0, 0.0])
+        plain.depth_write = false
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(floor, cam, recv_o)?
+        main.draw_mesh(d2, cam, plain)?
+        main.end_frame()?
+        let f = main.readback_rgba16f()?
+        w36_out("w36 plain 2cm r=${f[px]} b=${f[px + 2u64]}\n")
+        assert f[px] < 0.05
+        ctx.clear_decal_depth()?
+        dt.release(ctx)?
+        d2.release(ctx)?
+        d4.release(ctx)?
+        d8.release(ctx)?
+        d20.release(ctx)?
+        floor.release(ctx)?
+        main.release()?
+        prepass.release()?
+        ctx.drop()
+    }
+}
