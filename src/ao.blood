@@ -312,6 +312,218 @@ pub fn RenderTarget.draw_mesh_depth(
     }
 }
 
+/// G-buffer ambient-occlusion options for `AoPass.compute_gb` (v0.34.0).
+///
+/// The G-buffer AO pass reads the target's `gb_normal` attachment (world
+/// normal) and depth at half resolution, applies a **tangent-plane occluder
+/// rule** (`dot(Q - P, N) > AO_GB_TANGENT_BIAS_M`) so coplanar/recessed
+/// surfaces behind the shading point are not counted as occluders, and writes a
+/// full-res `Rgba16f` record (`r` = AO factor, `gba` = one-bounce GI radiance
+/// when `ssgi` is on) bound to the target like `AoPass.compute` (`MeshOpts.ao`
+/// scales ambient + hemisphere only).
+///
+/// `radius_m` is the hemisphere radius in metres (default 2.0; the AO
+/// `Ao.radius_m` is ignored by `compute_gb`). `gi_intensity` (default 0.22) is
+/// the GI weight stored in the record's GI lane; the GI contribution is
+/// **inert** unless the draw sets `MeshOpts.gi = true` and
+/// `RenderTarget.set_ao_texture` passes a non-zero `gi_k` (the GI lane scaled
+/// at sample time). `history = true` turns on temporal reprojection: the pass
+/// blends the current gather with an internal half-res history reprojected
+/// through the target's velocity attachment (`uv_prev = uv - velocity`),
+/// clamped to the 3x3 neighbourhood; call `AoPass.reset_gb` on a camera cut.
+@derive(Copy)
+pub struct GbAoOpts {
+    /// Gather one-bounce SSGI into the record's `gba` (default `false`).
+    pub ssgi: bool,
+    /// GI weight stored in the record (`>= 0`, finite; default 0.22).
+    pub gi_intensity: f32,
+    /// Hemisphere sampling radius in metres (default 2.0, `> 0` finite).
+    pub radius_m: f32,
+    /// Temporal reprojection through the target's velocity attachment (default
+    /// `false` = same-frame A1 behaviour, byte-identical every call).
+    pub history: bool,
+}
+
+/// Tangent-plane occluder threshold in metres (v0.34.0): an occluder sample
+/// only counts when `dot(Q - P, N) > +0.02 m` (on the positive side of the
+/// shading point's tangent plane), which rejects coplanar walls and recessed
+/// glazing behind the surface.
+pub const AO_GB_TANGENT_BIAS_M: f32 = 0.02
+/// Default G-buffer AO hemisphere radius in metres (v0.34.0).
+pub const AO_GB_DEFAULT_RADIUS_M: f32 = 2.0
+/// Default one-bounce GI intensity stored in the record (v0.34.0; NO-GO as a
+/// 1.6.0 default — inert at `gi_k = 0`).
+pub const AO_GB_DEFAULT_GI_INTENSITY: f32 = 0.22
+/// Reference radius of the facade/glazing strength guard (v0.34.0, metres): the
+/// effective AO strength is scaled by `min(1, ref / radius_m)` so wider
+/// kernels cannot over-darken glazed recesses on facade-scale geometry.
+pub const AO_GB_GUARD_REF_RADIUS_M: f32 = 2.0
+/// Maximum accepted `GbAoOpts.radius_m` (metres).
+pub const AO_GB_MAX_RADIUS_M: f32 = 16.0
+/// History blend factor kept from the previous frame when `history = true`
+/// (current-frame weight 0.30, matching the 0X1 probe's temporal arm).
+pub const AO_GB_HISTORY_CURRENT_WEIGHT: f32 = 0.30
+
+/// Default G-buffer AO options: `ssgi = false`, `gi_intensity = 0.22`,
+/// `radius_m = 2.0`, `history = false`.
+pub fn GbAoOpts.default() -> GbAoOpts {
+    GbAoOpts {
+        ssgi: false,
+        gi_intensity: AO_GB_DEFAULT_GI_INTENSITY,
+        radius_m: AO_GB_DEFAULT_RADIUS_M,
+        history: false,
+    }
+}
+
+/// Same defaults as `GbAoOpts.default()`.
+pub fn GbAoOpts.new() -> GbAoOpts {
+    GbAoOpts.default()
+}
+
+/// True when `gb` holds valid settings for `AoPass.compute_gb` (v0.34.0):
+/// `radius_m` finite in `(0, AO_GB_MAX_RADIUS_M]`, `gi_intensity` finite
+/// `>= 0`.
+pub fn gb_ao_opts_valid(gb: GbAoOpts) -> bool {
+    let ok = gb.radius_m > 0.0 && gb.radius_m <= AO_GB_MAX_RADIUS_M
+    let ok = ok && gb.radius_m == gb.radius_m
+    ok && gb.gi_intensity == gb.gi_intensity && gb.gi_intensity >= 0.0
+}
+
+/// Facade/glazing strength guard (v0.34.0): the AO strength actually applied
+/// by `AoPass.compute_gb` is `clamp(ao.strength * min(1, AO_GB_GUARD_REF_RADIUS_M
+/// / gb.radius_m), 0, 1)`. At the default 2 m radius this equals `ao.strength`;
+/// a wider kernel is scaled down proportionally so glazed recesses on
+/// facade-scale geometry cannot be over-darkened. Pure; invalid options return
+/// 0.
+pub fn ao_gb_effective_strength(ao: Ao, gb: GbAoOpts) -> f32 {
+    if !gb_ao_opts_valid(gb) || ao.strength <= 0.0 {
+        return 0.0
+    }
+    let guard: f32 = if gb.radius_m > AO_GB_GUARD_REF_RADIUS_M {
+        AO_GB_GUARD_REF_RADIUS_M / gb.radius_m
+    } else {
+        1.0
+    }
+    let s = ao.strength * guard
+    if s > 1.0 { 1.0 } else { s }
+}
+
+/// Tangent-plane occluder rule (v0.34.0, pure): a hemisphere/tap sample at
+/// distance `dist_m` from the shading point is counted as an occluder only
+/// when the depth-reconstructed surface point `Q` lies on the positive side of
+/// the shading point's tangent plane by more than `AO_GB_TANGENT_BIAS_M`
+/// (`dot(Q - P, N) > 0.02 m`) and inside `radius_m - bias_m`. The naive
+/// sphere-AO rule (`dist_m < radius_m`, ignoring the tangent-plane side) counts
+/// coplanar walls and recessed glazing behind the point and over-darkens them;
+/// this rule is the baked condition.
+pub fn ao_gb_sample_occludes(dot_qn_m: f32, dist_m: f32, radius_m: f32, bias_m: f32) -> bool {
+    dot_qn_m > AO_GB_TANGENT_BIAS_M && dist_m < radius_m - bias_m
+}
+
+/// Clears the G-buffer AO pass's temporal history (v0.34.0): the next
+/// `AoPass.compute_gb(..., history = true)` starts from the current frame as a
+/// fresh first frame. Call on a camera cut / target rebuild. Fails `.BadHandle`
+/// for a stale pass/context.
+pub fn AoPass.reset_gb(pass: AoPass, ctx: GpuContext) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ao_reset_gb(ctx.handle, pass.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Computes half-res **G-buffer** ambient occlusion (v0.34.0) from `rt`'s
+/// `gb_normal` attachment and depth, and binds the resolved full-res `Rgba16f`
+/// record (`r` = AO factor, `gba` = GI radiance) to `rt` for subsequent
+/// `MeshOpts.ao = true` draws (ambient + hemisphere only, exactly like
+/// `AoPass.compute`).
+///
+/// Chain (one command buffer):
+/// 1. half-res gather: reconstructs the world position `P` from depth via
+///    `inverse(cam.view_projection(w/h))`, rotates `ao.samples` hemisphere
+///    taps around the G-buffer world normal `N`, and counts an occluder only
+///    when its surface point `Q` lies on the positive side of the tangent
+///    plane (`dot(Q - P, N) > AO_GB_TANGENT_BIAS_M = 0.02 m`) and within
+///    `radius_m` (range fade `smoothstep(0.8r, r)`), the tangent-plane rule
+///    that keeps coplanar walls and recessed glazing clean; when `gb.ssgi` is
+///    true it also gathers a one-bounce GI colour into `gba`;
+/// 2. temporal (optional, `gb.history = true`): blends the gather with the
+///    pass's internal half-res history reprojected through `rt`'s velocity
+///    attachment (`uv_prev = uv - velocity`, 3x3 neighbourhood clamp, current
+///    weight `AO_GB_HISTORY_CURRENT_WEIGHT = 0.30`); resets on the first call
+///    after `AoPass.reset_gb`, a target/size change, or when history was off
+///    last call;
+/// 3. full-res apply: bilinear upsample of the half-res record; background
+///    depth (`>= 0.99999`) forces `r = 1`, `gba = 0`.
+///
+/// The applied AO strength is the **facade/glazing guard**
+/// `ao_gb_effective_strength(ao, gb)` (stored on the pass and sampled as the
+/// AO strength); GI is inert unless a draw sets `MeshOpts.gi = true` and the
+/// target's `set_ao_texture` `gi_k` is non-zero.
+///
+/// Requires `rt` created with `TargetOpts.gbuffer = true` and
+/// `depth_readable = true` with a completed frame (fails `.UnsupportedFormat`
+/// otherwise, `.FrameState` while a frame is open or before the first frame).
+/// `gb.history = true` requires the target's velocity attachment
+/// (`TargetOpts.velocity`, `.UnsupportedFormat` otherwise). Invalid `ao`/`gb`
+/// fail `.BadInput`; stale pass/target fail `.BadHandle`.
+pub fn AoPass.compute_gb(
+    pass: AoPass,
+    rt: RenderTarget,
+    cam: Camera,
+    ao: Ao,
+    gb: GbAoOpts,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !ao_valid(ao) {
+        fail .BadInput
+    }
+    if !gb_ao_opts_valid(gb) {
+        fail .BadInput
+    }
+    if !rt.gbuffer || !rt.depth_readable {
+        fail .UnsupportedFormat
+    }
+    if gb.history && !rt.velocity {
+        fail .UnsupportedFormat
+    }
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let vp = cam.view_projection(aspect)
+    let inv_vp = match geom.Mat4.inverse(vp) {
+        .Some(inv) => inv
+        .None => fail .BadInput
+    }
+    let eff = ao_gb_effective_strength(ao, gb)
+    let eg: f32 = if ao.edge_guard { 1.0 } else { 0.0 }
+    let params = Vec.with_capacity<f32>(43u64)
+    for i in 0..16u64 {
+        params.push(inv_vp.m[i])
+    }
+    for i in 0..16u64 {
+        params.push(vp.m[i])
+    }
+    params.push(gb.radius_m)
+    params.push(ao.bias_m)
+    params.push(ao.samples.to_f32())
+    params.push(eg)
+    params.push(eff)
+    params.push(gb.gi_intensity)
+    params.push(if gb.ssgi { 1.0 } else { 0.0 })
+    params.push(if gb.history { 1.0 } else { 0.0 })
+    params.push(AO_GB_TANGENT_BIAS_M)
+    params.push(rt.w.to_f32())
+    params.push(rt.h.to_f32())
+    // v0.34.0: camera eye + focal pixels for the world-space depth compare and
+    // the GI gather radius.
+    params.push(cam.eye.x.to_f32())
+    params.push(cam.eye.y.to_f32())
+    params.push(cam.eye.z.to_f32())
+    let focal = rt.h.to_f32() * 0.5 / std.f64.tan(cam.fov_y_rad.to_f64() * 0.5).to_f32()
+    params.push(focal)
+    let rc = GpuMetal.gpu3d_ao_compute_gb(rt.ctx.handle, pass.id, rt.id, params)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
 /// Instanced depth pre-pass draw (v0.12.0): writes the depth of every instance
 /// in `batch` into the open frame's depth buffer with colour writes masked,
 /// matching `RenderTarget.draw_mesh_depth` (same `opts.model` parent

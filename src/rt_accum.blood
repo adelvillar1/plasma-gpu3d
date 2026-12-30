@@ -39,7 +39,12 @@ pub struct RtAccumOpts {
     /// (`true` default).
     pub use_depth: bool
     /// Use the velocity attachment (`depth_or_motion` or `current` with
-    /// `TargetOpts.velocity`) when depth reprojection is off/unavailable.
+    /// `TargetOpts.velocity`) for history reprojection (v0.34.0, KI-111
+    /// closed): honoured — when `true` and a velocity attachment is available
+    /// the velocity path wins even if `use_depth` is also `true`; when `true`
+    /// without a velocity attachment it falls back to the depth path if
+    /// `use_depth` is set, else `.BadInput`; when `false` the velocity path is
+    /// never taken (with `use_depth = false` too → `.BadInput`).
     pub use_velocity: bool
 }
 
@@ -130,8 +135,8 @@ pub fn process_rt_accumulate(
     }
     let d_depth = depth_or_motion.depth_readable || current.depth_readable
     let d_vel = depth_or_motion.velocity || current.velocity
-    let use_depth: bool = opts.use_depth && d_depth
-    let use_vel: bool = !use_depth && d_vel
+    let use_depth: bool = opts.use_depth && d_depth && !(opts.use_velocity && d_vel)
+    let use_vel: bool = opts.use_velocity && d_vel
     if !use_depth && !use_vel {
         fail .BadInput
     }

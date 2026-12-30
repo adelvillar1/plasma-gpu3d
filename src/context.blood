@@ -1186,3 +1186,204 @@ pub fn GpuContext.decal_depth_on(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal
     GpuMetal.gpu3d_ctx_decal_on(ctx.handle) == 1i64
 }
 
+// --- v0.34.0: G-buffer texture wrappers, external AO/GI record, GI option, RT reflect --------------
+
+/// Wraps one G-buffer attachment of `rt` as a `Texture` handle (v0.34.0):
+/// `which` 0 = normal (world xyz, a=1), 1 = roughness (r), 2 = diffuse albedo
+/// (rgb), 3 = specular albedo / F0 (rgb), 4 = ray aux (r = hit distance,
+/// g = hit flag), 5 = the colour attachment 0 (same texture as `color_texture`).
+/// The wrapper shares the target's texture and never frees it — releasing the
+/// wrapper does not free the attachment. Fails `.UnsupportedFormat` when the
+/// target has no G-buffer (`which <= 4`) or the requested attachment is missing
+/// (no colour attachment on a `depth_only` target for `which = 5`),
+/// `.BadInput` for `which > 5`, `.BadHandle` for a stale target.
+pub fn RenderTarget.gb_texture(rt: RenderTarget, which: u64) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if which > 5u64 {
+        fail .BadInput
+    }
+    if which <= 4u64 && !rt.gbuffer {
+        fail .UnsupportedFormat
+    }
+    if which == 5u64 && rt.depth_only {
+        fail .UnsupportedFormat
+    }
+    let rc = GpuMetal.gpu3d_target_gb_texture(rt.ctx.handle, rt.id, which)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Texture {
+        id: rc.to_u64(),
+        w: rt.w,
+        h: rt.h,
+        srgb: which == 5u64 && (rt.format is .Srgba8),
+        mip_levels: 1u64,
+        mip_mode: .None,
+        format: .Rgba8,
+        block_bytes: 4u64,
+        level_bytes: rt.w * rt.h * 4u64,
+    }
+}
+
+/// Binds an externally computed AO/GI record (v0.34.0; default none) to this
+/// target's `MeshOpts.ao = true` draws, replacing the `AoPass` texture while
+/// bound: an `Rgba16f` texture (or `AoPass.compute_gb`'s resolved AO record)
+/// whose **r** channel is the AO factor and **gba** the one-bounce GI radiance.
+/// `strength` in `[0, 1]` is the AO mix strength (`mix(1, ao, strength)`); `0`
+/// or `tex = .None` clears the binding (the `AoPass` / AO-off path returns).
+/// `gi_k >= 0` (finite) is the GI weight added to the ambient + hemisphere
+/// terms on `MeshOpts.gi = true` draws (`0` = GI inert, byte-identical to the
+/// AO-only path). GI never touches direct sun / specular / emissive terms.
+/// The texture must stay alive (not released) while bound. Fails `.BadInput`
+/// for a strength outside `[0, 1]` or a negative/NaN `gi_k`, `.FrameState`
+/// while a frame is open, `.BadHandle` for a stale target/texture.
+pub fn RenderTarget.set_ao_texture(
+    rt: RenderTarget,
+    tex: Option<Texture>,
+    strength: f32,
+    gi_k: f32,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !(strength >= 0.0) || !(strength <= 1.0) || strength != strength {
+        fail .BadInput
+    }
+    if !(gi_k >= 0.0) || gi_k != gi_k {
+        fail .BadInput
+    }
+    let tid: u64 = match tex {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let rc = GpuMetal.gpu3d_target_set_ao_tex(rt.ctx.handle, rt.id, tid, strength, gi_k)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Clears the external AO/GI record binding (`set_ao_texture(.None, 0, 0)`).
+pub fn RenderTarget.clear_ao_texture(rt: RenderTarget) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    rt.set_ao_texture(.None, 0.0, 0.0)?
+}
+
+/// Binds (`Some`) or clears (`None`) the context GI colour texture (v0.34.0
+/// inert option for `MeshOpts.gi = true` draws). When bound, draws with
+/// `MeshOpts.gi = true` and a non-zero `set_ao_texture` `gi_k` sample this
+/// texture's **rgb** at screen UV and add `rgb * gi_k` to the ambient +
+/// hemisphere terms instead of the AO record's `gba`; when unbound they use
+/// the record's `gba`. With `gi_k = 0` (the default) the binding is inert and
+/// renders are byte-identical. The texture must stay alive while bound. Fails
+/// `.BadHandle` for a stale texture/context.
+pub fn GpuContext.set_gi(ctx: GpuContext, tex: Option<Texture>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let tid: u64 = match tex {
+        .Some(t) => t.id
+        .None => 0u64
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_gi(ctx.handle, tid)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Screen-space reflection texture binding for `MeshOpts.rt_sample` draws
+/// (v0.34.0): the resolved reflection colour (`Rgba16f` or `Srgba8` target
+/// wrapped with `RenderTarget.color_texture`), sampled by screen UV in the lit
+/// fragment and added as `rc * tint * (0.04 + 0.96 * (1 - N·V)^5) * strength`.
+/// `strength >= 0` finite (0 = off baseline). This is the opt-in RT glass
+/// path: the caller renders the reflection with `rt_refl_begin` +
+/// receiver draws (`MeshOpts.rt_reflect = true`) and binds the result here for
+/// the glass draws.
+@derive(Copy)
+pub struct RtReflect {
+    /// Reflection colour texture (screen-space, sampled at the fragment pixel).
+    pub tex: Texture
+    /// Reflection strength multiplier (`>= 0`).
+    pub strength: f32
+}
+
+/// Binds (`Some`) or clears (`None`) the reflection texture sampled by
+/// `MeshOpts.rt_sample = true` draws (v0.34.0). Pass `.None` to clear. Fails
+/// `.BadInput` for a NaN/negative strength or a NaN strength, `.BadHandle`
+/// for a stale texture/context.
+pub fn GpuContext.set_rt_reflect(ctx: GpuContext, r: Option<RtReflect>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let tid = 0u64
+    let strength: f32 = 0.0
+    match r {
+        .Some(v) => {
+            if v.strength - v.strength != 0.0 || v.strength < 0.0 {
+                fail .BadInput
+            }
+            tid = v.tex.id
+            strength = v.strength
+        }
+        .None => {}
+    }
+    let rc = GpuMetal.gpu3d_ctx_set_rt_reflect(ctx.handle, tid, strength)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Starts an RT reflection receiver pass (v0.34.0): clears the per-pass
+/// ray/hit counters and stores the normal bias (m, `[0, 10)`), cone half-angle
+/// at the receiver (rad, `[-1, 1.5]`; negative = magenta coverage probe) and
+/// max trace distance (m, `> 0`). The receiver meshes are then drawn into a
+/// target with `MeshOpts.rt_reflect = true` (draw flag **4096**, the
+/// `g3d_mesh_refl_fs` 512²-slice RT receiver PSO with the KL1 depth gate) —
+/// the caller draws the receiver depth-only first (`draw_mesh_depth`), then
+/// draws the receiver meshes again with `rt_reflect = true` so only front-most
+/// glass pixels trace a ray. The bound RT scene comes from
+/// `GpuContext.set_rt_scene` (an `rt_scene_hits` build with hit data). Fails
+/// `.BadInput` for out-of-range bias/cone/max distance, `.BadHandle` for a
+/// stale context, `.OutOfMemory` when the stats buffer cannot be allocated.
+pub fn GpuContext.rt_refl_begin(ctx: GpuContext, bias_m: f32, cone_rad: f32, max_m: f32) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !(bias_m >= 0.0) || !(bias_m < 10.0) || bias_m != bias_m {
+        fail .BadInput
+    }
+    if !(max_m > 0.0) || max_m != max_m {
+        fail .BadInput
+    }
+    if !(cone_rad >= -1.0) || !(cone_rad <= 1.5) || cone_rad != cone_rad {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_rt_refl_begin(ctx.handle, bias_m, cone_rad, max_m)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// Stats of the last reflection receiver pass as `[rays, hits, receiver_draws]`
+/// (v0.34.0; all zero before the first pass or for a stale context). `rays`
+/// counts receiver fragments that traced a ray, `hits` those that hit scene
+/// geometry, `receiver_draws` the receiver draw calls issued since
+/// `rt_refl_begin`.
+pub fn GpuContext.rt_refl_stats(ctx: GpuContext) -> Vec<f32> needs { gpu3d.GpuMetal } {
+    let out = Vec.with_capacity<f32>(3u64)
+    for _ in 0..3u64 {
+        out.push(0.0)
+    }
+    let _ = GpuMetal.gpu3d_rt_refl_stats(ctx.handle, mut out)
+    out
+}
+
+/// Bilinear upsample (`reset = true`: `dst = bilinear(src)`) or temporal blend
+/// (`dst = mix(hist, src, alpha)`) of half-res reflection results (v0.34.0).
+/// All three targets must be `Rgba16f`; `src` and `hist` must have a completed
+/// frame and none may have an open frame. `alpha` must be finite in `[0, 1]`.
+/// Fails `.BadInput` for a non-finite/out-of-range alpha, a missing frame or
+/// an open frame; `.UnsupportedFormat` for a non-`Rgba16f` target;
+/// `.BadHandle` for stale targets.
+pub fn GpuContext.rt_blend(
+    ctx: GpuContext,
+    dst: RenderTarget,
+    src: RenderTarget,
+    hist: RenderTarget,
+    alpha: f32,
+    reset: bool,
+) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    if !(alpha >= 0.0) || !(alpha <= 1.0) || alpha != alpha {
+        fail .BadInput
+    }
+    let rc = GpuMetal.gpu3d_rt_blend(ctx.handle, dst.id, src.id, hist.id, alpha, if reset { 1u64 } else { 0u64 })
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+

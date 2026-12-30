@@ -149,6 +149,20 @@ pub extern service GpuMetal {
     fn gpu3d_target_depth_texture(ctx: u64, id: u64) -> i64 = "gpu3d_target_depth_texture"
     // v0.33.0: wrap a target's colour attachment 0 as a Texture object.
     fn gpu3d_target_color_texture(ctx: u64, id: u64) -> i64 = "gpu3d_target_color_texture"
+    // v0.34.0: wrap a target's G-buffer attachment (0..4) / colour (5) as a Texture object.
+    fn gpu3d_target_gb_texture(ctx: u64, id: u64, which: u64) -> i64 = "gpu3d_target_gb_texture"
+    // v0.34.0: bind an external AO/GI record (r=AO, gba=GI) to a target's ao draws.
+    fn gpu3d_target_set_ao_tex(ctx: u64, target: u64, tex: u64, strength: f32, gi_k: f32) -> i64 = "gpu3d_target_set_ao_tex"
+    // v0.34.0: context GI texture binding (inert option; sampled only when MeshOpts.gi + gi_k > 0).
+    fn gpu3d_ctx_set_gi(ctx: u64, tex: u64) -> i64 = "gpu3d_ctx_set_gi"
+    // v0.34.0: gpu3d v0.34 G-buffer AO pass + history reset.
+    fn gpu3d_ao_compute_gb(ctx: u64, id: u64, target: u64, params: [f32]) -> i64 = "gpu3d_ao_compute_gb"
+    fn gpu3d_ao_reset_gb(ctx: u64, id: u64) -> i64 = "gpu3d_ao_reset_gb"
+    // v0.34.0: RT reflection receiver pass: reflection texture binding, pass begin/stats, upsample/blend.
+    fn gpu3d_ctx_set_rt_reflect(ctx: u64, tex: u64, strength: f32) -> i64 = "gpu3d_ctx_set_rt_reflect"
+    fn gpu3d_rt_refl_begin(ctx: u64, bias: f32, cone: f32, max_m: f32) -> i64 = "gpu3d_rt_refl_begin"
+    fn gpu3d_rt_refl_stats(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_rt_refl_stats"
+    fn gpu3d_rt_blend(ctx: u64, dst: u64, src: u64, hist: u64, alpha: f32, reset: u64) -> i64 = "gpu3d_rt_blend"
     // v0.30.0: decal depth-equal gate (1x scene depth + epsilon metres).
     fn gpu3d_ctx_set_decal_depth(ctx: u64, tex_id: u64, epsilon_m: f32) -> i64 = "gpu3d_ctx_set_decal_depth"
     fn gpu3d_ctx_decal_on(ctx: u64) -> i64 = "gpu3d_ctx_decal_on"

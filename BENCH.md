@@ -1145,3 +1145,12 @@ and on a combined target keeps the G-buffer; `color_texture` round trip
 124,170,203; planar coplanar 0.01999 (env replacement) vs additive 0.03998,
 off-plane 0.3 m / 60° normal 0.0, ε 0.5 admits 0.3 m; mirror matrix involutive,
 plane → clip z 0; `set_reflect_pass` flips exactly one winding.
+
+## v0.34.0 — G-buffer deferred ambient / RT glass opt-in / TAA-on-combined verification (no new scene; defaults byte-identical)
+
+No new bench scene: v0.34.0 adds opt-in items only and every default path is byte-identical to v0.33.0 (all 214 prior tests + pinned hashes green). Measured in the headless tests (host shared, Metal M4, release):
+- `AoPass.compute_gb` 128×96 (12 hemisphere taps, tangent-plane rule, apply): **warm 0.116 ms**, first call 1.87 ms including the lazy separate-MSL compile; two additional fullscreen passes (gather half-res + apply full-res), history on adds the half-res temporal pass.
+- RT reflection receiver (`g3d_mesh_refl_fs`, 48×36 half-res target against a 512²-slice `hi_res` scene): 900 receiver fragments → 900 rays, 900 hits, 1 draw; first call includes the RT-library recompile (signature change in `g3d_rt_shade_hit_bl`), no standalone GPU-ms claim in this wave.
+- `use_velocity` honoured (KI-111): velocity-path vs depth-path history max diff 0.114 linear, both-true == velocity-only byte-exact.
+- TAA on a single-sample combined G-buffer+velocity target: 6 jittered pan frames mean 191.3 DN, per-frame mean drift < 20 DN, cut reset output == fresh chain frame (max diff 0 DN).
+- Slice-source prep: PNG/raw/BC7 decode round trip max diff 1 DN (BC7), identical RT trace output for PNG/raw twins.

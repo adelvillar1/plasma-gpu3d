@@ -902,3 +902,97 @@ pub fn GpuContext.rt_trace(
     }
 }
 
+// --- v0.34.0: RGBA8 RT slice-source preparation from PNG / raw RGBA / BC7 twins ------------------
+
+/// Decoded RGBA8 material texture source for an `RtMaterial` slice (v0.34.0):
+/// `rgba` is `w * h * 4` bytes, row-major, straight alpha — what
+/// `RtMaterial.texture` needs (the RT slice path accepts RGBA8 sRGB textures
+/// only; a BCn `Texture` is rejected on the RT path with `.UnsupportedFormat`).
+/// Build one from the content's PNG twin (`rt_slice_source_from_png`), a raw
+/// RGBA8 buffer (`rt_slice_source_from_rgba8`) or a `.bcn` BC7 image
+/// (`rt_slice_source_from_bcn` / `rt_slice_source_from_bcn_bytes`), then
+/// upload it with `GpuContext.rt_slice_texture`.
+@derive(Eq)
+pub struct RtSliceSource {
+    /// Width in texels.
+    pub w: u64
+    /// Height in texels.
+    pub h: u64
+    /// Packed RGBA8 bytes, length `w * h * 4`.
+    pub rgba: Vec<u8>
+}
+
+/// Builds an `RtSliceSource` from a complete PNG file (`png.decode`): the PNG
+/// twin of a BCn asset, decoded to straight RGBA8. Fails `.BadInput` for an
+/// undecodable PNG or a zero-sized image.
+pub fn rt_slice_source_from_png(png_bytes: [u8]) -> RtSliceSource fails { GpuError } {
+    let img = try { png.decode(png_bytes)? } catch { _ => fail .BadInput }
+    if img.w == 0u64 || img.h == 0u64 || img.rgba.len() != img.w * img.h * 4u64 {
+        fail .BadInput
+    }
+    RtSliceSource { w: img.w, h: img.h, rgba: img.rgba }
+}
+
+/// Builds an `RtSliceSource` from a raw RGBA8 buffer (`w * h * 4` bytes): the
+/// pre-decoded twin of a PNG/BCn asset. Fails `.BadInput` for a zero dimension
+/// or a byte-count mismatch.
+pub fn rt_slice_source_from_rgba8(rgba: [u8], w: u64, h: u64) -> RtSliceSource fails { GpuError } {
+    if w == 0u64 || h == 0u64 || rgba.len() != w * h * 4u64 {
+        fail .BadInput
+    }
+    let out = Vec.with_capacity<u8>(rgba.len())
+    for i in 0..rgba.len() {
+        out.push(rgba[i])
+    }
+    RtSliceSource { w: w, h: h, rgba: out }
+}
+
+/// Builds an `RtSliceSource` from a `.bcn` image (v0.34.0): the **BC7** route
+/// decodes level 0 through `texbake.decode_bc7` into RGBA8; BC5/BC4 containers
+/// carry normal/roughness data, not colour, and are rejected
+/// `.UnsupportedFormat` (typed). Fails `.BadInput` when the image has no
+/// levels or a truncated level-0 payload.
+pub fn rt_slice_source_from_bcn(img: BcnImage) -> RtSliceSource fails { GpuError } {
+    if !(img.format is .Bc7) {
+        fail .UnsupportedFormat
+    }
+    if img.levels.len() == 0u64 || img.w == 0u64 || img.h == 0u64 {
+        fail .BadInput
+    }
+    let lv = img.levels[0]
+    if lv.w != img.w || lv.h != img.h {
+        fail .BadInput
+    }
+    let need = ((img.w + 3u64) / 4u64) * ((img.h + 3u64) / 4u64) * 16u64
+    if lv.offset > img.data.len() || lv.size < need || need > img.data.len() - lv.offset {
+        fail .BadInput
+    }
+    let data = img.data[lv.offset..lv.offset + need]
+    let rgba = texbake.decode_bc7(data, img.w, img.h)
+    if rgba.len() != img.w * img.h * 4u64 {
+        fail .BadInput
+    }
+    RtSliceSource { w: img.w, h: img.h, rgba: rgba }
+}
+
+/// Builds an `RtSliceSource` from `.bcn` container bytes (v0.34.0): parses the
+/// container with `bcn_parse` and decodes a BC7 level 0 through
+/// `texbake.decode_bc7`. BC5/BC4 containers fail `.UnsupportedFormat`;
+/// malformed containers fail `.BadInput`.
+pub fn rt_slice_source_from_bcn_bytes(bytes: [u8]) -> RtSliceSource fails { GpuError } {
+    let img = try { bcn_parse(bytes)? } catch { _ => fail .BadInput }
+    rt_slice_source_from_bcn(img)?
+}
+
+/// Uploads an `RtSliceSource` as an RGBA8 **sRGB** texture suitable for
+/// `RtMaterial.texture` (no mips, clamp addressing — the RT slice copy
+/// resamples it to the slice resolution). Round trip: the uploaded texture's
+/// pixels equal the source bytes and trace hits through it match the PNG/raw
+/// twin. Fails `.BadInput` for a zero dimension or a byte-count mismatch.
+pub fn GpuContext.rt_slice_texture(ctx: GpuContext, src: RtSliceSource) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if src.w == 0u64 || src.h == 0u64 || src.rgba.len() != src.w * src.h * 4u64 {
+        fail .BadInput
+    }
+    ctx.texture(src.rgba.view_of(), src.w, src.h, true)?
+}
+

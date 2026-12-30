@@ -456,6 +456,8 @@ pub fn mesh_uniform_floats(
         + (if mat.bindless_textures { 65536u64 } else { 0u64 })
         + (if mat.decal_depth_equal { 131072u64 } else { 0u64 })
         + (if mat.normal_xy_only { 262144u64 } else { 0u64 })
+        + (if mat.rt_sample { 524288u64 } else { 0u64 })
+        + (if mat.gi { 1048576u64 } else { 0u64 })
     // v0.16.0 extra-flag bits: 1024 = mesh samples the bound probe atlas
     // (`MeshOpts.probes`), 4096 = alpha-test discard reads ORM alpha
     // (`MeshOpts.alpha_from_orm`), 8192 = aerial in-scatter samples the sky

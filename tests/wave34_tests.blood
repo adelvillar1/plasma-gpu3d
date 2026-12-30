@@ -1,0 +1,1397 @@
+/// Wave 16 Phase L34 — gpu3d v0.34.0 verification:
+/// - deferred ambient `AoPass.compute_gb`: half-res G-buffer AO from
+///   gb_normal + depth with the tangent-plane occluder rule
+///   (`dot(Q - P, N) > +0.02 m`), facade/glazing strength guard, optional
+///   temporal history (velocity reprojection + reset), ambient/hemisphere-only.
+/// - `RenderTarget.gb_texture`, `RenderTarget.set_ao_texture` (r = AO, gba = GI),
+///   4 custom-shader texture slots, inert `MeshOpts.gi` / `GpuContext.set_gi`.
+/// - RT opt-in: `RtReflect`, `MeshOpts.rt_sample`, `set_rt_reflect`, receiver
+///   draw flag 4096 (`g3d_mesh_refl_fs`), `rt_refl_begin` / `rt_refl_stats`,
+///   `rt_blend` upsample/blend, `use_velocity` honoured, RGBA8 slice-source prep.
+/// - TAA on a single-sample combined gb+velocity target across 4+ frames.
+/// Defaults stay byte-identical to v0.33.0 (the pinned-hash tests run unchanged
+/// in the other suites).
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w34_absf(a: f32) -> f32 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w34_absd(a: f64) -> f64 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w34_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn w34_f16_bits(x: f32) -> u16 {
+    let u = std.f32.to_bits(x)
+    let sign = (u >> 16u32) & 0x8000u32
+    let exp = ((u >> 23u32) & 0xFFu32).to_i32()
+    let mant = u & 0x7FFFFFu32
+    if exp == 0i32 {
+        return sign.to_u16()
+    }
+    if exp == 255i32 {
+        return (sign | 0x7C00u32 | (if mant != 0u32 { 0x200u32 } else { 0u32 })).to_u16()
+    }
+    let e = exp - 127i32 + 15i32
+    if e >= 31i32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if e <= 0i32 {
+        if e < -10i32 {
+            return sign.to_u16()
+        }
+        let sh = (14i32 - e).to_u32()
+        let m = (mant | 0x800000u32) >> sh
+        let half_up = ((mant | 0x800000u32) >> (sh - 1u32)) & 1u32
+        return (sign | (m + half_up)).to_u16()
+    }
+    let m = mant >> 13u32
+    let half_up = (mant >> 12u32) & 1u32
+    (sign | (e.to_u32() << 10u32) | (m + half_up)).to_u16()
+}
+
+priv fn w34_put_f16(mut v: Vec<u8>, x: f32) {
+    let b = w34_f16_bits(x)
+    v.push((b & 0xFFu16).to_u8())
+    v.push((b >> 8u16).to_u8())
+}
+
+/// Solid RGBA16F texture (`w x h`, 1x1 or tiled).
+priv fn w34_f16_tex(ctx: GpuContext, w: u64, h: u64, r: f32, g: f32, b: f32, a: f32) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let data = Vec.with_capacity<u8>(w * h * 8u64)
+    for _ in 0..(w * h) {
+        w34_put_f16(mut data, r)
+        w34_put_f16(mut data, g)
+        w34_put_f16(mut data, b)
+        w34_put_f16(mut data, a)
+    }
+    ctx.texture_f16(data.view_of(), w, h)?
+}
+
+priv fn w34_rgba_tex(ctx: GpuContext, w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let data = Vec.with_capacity<u8>(w * h * 4u64)
+    for _ in 0..(w * h) {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(a)
+    }
+    ctx.texture(data.view_of(), w, h, false)?
+}
+
+priv fn w34_srgb_tex(ctx: GpuContext, w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let data = Vec.with_capacity<u8>(w * h * 4u64)
+    for _ in 0..(w * h) {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(a)
+    }
+    ctx.texture(data.view_of(), w, h, true)?
+}
+
+/// Canonical XY quad at z (normal +Z, CCW from +Z), x in [x0,x1], y in [y0,y1].
+priv fn w34_quad_xy(ctx: GpuContext, x0: f32, x1: f32, y0: f32, y1: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let v = Vec.with_capacity<f32>(12u64)
+    v.push(x0)
+    v.push(y1)
+    v.push(z)
+    v.push(x0)
+    v.push(y0)
+    v.push(z)
+    v.push(x1)
+    v.push(y1)
+    v.push(z)
+    v.push(x1)
+    v.push(y0)
+    v.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(v.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Horizontal quad in the plane y = y, half-size half, normal +Y.
+priv fn w34_floor(ctx: GpuContext, half: f32, y: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(y)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(y)
+    pos.push(half)
+    pos.push(half)
+    pos.push(y)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(y)
+    pos.push(half)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w34_cam(eye_x: f64, eye_y: f64, eye_z: f64, tx: f64, ty: f64, tz: f64) -> Camera {
+    Camera.new(geom.Vec3.new(eye_x, eye_y, eye_z), geom.Vec3.new(tx, ty, tz), geom.Vec3.new(0.0, 1.0, 0.0), 0.9, 0.1, 200.0)
+}
+
+priv fn w34_gb_opts(w: u64, h: u64, velocity: bool) -> TargetOpts {
+    TargetOpts {
+        w: w,
+        h: h,
+        format: .Rgba16f,
+        samples: 1u64,
+        depth_readable: true,
+        depth_only: false,
+        velocity: velocity,
+        gbuffer: true,
+    }
+}
+
+/// Renders the standard test scene (floor + wall corner) into `rt`'s colour +
+/// G-buffer + depth: ambient 0.5, no sun, white albedo.
+priv fn w34_scene(rt: RenderTarget, cam: Camera, floor: Mesh, wall: Mesh) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.5, 0.5, 0.5]
+    o.roughness = 1.0
+    o.specular = 0.0
+    o.metallic = 0.0
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(floor, cam, o)?
+    rt.draw_mesh(wall, cam, o)?
+    rt.end_frame()?
+}
+
+/// Overwrites the whole screen with an ambient-only AO/GI probe quad
+/// (`depth_func Always`, no depth write) and returns the linear RGBA readback.
+/// The probe's albedo is white, sun black, so out = ambient * aof (+ GI).
+priv fn w34_probe(
+    ctx: GpuContext,
+    rt: RenderTarget,
+    cam: Camera,
+    probe: Mesh,
+    ao_on: bool,
+    gi_on: bool,
+    amb: f32,
+) -> Vec<f32> needs { gpu3d.GpuMetal } fails { GpuError } {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [amb, amb, amb]
+    o.roughness = 1.0
+    o.specular = 0.0
+    o.metallic = 0.0
+    o.depth_func = .Always
+    o.depth_write = false
+    o.ao = ao_on
+    o.gi = gi_on
+    rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+    rt.draw_mesh(probe, cam, o)?
+    rt.end_frame()?
+    rt.readback_rgba16f()?
+}
+
+priv fn w34_px_sum(img: Vec<f32>, w: u64, x: u64, y: u64, c: u64) -> f32 {
+    img[(y * w + x) * 4u64 + c]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure tests
+// ---------------------------------------------------------------------------------------------
+
+test "wave34 pure: GbAoOpts defaults/validation, tangent rule, strength guard, slice source errors" {
+    let gb = GbAoOpts.default()
+    assert !gb.ssgi && !gb.history
+    assert gb.radius_m == AO_GB_DEFAULT_RADIUS_M
+    assert gb.gi_intensity == AO_GB_DEFAULT_GI_INTENSITY
+    assert AO_GB_TANGENT_BIAS_M == 0.02
+    assert gb_ao_opts_valid(gb)
+    let bad_r = GbAoOpts { ssgi: false, gi_intensity: 0.2, radius_m: 0.0, history: false }
+    assert !gb_ao_opts_valid(bad_r)
+    let bad_r2 = GbAoOpts { ssgi: false, gi_intensity: 0.2, radius_m: AO_GB_MAX_RADIUS_M + 1.0, history: false }
+    assert !gb_ao_opts_valid(bad_r2)
+    let bad_gi = GbAoOpts { ssgi: false, gi_intensity: -0.1, radius_m: 2.0, history: false }
+    assert !gb_ao_opts_valid(bad_gi)
+    let nan_r = GbAoOpts { ssgi: false, gi_intensity: 0.2, radius_m: 0.0 / 0.0, history: false }
+    assert !gb_ao_opts_valid(nan_r)
+    // tangent-plane occluder rule: only dot(Q-P,N) > +0.02 m counts.
+    assert !ao_gb_sample_occludes(0.0, 0.5, 2.0, 0.03)
+    assert !ao_gb_sample_occludes(-0.5, 0.5, 2.0, 0.03)
+    assert !ao_gb_sample_occludes(0.019, 0.5, 2.0, 0.03)
+    assert ao_gb_sample_occludes(0.021, 0.5, 2.0, 0.03)
+    assert !ao_gb_sample_occludes(0.5, 2.0, 2.0, 0.03)
+    assert ao_gb_sample_occludes(0.5, 1.9, 2.0, 0.03)
+    // strength guard: 1 at the reference radius, scaled down for wider kernels.
+    let ao = Ao { radius_m: 2.0, bias_m: 0.03, samples: 12u64, strength: 0.8, edge_guard: true, full_res: false }
+    assert w34_absf(ao_gb_effective_strength(ao, gb) - 0.8) <= 1.0e-6
+    let wide = GbAoOpts { ssgi: false, gi_intensity: 0.22, radius_m: 8.0, history: false }
+    assert w34_absf(ao_gb_effective_strength(ao, wide) - 0.2) <= 1.0e-6
+    let ao_hi = Ao { radius_m: 2.0, bias_m: 0.03, samples: 12u64, strength: 1.0, edge_guard: true, full_res: false }
+    let wide2 = GbAoOpts { ssgi: false, gi_intensity: 0.22, radius_m: 1.0, history: false }
+    assert ao_gb_effective_strength(ao_hi, wide2) == 1.0
+    assert ao_gb_effective_strength(ao, bad_r) == 0.0
+    // slice-source raw RGBA validation
+    let rgba = Vec.with_capacity<u8>(16u64)
+    for _ in 0..16u64 {
+        rgba.push(128u8)
+    }
+    let s = rt_slice_source_from_rgba8(rgba.view_of(), 2u64, 2u64)?
+    assert s.w == 2u64 && s.h == 2u64 && s.rgba.len() == 16u64
+    assert s.rgba[15] == 128u8
+    let e_len = try { let _ = rt_slice_source_from_rgba8(rgba.view_of(), 3u64, 2u64)?; 0u64 } catch {
+        GpuError.BadInput { .. } => 1u64
+        _ => 2u64
+    }
+    assert e_len == 1u64
+    let e_zero = try { let _ = rt_slice_source_from_rgba8(rgba.view_of(), 0u64, 2u64)?; 0u64 } catch {
+        GpuError.BadInput { .. } => 1u64
+        _ => 2u64
+    }
+    assert e_zero == 1u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// gb_texture, ao texture, custom slots
+// ---------------------------------------------------------------------------------------------
+
+test "wave34 gb_texture: G-buffer attachment wrappers, colour alias, typed errors" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let rt = ctx.target_opts(w34_gb_opts(32u64, 24u64, false))?
+        let t0 = rt.gb_texture(0u64)?
+        let t4 = rt.gb_texture(4u64)?
+        let t5 = rt.gb_texture(5u64)?
+        assert t0.w == 32u64 && t0.h == 24u64
+        assert t4.w == 32u64
+        assert t5.w == 32u64 && t5.h == 24u64
+        // colour alias equals color_texture()
+        let tc = rt.color_texture()?
+        assert tc.w == t5.w && tc.h == t5.h && tc.srgb == t5.srgb
+        t0.release(ctx)?
+        t4.release(ctx)?
+        t5.release(ctx)?
+        tc.release(ctx)?
+        // which > 5: BadInput
+        let e_bad = try { let _ = rt.gb_texture(6u64)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_bad == 1u64
+        // plain sRGB target: no G-buffer; colour alias (5) still works
+        let plain = ctx.target(16u64, 16u64)?
+        let e_fmt = try { let _ = plain.gb_texture(0u64)?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fmt == 1u64
+        let pc = plain.gb_texture(5u64)?
+        assert pc.w == 16u64 && pc.srgb
+        pc.release(ctx)?
+        // depth-only target: colour alias fails typed
+        let dopts = TargetOpts { w: 16u64, h: 16u64, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: true, velocity: false, gbuffer: false }
+        let dtarget = ctx.target_opts(dopts)?
+        let e_do = try { let _ = dtarget.gb_texture(5u64)?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_do == 1u64
+        // released target: BadHandle
+        plain.release()?
+        let e_h = try { let _ = plain.gb_texture(5u64)?; 0u64 } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_h == 1u64
+        dtarget.release()?
+        rt.release()?
+        ctx.drop()
+        w34_out("w34 gb_texture: aliases ok, typed errors 1/1/1/1\n")
+    }
+}
+
+test "wave34 custom textures: 4 slots bind and sample, slot 4 typed error, released texture BadHandle" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        assert CUSTOM_SHADER_TEXTURE_SLOTS == 4u64
+        let ctx = GpuContext.new()?
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; float2 uv; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    o.uv = p;\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], texture2d<float> t0 [[texture(0)]], sampler s0 [[sampler(0)]], texture2d<float> t1 [[texture(1)]], sampler s1 [[sampler(1)]], texture2d<float> t2 [[texture(2)]], sampler s2 [[sampler(2)]], texture2d<float> t3 [[texture(3)]], sampler s3 [[sampler(3)]]) {\n    float sum = t0.sample(s0, in.uv).r + t1.sample(s1, in.uv).r;\n    float3 c = t3.sample(s3, in.uv).rgb * 1.0f;\n    if (t2.sample(s2, in.uv).r > 0.5f) { c.r = max(c.r, 1.0f); }
+    if (sum > 2.0f) { c.g = 1.0f; }\n    return float4(c, 1.0f);\n}\n"
+        let sh = ctx.custom_shader(src, 4u64)?
+        let tex0 = w34_rgba_tex(ctx, 4u64, 4u64, 0u8, 0u8, 0u8, 255u8)?
+        let tex1 = w34_rgba_tex(ctx, 4u64, 4u64, 0u8, 0u8, 0u8, 255u8)?
+        let tex2 = w34_rgba_tex(ctx, 4u64, 4u64, 0u8, 0u8, 0u8, 255u8)?
+        let tex3 = w34_rgba_tex(ctx, 4u64, 4u64, 0u8, 0u8, 255u8, 255u8)?
+        sh.set_texture(ctx, 0u64, .Some(tex0), .Clamp)?
+        sh.set_texture(ctx, 1u64, .Some(tex1), .Clamp)?
+        sh.set_texture(ctx, 2u64, .Some(tex2), .Clamp)?
+        sh.set_texture(ctx, 3u64, .Some(tex3), .Clamp)?
+        // slot >= 4: typed BadInput before any FFI.
+        let e_slot = try {
+            sh.set_texture(ctx, 4u64, .Some(tex0), .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_slot == 1u64
+        let rt = ctx.target(32u64, 32u64)?
+        let u: [f32] = [0.0, 0.0, 0.0, 0.0]
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u)?
+        rt.end_frame()?
+        let img = rt.readback_rgba8()?
+        let px = (16u64 * 32u64 + 16u64) * 4u64
+        assert img.rgba[px] == 0u8 && img.rgba[px + 1u64] == 0u8
+        assert img.rgba[px + 2u64] == 255u8 && img.rgba[px + 3u64] == 255u8
+        // slot 2 drives the red channel: binding white there turns red on.
+        let white = w34_rgba_tex(ctx, 4u64, 4u64, 255u8, 255u8, 255u8, 255u8)?
+        sh.set_texture(ctx, 2u64, .Some(white), .Clamp)?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_custom_fullscreen(sh, u)?
+        rt.end_frame()?
+        let img2 = rt.readback_rgba8()?
+        assert img2.rgba[px] == 255u8 && img2.rgba[px + 2u64] == 255u8
+        // released texture handle: typed BadHandle
+        white.release(ctx)?
+        let e_stale = try {
+            sh.set_texture(ctx, 2u64, .Some(white), .Clamp)?
+            0u64
+        } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_stale == 1u64
+        rt.release()?
+        sh.release(ctx)?
+        tex0.release(ctx)?
+        tex1.release(ctx)?
+        tex2.release(ctx)?
+        tex3.release(ctx)?
+        ctx.drop()
+        w34_out("w34 custom slots: 4 slots bound, slot 4 BadInput, stale BadHandle\n")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// External AO / GI record + GI option
+// ---------------------------------------------------------------------------------------------
+
+test "wave34 set_ao_texture: typed errors, r=AO draw, gba=GI via MeshOpts.gi, sun/emissive untouched" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let rt = ctx.target_opts(w34_gb_opts(w, h, false))?
+        let probe = w34_quad_xy(ctx, -40.0, 40.0, -40.0, 40.0, 0.0)?
+        let cam = w34_cam(0.0, 0.0, 4.0, 0.0, 0.0, 0.0)
+        // baseline: no AO, no GI
+        let base = w34_probe(ctx, rt, cam, probe, false, false, 1.0)?
+        let seed = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let ao_tex = w34_f16_tex(ctx, 4u64, 4u64, 0.5, 0.0, 0.0, 1.0)?
+        // typed validation
+        let e_s = try { rt.set_ao_texture(.Some(ao_tex), 1.5, 0.0)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_s == 1u64
+        let e_g = try { rt.set_ao_texture(.Some(ao_tex), 0.5, -0.1)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_g == 1u64
+        let e_nan = try { rt.set_ao_texture(.Some(ao_tex), 0.0 / 0.0, 0.0)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_nan == 1u64
+        // open frame: FrameState
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let e_fr = try { rt.set_ao_texture(.Some(ao_tex), 0.5, 0.0)?; 0u64 } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fr == 1u64
+        rt.end_frame()?
+        // AO r=0.5, strength 1: ambient halved
+        rt.set_ao_texture(.Some(ao_tex), 1.0, 0.0)?
+        let ao1 = w34_probe(ctx, rt, cam, probe, true, false, 1.0)?
+        let c0 = w34_px_sum(base, w, 32u64, 24u64, 1u64)
+        let c1 = w34_px_sum(ao1, w, 32u64, 24u64, 1u64)
+        assert c0 > 0.5
+        let ratio = c1 / c0
+        assert w34_absf(ratio - 0.5) <= 0.06
+        // GI inert with gi=false: identical to AO-only
+        let g0 = w34_probe(ctx, rt, cam, probe, true, false, 1.0)?
+        let dif_gi0 = w34_absf(w34_px_sum(g0, w, 32u64, 24u64, 1u64) - c1)
+        assert dif_gi0 <= 0.0001
+        // gi_k = 0: MeshOpts.gi true byte-identical to AO-only
+        let gi_tex = w34_f16_tex(ctx, 4u64, 4u64, 0.0, 100.0, 0.0, 1.0)?
+        ctx.set_gi(.Some(gi_tex))?
+        let g1 = w34_probe(ctx, rt, cam, probe, true, true, 1.0)?
+        let dif_k0 = w34_absf(w34_px_sum(g1, w, 32u64, 24u64, 1u64) - c1)
+        assert dif_k0 <= 0.0001
+        // gi_k = 0.25 with AO record gba = (0, 0, 0, 0) -> no change; use GI record gba = green 2.0
+        ctx.set_gi(.None)?
+        // GI record channels (r = AO, g/b/a = GI.r/GI.g/GI.b): GI.r = 2.0
+        let gi_rec = w34_f16_tex(ctx, 4u64, 4u64, 0.5, 2.0, 0.0, 0.0)?
+        rt.set_ao_texture(.Some(gi_rec), 1.0, 0.25)?
+        let g2 = w34_probe(ctx, rt, cam, probe, true, true, 1.0)?
+        let a = w34_px_sum(g2, w, 32u64, 24u64, 1u64)
+        let gch = w34_px_sum(g2, w, 32u64, 24u64, 0u64) - w34_px_sum(ao1, w, 32u64, 24u64, 0u64)
+        assert gch >= 0.45 && gch <= 0.55
+        assert w34_absf(a - c1) <= 0.08
+        // bound context GI texture (.rgb) replaces the record's GI: blue 4.0 * 0.25 = 1.0
+        let gi_tex_b = w34_f16_tex(ctx, 4u64, 4u64, 0.0, 0.0, 4.0, 1.0)?
+        ctx.set_gi(.Some(gi_tex_b))?
+        rt.set_ao_texture(.Some(gi_rec), 1.0, 0.25)?
+        let g3 = w34_probe(ctx, rt, cam, probe, true, true, 1.0)?
+        let bch = w34_px_sum(g3, w, 32u64, 24u64, 2u64) - w34_px_sum(ao1, w, 32u64, 24u64, 2u64)
+        assert bch >= 0.9 && bch <= 1.1
+        ctx.set_gi(.None)?
+        gi_tex_b.release(ctx)?
+        // sun-only draw (ambient 0, gi off) is untouched by AO
+        let o = MeshOpts.default()
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.roughness = 1.0
+        o.specular = 0.0
+        o.metallic = 0.0
+        rt.set_ao_texture(.Some(ao_tex), 1.0, 0.0)?
+        let sun_base = Vec.with_capacity<f32>(16u64)
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(probe, cam, o)?
+        rt.end_frame()?
+        let sb = rt.readback_rgba16f()?
+        o.ao = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(probe, cam, o)?
+        rt.end_frame()?
+        let sa = rt.readback_rgba16f()?
+        let sun_diff = w34_absf(w34_px_sum(sa, w, 32u64, 24u64, 1u64) - w34_px_sum(sb, w, 32u64, 24u64, 1u64))
+        assert sun_diff <= 0.0001
+        // cleared binding returns to AO off
+        rt.clear_ao_texture()?
+        let cleared = w34_probe(ctx, rt, cam, probe, true, false, 1.0)?
+        let cd = w34_absf(w34_px_sum(cleared, w, 32u64, 24u64, 1u64) - c0)
+        assert cd <= 0.0001
+        // released target: BadHandle
+        let tmp = ctx.target_opts(TargetOpts { w: 8u64, h: 8u64, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        tmp.release()?
+        let e_t = try { tmp.set_ao_texture(.Some(ao_tex), 0.5, 0.0)?; 0u64 } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_t == 1u64
+        // set_gi stale texture: BadHandle
+        let junk = w34_f16_tex(ctx, 2u64, 2u64, 0.0, 0.0, 0.0, 1.0)?
+        junk.release(ctx)?
+        let e_gi = try { ctx.set_gi(.Some(junk))?; 0u64 } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_gi == 1u64
+        ctx.set_gi(.None)?
+        rt.set_ao_texture(.None, 0.0, 0.0)?
+        gi_tex.release(ctx)?
+        gi_rec.release(ctx)?
+        ao_tex.release(ctx)?
+        seed.release()?
+        probe.release(ctx)?
+        rt.release()?
+        ctx.drop()
+        w34_out("w34 set_ao_texture: AO ratio=${ratio} gba GI dg=${gch} gi_tex db=${bch} sun_diff=${sun_diff}\n")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AoPass.compute_gb
+// ---------------------------------------------------------------------------------------------
+
+test "wave34 compute_gb: corner scene AO nonzero, flat plane clean, background AO=1, ambient-only" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 128u64
+        let h = 96u64
+        let rt = ctx.target_opts(w34_gb_opts(w, h, true))?
+        let floor = w34_floor(ctx, 3.0, 0.0)?
+        let wall = w34_quad_xy(ctx, -3.0, 3.0, 0.0, 2.5, -1.0)?
+        let probe = w34_quad_xy(ctx, -40.0, 40.0, -40.0, 40.0, 0.0)?
+        let cam = w34_cam(1.8, 1.3, 3.2, 0.0, 0.4, -0.6)
+        let pass = ctx.ao_pass()?
+        let ao = Ao { radius_m: 2.0, bias_m: 0.03, samples: 12u64, strength: 1.0, edge_guard: true, full_res: false }
+        let gb = GbAoOpts.default()
+        // baseline (AO off) probe
+        w34_scene(rt, cam, floor, wall)?
+        let base = w34_probe(ctx, rt, cam, probe, false, false, 1.0)?
+        // compute_gb + probe
+        w34_scene(rt, cam, floor, wall)?
+        pass.compute_gb(rt, cam, ao, gb)?
+        let ao_ms = pass.gpu_ms_last(ctx)
+        let dark = w34_probe(ctx, rt, cam, probe, true, false, 1.0)?
+        let min_ao = 1.0f32
+        let min_x = 0u64
+        let min_y = 0u64
+        let mn = 1.0f32
+        for y in 0..h {
+            for x in 0..w {
+                let b = w34_px_sum(base, w, x, y, 1u64)
+                if b > 0.05 {
+                    let r = w34_px_sum(dark, w, x, y, 1u64) / b
+                    if r < mn {
+                        mn = r
+                    }
+                }
+            }
+        }
+        // the crease near the floor/wall junction must darken noticeably
+        assert mn < 0.85
+        assert mn >= 0.0
+        // AO factor is clamped <= 1 everywhere (probe never brighter than baseline on a non-GI pass)
+        let max_over = 1.0f32
+        let bright_ratio = 0.0f32
+        for y in 0..h {
+            for x in 0..w {
+                let b = w34_px_sum(base, w, x, y, 1u64)
+                if b > 0.05 {
+                    let r = w34_px_sum(dark, w, x, y, 1u64) / b
+                    if r > bright_ratio {
+                        bright_ratio = r
+                    }
+                }
+            }
+        }
+        assert bright_ratio <= 1.02
+        w34_out("w34 compute_gb corner: min AO=${mn} max=${bright_ratio} ms=${ao_ms}\n")
+        // flat plane: tangent-plane rule leaves a plane facing the camera clean
+        let rt2 = ctx.target_opts(w34_gb_opts(w, h, false))?
+        let flat = w34_quad_xy(ctx, -10.0, 10.0, -10.0, 10.0, -1.0)?
+        let cam2 = w34_cam(0.0, 0.0, 4.0, 0.0, 0.0, -1.0)
+        let o = MeshOpts.default()
+        o.sun_color = [0.0, 0.0, 0.0]
+        o.ambient = [0.5, 0.5, 0.5]
+        o.roughness = 1.0
+        o.specular = 0.0
+        o.metallic = 0.0
+        rt2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt2.draw_mesh(flat, cam2, o)?
+        rt2.end_frame()?
+        let flat_base = w34_probe(ctx, rt2, cam2, probe, false, false, 1.0)?
+        rt2.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt2.draw_mesh(flat, cam2, o)?
+        rt2.end_frame()?
+        pass.compute_gb(rt2, cam2, ao, gb)?
+        let flat_ms = pass.gpu_ms_last(ctx)
+        let flat_ao = w34_probe(ctx, rt2, cam2, probe, true, false, 1.0)?
+        let centre = w34_px_sum(flat_ao, w, w / 2u64, h / 2u64, 1u64) / w34_px_sum(flat_base, w, w / 2u64, h / 2u64, 1u64)
+        assert centre >= 0.97
+        // background (no geometry, depth = 1): force AO = 1 even when the
+        // record would be darker — draw geometry only in a small region? Use
+        // an empty frame: compute_gb yields AO=1 and GI=0 everywhere.
+        let rt3 = ctx.target_opts(w34_gb_opts(32u64, 24u64, false))?
+        rt3.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt3.end_frame()?
+        pass.compute_gb(rt3, cam2, ao, gb)?
+        // no geometry in rt3: a probe draw without AO on rt3 shows baseline;
+        // AO pass over empty depth leaves the target's AO record at 1.0, so the
+        // AO-on probe equals the AO-off probe.
+        let probe3 = w34_quad_xy(ctx, -40.0, 40.0, -40.0, 40.0, 0.0)?
+        let b3 = w34_probe(ctx, rt3, cam2, probe3, false, false, 1.0)?
+        let a3 = w34_probe(ctx, rt3, cam2, probe3, true, false, 1.0)?
+        assert w34_absf(w34_px_sum(a3, 32u64, 16u64, 12u64, 1u64) - w34_px_sum(b3, 32u64, 16u64, 12u64, 1u64)) <= 0.0005
+        w34_out("w34 compute_gb flat centre AO=${centre} flat_ms=${flat_ms}\n")
+        w34_out("w34 compute_gb bg AO=1 check ok\n")
+        // typed errors: non-gb target, no depth_readable target, history without velocity
+        let plain = ctx.target(32u64, 32u64)?
+        let e_nogb = try { pass.compute_gb(plain, cam2, ao, gb)?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_nogb == 1u64
+        let rt_nv = ctx.target_opts(w34_gb_opts(32u64, 24u64, false))?
+        let gbh = GbAoOpts { ssgi: false, gi_intensity: 0.22, radius_m: 2.0, history: true }
+        let e_novel = try { pass.compute_gb(rt_nv, cam2, ao, gbh)?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_novel == 1u64
+        let bad_gb = GbAoOpts { ssgi: false, gi_intensity: 0.22, radius_m: -1.0, history: false }
+        let e_bad = try { pass.compute_gb(rt_nv, cam2, ao, bad_gb)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_bad == 1u64
+        let bad_ao = Ao { radius_m: 2.0, bias_m: 0.03, samples: 0u64, strength: 1.0, edge_guard: true, full_res: false }
+        let e_ao = try { pass.compute_gb(rt_nv, cam2, bad_ao, gb)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_ao == 1u64
+        plain.release()?
+        rt_nv.release()?
+        rt3.release()?
+        rt2.release()?
+        flat.release(ctx)?
+        rt.release()?
+        pass.release(ctx)?
+        floor.release(ctx)?
+        wall.release(ctx)?
+        probe.release(ctx)?
+        probe3.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave34 compute_gb history: 1-px pan lag, reset_gb clears, reset matches same-frame" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 96u64
+        let h = 72u64
+        let aspect = w.to_f32() / h.to_f32()
+        let rt = ctx.target_opts(w34_gb_opts(w, h, true))?
+        let rt_ref = ctx.target_opts(w34_gb_opts(w, h, true))?
+        let floor = w34_floor(ctx, 3.0, 0.0)?
+        let wall = w34_quad_xy(ctx, -3.0, 3.0, 0.0, 2.5, -1.0)?
+        let probe = w34_quad_xy(ctx, -40.0, 40.0, -40.0, 40.0, 0.0)?
+        let cam_a = w34_cam(1.8, 1.3, 3.2, 0.0, 0.4, -0.6)
+        let cam_b = w34_cam(1.72, 1.3, 3.2, 0.0, 0.4, -0.6)
+        let vp_a = cam_a.view_projection(aspect)
+        let vp_b = cam_b.view_projection(aspect)
+        let pass = ctx.ao_pass()?
+        let pass_ref = ctx.ao_pass()?
+        let ao = Ao { radius_m: 2.0, bias_m: 0.03, samples: 12u64, strength: 1.0, edge_guard: true, full_res: false }
+        let hist = GbAoOpts { ssgi: false, gi_intensity: 0.22, radius_m: 2.0, history: true }
+        let nohist = GbAoOpts.default()
+        // velocity for a static velocity=0 frame baseline: attempt 1 pan
+        let vz = velocity_uniform_floats(vp_a, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(vz.view_of(), true)?
+        // Frame A at cam_a: first history call resets internally.
+        w34_scene(rt, cam_a, floor, wall)?
+        pass.compute_gb(rt, cam_a, ao, hist)?
+        // Frame B at cam_b (1-px pan): velocity reprojects frame A's AO.
+        ctx.set_velocity(vz.view_of(), true)?
+        w34_scene(rt, cam_b, floor, wall)?
+        pass.compute_gb(rt, cam_b, ao, hist)?
+        let ghost = w34_probe(ctx, rt, cam_b, probe, true, false, 1.0)?
+        // Reference: frame B with no history on a separate target/pass.
+        w34_scene(rt_ref, cam_b, floor, wall)?
+        pass_ref.compute_gb(rt_ref, cam_b, ao, nohist)?
+        let clean = w34_probe(ctx, rt_ref, cam_b, probe, true, false, 1.0)?
+        let ghost_diff = 0u64
+        let max_dark = 0.0f32
+        for i in 0..(w * h) {
+            let d = w34_absf(clean[i * 4u64 + 1u64] - ghost[i * 4u64 + 1u64])
+            if d > 0.002 {
+                ghost_diff += 1u64
+                if d > max_dark {
+                    max_dark = d
+                }
+            }
+        }
+        // history lag must be visible (1-frame lag allowed) but bounded by the 3x3 clamp
+        assert ghost_diff > 4u64
+        assert max_dark < 0.35
+        // reset_gb + same frame B re-render + compute_gb(history) == same-frame no-history
+        let vz_b = velocity_uniform_floats(vp_b, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(vz_b.view_of(), true)?
+        pass.reset_gb(ctx)?
+        w34_scene(rt, cam_b, floor, wall)?
+        pass.compute_gb(rt, cam_b, ao, hist)?
+        let after_reset = w34_probe(ctx, rt, cam_b, probe, true, false, 1.0)?
+        let max_reset_diff = 0.0f32
+        for i in 0..(w * h) {
+            let d = w34_absf(after_reset[i * 4u64 + 1u64] - clean[i * 4u64 + 1u64])
+            if d > max_reset_diff {
+                max_reset_diff = d
+            }
+        }
+        assert max_reset_diff <= 0.002
+        // convergence: repeated compute on identical frame stays at the current frame
+        w34_scene(rt, cam_b, floor, wall)?
+        pass.compute_gb(rt, cam_b, ao, hist)?
+        let conv = w34_probe(ctx, rt, cam_b, probe, true, false, 1.0)?
+        let max_conv = 0.0f32
+        for i in 0..(w * h) {
+            let d = w34_absf(conv[i * 4u64 + 1u64] - clean[i * 4u64 + 1u64])
+            if d > max_conv {
+                max_conv = d
+            }
+        }
+        assert max_conv <= 0.04 && max_conv < max_dark * 0.5
+        w34_out("w34 history: pan-lag pixels=${ghost_diff} max_lag=${max_dark} reset_diff=${max_reset_diff} conv_diff=${max_conv}\n")
+        ctx.set_velocity(vz.view_of(), false)?
+        pass.release(ctx)?
+        pass_ref.release(ctx)?
+        rt.release()?
+        rt_ref.release()?
+        floor.release(ctx)?
+        wall.release(ctx)?
+        probe.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RT opt-in items: RtReflect, rt_sample, rt_refl_begin/stats, rt_blend, receiver draw
+// ---------------------------------------------------------------------------------------------
+
+priv fn w34_solid_shader(ctx: GpuContext) -> CustomShader needs { gpu3d.GpuMetal } fails { GpuError } {
+    let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return U[0];\n}\n"
+    ctx.custom_shader(src, 4u64)?
+}
+
+priv fn w34_grad_shader(ctx: GpuContext) -> CustomShader needs { gpu3d.GpuMetal } fails { GpuError } {
+    let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; float2 uv; };\nvertex VOut vertex_main(uint vid [[vertex_id]]) {\n    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n    VOut o;\n    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n    o.uv = p;\n    return o;\n}\nfragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {\n    return float4(in.uv.x, 0.0f, 0.0f, 1.0f);\n}\n"
+    ctx.custom_shader(src, 4u64)?
+}
+
+priv fn w34_hdr_opts(w: u64, h: u64, depth_readable: bool, velocity: bool, gbuffer: bool) -> TargetOpts {
+    TargetOpts {
+        w: w,
+        h: h,
+        format: .Rgba16f,
+        samples: 1u64,
+        depth_readable: depth_readable,
+        depth_only: false,
+        velocity: velocity,
+        gbuffer: gbuffer,
+    }
+}
+
+test "wave34 rt opt-in: RtReflect/set_rt_reflect/rt_refl_begin typed errors, rt_sample draw, rt_blend upsample+blend" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 24u64
+        let rt = ctx.target_opts(w34_hdr_opts(w, h, true, false, false))?
+        let probe = w34_quad_xy(ctx, -40.0, 40.0, -40.0, 40.0, 0.0)?
+        let cam = w34_cam(0.0, 0.0, 4.0, 0.0, 0.0, 0.0)
+        // --- rt_refl_begin typed errors + zero stats before any pass
+        let st0 = ctx.rt_refl_stats()
+        assert st0.len() == 3u64 && st0[0] == 0.0 && st0[1] == 0.0 && st0[2] == 0.0
+        let e_b1 = try { ctx.rt_refl_begin(-0.1, 0.0, 50.0)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_b1 == 1u64
+        let e_b2 = try { ctx.rt_refl_begin(0.03, 0.0, 0.0)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_b2 == 1u64
+        let e_b3 = try { ctx.rt_refl_begin(0.03, 2.0, 50.0)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_b3 == 1u64
+        ctx.rt_refl_begin(0.03, 0.0, 50.0)?
+        // --- set_rt_reflect typed errors
+        let refl_t = w34_rgba_tex(ctx, 4u64, 4u64, 255u8, 0u8, 0u8, 255u8)?
+        let e_s1 = try { ctx.set_rt_reflect(.Some(RtReflect { tex: refl_t, strength: -1.0 }))?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_s1 == 1u64
+        ctx.set_rt_reflect(.None)?
+        let junk = w34_rgba_tex(ctx, 2u64, 2u64, 0u8, 0u8, 0u8, 255u8)?
+        junk.release(ctx)?
+        let e_s2 = try { ctx.set_rt_reflect(.Some(RtReflect { tex: junk, strength: 1.0 }))?; 0u64 } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_s2 == 1u64
+        // --- rt_sample draw: no reflection bound -> inert identical to off
+        let o = MeshOpts.default()
+        o.sun_color = [0.0, 0.0, 0.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.roughness = 1.0
+        o.specular = 0.0
+        o.metallic = 0.0
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(probe, cam, o)?
+        rt.end_frame()?
+        let base = rt.readback_rgba16f()?
+        o.rt_sample = true
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(probe, cam, o)?
+        rt.end_frame()?
+        let inert = rt.readback_rgba16f()?
+        for i in 0..(w * h * 4u64) {
+            assert w34_absf(inert[i] - base[i]) <= 0.00001
+        }
+        // bound red reflection texture, strength 4: fresnel ~1 at the centre -> ~0.04*4*1 = 0.16 red add
+        ctx.set_rt_reflect(.Some(RtReflect { tex: refl_t, strength: 4.0 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(probe, cam, o)?
+        rt.end_frame()?
+        let hit = rt.readback_rgba16f()?
+        let px = (12u64 * w + 16u64) * 4u64
+        let d_red = hit[px] - base[px]
+        assert d_red >= 0.10 && d_red <= 0.22
+        ctx.set_rt_reflect(.None)?
+        // --- rt_draw without a bound RT scene: typed BadInput
+        let o_rt = MeshOpts.default()
+        o_rt.rt_reflect = true
+        o_rt.depth_write = false
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        let e_rt = try { rt.draw_mesh(probe, cam, o_rt)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        rt.end_frame()?
+        assert e_rt == 1u64
+        // --- rt_blend: upsample (reset) + temporal blend
+        let src = ctx.target_opts(w34_hdr_opts(16u64, 12u64, false, false, false))?
+        let hist = ctx.target_opts(w34_hdr_opts(16u64, 12u64, false, false, false))?
+        let dst = ctx.target_opts(w34_hdr_opts(32u64, 24u64, false, false, false))?
+        let sh = w34_solid_shader(ctx)?
+        let u_red: [f32] = [0.8, 0.0, 0.0, 1.0]
+        let u_grn: [f32] = [0.0, 0.6, 0.0, 1.0]
+        src.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        src.draw_custom_fullscreen(sh, u_red)?
+        src.end_frame()?
+        hist.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hist.draw_custom_fullscreen(sh, u_grn)?
+        hist.end_frame()?
+        // typed: alpha out of range
+        let e_a = try { ctx.rt_blend(dst, src, hist, 1.5, false)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_a == 1u64
+        let s8 = ctx.target(16u64, 12u64)?
+        let e_fmt = try { ctx.rt_blend(s8, src, hist, 0.5, false)?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_fmt == 1u64
+        let unfilled = ctx.target_opts(w34_hdr_opts(16u64, 12u64, false, false, false))?
+        let e_nf = try { ctx.rt_blend(dst, unfilled, hist, 0.5, false)?; 0u64 } catch {
+            GpuError.FrameState { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_nf == 1u64
+        // reset=true: dst = bilinear(src) = red 0.8
+        ctx.rt_blend(dst, src, hist, 0.5, true)?
+        let d1 = dst.readback_rgba16f()?
+        let p = (12u64 * 32u64 + 16u64) * 4u64
+        assert w34_absf(d1[p] - 0.8) <= 0.02 && w34_absf(d1[p + 1u64]) <= 0.02
+        // reset=false alpha 0.25: mix(green, red, 0.25) = (0.2, 0.45)
+        ctx.rt_blend(dst, src, hist, 0.25, false)?
+        let d2 = dst.readback_rgba16f()?
+        assert w34_absf(d2[p] - 0.2) <= 0.02 && w34_absf(d2[p + 1u64] - 0.45) <= 0.02
+        w34_out("w34 rt opt-in: rt_sample d_red=${d_red} blend reset=(${d1[p]},${d1[p + 1u64]}) mix=(${d2[p]},${d2[p + 1u64]})\n")
+        sh.release(ctx)?
+        unfilled.release()?
+        s8.release()?
+        dst.release()?
+        src.release()?
+        hist.release()?
+        refl_t.release(ctx)?
+        probe.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "wave34 rt slice source: PNG/raw RGBA/BC7 twins round trip, BC5/BC4 typed reject, upload trace twins identical" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        // 8x8 solid colour block for lossless BC7 mode-5/6 decode closeness
+        let w = 8u64
+        let h = 8u64
+        let raw = Vec.with_capacity<u8>(w * h * 4u64)
+        for y in 0..h {
+            for x in 0..w {
+                raw.push((60u8 + x.to_u8() * 2u8))
+                raw.push(140u8)
+                raw.push(200u8)
+                raw.push(255u8)
+            }
+        }
+        let src_raw = rt_slice_source_from_rgba8(raw.view_of(), w, h)?
+        // PNG twin
+        let img = png.Image { w: w, h: h, rgba: raw.clone() }
+        let png_bytes = png.encode(img)
+        let src_png = rt_slice_source_from_png(png_bytes.view_of())?
+        assert src_png.w == w && src_png.h == h && src_png.rgba.len() == raw.len()
+        for i in 0..raw.len() {
+            assert src_png.rgba[i] == raw[i]
+        }
+        // BC7 twin: texbake.encode_bc7 -> bcn_build -> bcn_parse -> rt_slice_source_from_bcn_bytes
+        let bc7 = texbake.encode_bc7(raw.view_of(), w, h, 1u64)
+        assert bc7.len() == 64u64
+        let levels = Vec.with_capacity<BcnLevel>(1u64)
+        levels.push(BcnLevel { w: w, h: h, offset: 0u64, size: bc7.len() })
+        let bimg = BcnImage { w: w, h: h, format: .Bc7, srgb: true, wrap: false, levels: levels, data: bc7 }
+        let cont = bcn_build(bimg)?
+        let src_bcn = rt_slice_source_from_bcn_bytes(cont.view_of())?
+        assert src_bcn.w == w && src_bcn.h == h && src_bcn.rgba.len() == raw.len()
+        let max_d = 0u64
+        for i in 0..raw.len() {
+            let a = src_bcn.rgba[i].to_i64()
+            let b = raw[i].to_i64()
+            let d = if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+            if d > max_d {
+                max_d = d
+            }
+        }
+        assert max_d <= 24u64
+        // parse -> from_bcn (typed BC5 reject)
+        let lv5 = Vec.with_capacity<BcnLevel>(1u64)
+        lv5.push(BcnLevel { w: w, h: h, offset: 0u64, size: 64u64 })
+        let z = Vec.with_capacity<u8>(64u64)
+        for _ in 0..64u64 {
+            z.push(0u8)
+        }
+        let b5 = BcnImage { w: w, h: h, format: .Bc5, srgb: false, wrap: false, levels: lv5, data: z }
+        let cont5 = bcn_build(b5)?
+        let e_c5 = try { let _ = rt_slice_source_from_bcn_bytes(cont5.view_of())?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_c5 == 1u64
+        let e_badsrc = try { let short = Vec.with_capacity<u8>(8u64)
+            for _ in 0..8u64 {
+                short.push(0u8)
+            }
+            let _ = rt_slice_source_from_png(short.view_of())?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_badsrc == 1u64
+        let e_badbcn = try { let _ = rt_slice_source_from_bcn_bytes(png_bytes.view_of())?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_badbcn == 1u64
+        // upload + release: srgb RGBA8 texture suitable for RtMaterial
+        let tex = ctx.rt_slice_texture(src_png)?
+        assert tex.w == w && tex.h == h && tex.srgb
+        tex.release(ctx)?
+        // PNG-twin and raw-twin uploads trace identically through the RT material path
+        let tex_png = ctx.rt_slice_texture(src_png)?
+        let tex_raw = ctx.rt_slice_texture(src_raw)?
+        let wall = w34_quad_xy(ctx, -2.0, 2.0, -2.0, 2.0, 0.0)?
+        let cam = Camera.new(geom.Vec3.new(0.0, 0.0, 4.0), geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 0.7, 0.1, 200.0)
+        let rig = MeshOpts.default()
+        rig.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        rig.sun_color = [1.0, 1.0, 1.0]
+        rig.ambient = [0.1, 0.1, 0.1]
+        let topts = RtTraceOpts.default()
+        topts.rig = rig
+        topts.clear = [0.0, 0.0, 0.0, 1.0]
+        topts.max_distance_m = 50.0
+        let parts_p = Vec.with_capacity<RtPart>(1u64)
+        parts_p.push(rt_part_material(wall, RtMaterial.mesh_uv(tex_png, 0.4)))
+        let scene_p = ctx.rt_scene_hits_opts(parts_p.view_of(), RtMaterialOpts.hi_res())?
+        let out_p = ctx.target(24u64, 24u64)?
+        let _ = ctx.rt_trace(out_p, cam, scene_p, topts)?
+        let img_p = out_p.readback_rgba8()?
+        let parts_r = Vec.with_capacity<RtPart>(1u64)
+        parts_r.push(rt_part_material(wall, RtMaterial.mesh_uv(tex_raw, 0.4)))
+        let scene_r = ctx.rt_scene_hits_opts(parts_r.view_of(), RtMaterialOpts.hi_res())?
+        let out_r = ctx.target(24u64, 24u64)?
+        let _ = ctx.rt_trace(out_r, cam, scene_r, topts)?
+        let img_r = out_r.readback_rgba8()?
+        let same = 1u64
+        for i in 0..img_p.rgba.len() {
+            if img_p.rgba[i] != img_r.rgba[i] {
+                same = 0u64
+            }
+        }
+        assert same == 1u64
+        w34_out("w34 slice source: png==raw, bc7 max_d=${max_d} trace twins identical=${same}\n")
+        scene_p.release(ctx)?
+        scene_r.release(ctx)?
+        out_p.release()?
+        out_r.release()?
+        wall.release(ctx)?
+        tex_png.release(ctx)?
+        tex_raw.release(ctx)?
+        ctx.drop()
+    }
+}
+
+test "wave34 rt receiver draw: g3d_mesh_refl_fs hits scene, stats rays/hits/draws, rt_sample composite" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 48u64
+        let h = 36u64
+        let wall_tex = w34_srgb_tex(ctx, 8u64, 8u64, 230u8, 120u8, 40u8, 255u8)?
+        let back = w34_quad_xy(ctx, -4.0, 4.0, -4.0, 4.0, 2.6)?
+        let receiver = w34_quad_xy(ctx, -1.6, 1.6, -1.6, 1.6, 0.0)?
+        let cam = w34_cam(0.0, 0.0, 4.0, 0.0, 0.0, -0.5)
+        let parts = Vec.with_capacity<RtPart>(1u64)
+        parts.push(rt_part_material(back, RtMaterial.mesh_uv(wall_tex, 0.5)))
+        let scene = ctx.rt_scene_hits_opts(parts.view_of(), RtMaterialOpts.hi_res())?
+        let refl = ctx.target_opts(w34_hdr_opts(w, h, true, false, false))?
+        let o = MeshOpts.default()
+        o.sun_color = [0.0, 0.0, 0.0]
+        o.ambient = [0.5, 0.5, 0.5]
+        o.roughness = 1.0
+        o.specular = 0.0
+        o.metallic = 0.0
+        let o_rt = MeshOpts.default()
+        o_rt.sun_color = [0.0, 0.0, 0.0]
+        o_rt.ambient = [0.5, 0.5, 0.5]
+        o_rt.roughness = 1.0
+        o_rt.specular = 0.0
+        o_rt.metallic = 0.0
+        o_rt.rt_reflect = true
+        o_rt.depth_write = false
+        ctx.set_rt_scene(.Some(scene))?
+        ctx.rt_refl_begin(0.03, 0.0, 50.0)?
+        refl.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        refl.draw_mesh_depth(receiver, cam, o)?
+        refl.draw_mesh(receiver, cam, o_rt)?
+        refl.end_frame()?
+        let st = ctx.rt_refl_stats()
+        assert st[0] > 100.0
+        assert st[1] > 100.0
+        assert st[1] <= st[0]
+        assert st[2] == 1.0
+        let img = refl.readback_rgba16f()?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        let rr = img[px]
+        let gg = img[px + 1u64]
+        let bb = img[px + 2u64]
+        assert rr > 0.05
+        assert rr > bb && gg > bb
+        // composite: rt_sample adds the reflection (Fresnel 0.04 at centre * strength 4)
+        let g = ctx.target_opts(w34_hdr_opts(w, h, true, false, false))?
+        g.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        g.draw_mesh(receiver, cam, o)?
+        g.end_frame()?
+        let g0 = g.readback_rgba16f()?
+        let rtex = refl.color_texture()?
+        ctx.set_rt_reflect(.Some(RtReflect { tex: rtex, strength: 4.0 }))?
+        let o_s = MeshOpts.default()
+        o_s.sun_color = [0.0, 0.0, 0.0]
+        o_s.ambient = [0.5, 0.5, 0.5]
+        o_s.roughness = 1.0
+        o_s.specular = 0.0
+        o_s.metallic = 0.0
+        o_s.rt_sample = true
+        g.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        g.draw_mesh(receiver, cam, o_s)?
+        g.end_frame()?
+        let g1 = g.readback_rgba16f()?
+        let dr = g1[px] - g0[px]
+        assert dr > 0.004
+        w34_out("w34 rt receiver: rays=${st[0]} hits=${st[1]} draws=${st[2]} centre=(${rr},${gg},${bb}) sample_dr=${dr}\n")
+        ctx.set_rt_reflect(.None)?
+        ctx.set_rt_scene(.None)?
+        rtex.release(ctx)?
+        g.release()?
+        refl.release()?
+        scene.release(ctx)?
+        wall_tex.release(ctx)?
+        back.release(ctx)?
+        receiver.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// use_velocity honoured (KI-111 close)
+// ---------------------------------------------------------------------------------------------
+
+test "wave34 use_velocity honoured: velocity path taken when true+available, differs from depth path, typed false/absent" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 24u64
+        let aspect = w.to_f32() / h.to_f32()
+        // current target carries a velocity attachment (combined gb+vel not required; velocity-only)
+        let cur = ctx.target_opts(w34_hdr_opts(w, h, true, true, false))?
+        let hist = ctx.target_opts(w34_hdr_opts(w, h, false, false, false))?
+        let out_d = ctx.target_opts(w34_hdr_opts(w, h, false, false, false))?
+        let out_vt = ctx.target_opts(w34_hdr_opts(w, h, false, false, false))?
+        let out_v = ctx.target_opts(w34_hdr_opts(w, h, false, false, false))?
+        let sh_grad = w34_grad_shader(ctx)?
+        let u0: [f32] = [0.0, 0.0, 0.0, 0.0]
+        hist.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hist.draw_custom_fullscreen(sh_grad, u0)?
+        hist.end_frame()?
+        // current frame: spatially varying gradient (so the temporal neighbourhood
+        // clamp keeps history variation) drawn with a large velocity from a displaced prev camera
+        let quad = w34_quad_xy(ctx, -40.0, 40.0, -40.0, 40.0, 0.0)?
+        let gdata = Vec.with_capacity<u8>(w * h * 4u64)
+        for y in 0..h {
+            for x in 0..w {
+                if x % 2u64 == 0u64 {
+                    gdata.push(255u8)
+                    gdata.push(200u8)
+                    gdata.push(120u8)
+                } else {
+                    gdata.push(0u8)
+                    gdata.push(0u8)
+                    gdata.push(0u8)
+                }
+                gdata.push(255u8)
+            }
+        }
+        let grad_tex = ctx.texture(gdata.view_of(), w, h, false)?
+        let cam = w34_cam(0.0, 0.0, 4.0, 0.0, 0.0, 0.0)
+        let vp_cur = cam.view_projection(aspect)
+        let cam_far = w34_cam(2.5, 0.0, 4.0, 0.0, 0.0, 0.0)
+        let vp_far = cam_far.view_projection(aspect)
+        let vz = velocity_uniform_floats(vp_far, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(vz.view_of(), true)?
+        let o = MeshOpts.default()
+        o.albedo = .Some(grad_tex)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.2, 0.2, 0.2]
+        o.roughness = 1.0
+        o.specular = 0.0
+        o.metallic = 0.0
+        cur.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        cur.draw_mesh(quad, cam, o)?
+        cur.end_frame()?
+        let inv_cur = match geom.Mat4.inverse(vp_cur) {
+            .Some(m) => m
+            .None => geom.Mat4.identity()
+        }
+        // depth path: vp_prev = vp_cur -> history sampled at the same pixel
+        let od = RtAccumOpts.default()
+        od.use_depth = true
+        od.use_velocity = false
+        od.reset = false
+        od.frame_index = 1u64
+        od.vp_prev = vp_cur
+        od.inv_vp_cur = inv_cur
+        process_rt_accumulate(hist, cur, cur, out_d, od)?
+        // velocity path via use_velocity alone
+        let ov = RtAccumOpts.default()
+        ov.use_depth = false
+        ov.use_velocity = true
+        ov.reset = false
+        ov.frame_index = 1u64
+        ov.vp_prev = vp_cur
+        ov.inv_vp_cur = inv_cur
+        process_rt_accumulate(hist, cur, cur, out_v, ov)?
+        // both true: velocity must win (honoured, not ignored until depth is off)
+        let ovt = RtAccumOpts.default()
+        ovt.use_depth = true
+        ovt.use_velocity = true
+        ovt.reset = false
+        ovt.frame_index = 1u64
+        ovt.vp_prev = vp_cur
+        ovt.inv_vp_cur = inv_cur
+        process_rt_accumulate(hist, cur, cur, out_vt, ovt)?
+        let a_d = out_d.readback_rgba16f()?
+        let a_v = out_v.readback_rgba16f()?
+        let a_vt = out_vt.readback_rgba16f()?
+        let diff_dv = 0.0f32
+        for i in 0..(w * h * 4u64) {
+            if w34_absf(a_d[i] - a_v[i]) > diff_dv {
+                diff_dv = w34_absf(a_d[i] - a_v[i])
+            }
+        }
+        let diff_vvt = 0.0f32
+        for i in 0..(w * h * 4u64) {
+            if w34_absf(a_v[i] - a_vt[i]) > diff_vvt {
+                diff_vvt = w34_absf(a_v[i] - a_vt[i])
+            }
+        }
+        assert diff_vvt == 0.0
+        assert diff_dv > 0.02
+        // use_velocity=true on a target without velocity: BadInput when depth is off
+        let plain = ctx.target_opts(w34_hdr_opts(w, h, false, false, false))?
+        let po = ctx.target_opts(w34_hdr_opts(w, h, false, false, false))?
+        let pout = ctx.target_opts(w34_hdr_opts(w, h, false, false, false))?
+        let sh_s = w34_solid_shader(ctx)?
+        let ug: [f32] = [0.0, 0.5, 0.0, 1.0]
+        plain.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        plain.draw_custom_fullscreen(sh_s, ug)?
+        plain.end_frame()?
+        po.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        po.draw_custom_fullscreen(sh_s, ug)?
+        po.end_frame()?
+        let onone = RtAccumOpts.default()
+        onone.use_depth = false
+        onone.use_velocity = true
+        onone.reset = true
+        let e1 = try { process_rt_accumulate(plain, plain, plain, pout, onone)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e1 == 1u64
+        // use_velocity=false + use_depth=false on a velocity target: BadInput (old code silently used velocity)
+        let ooff = RtAccumOpts.default()
+        ooff.use_depth = false
+        ooff.use_velocity = false
+        ooff.reset = true
+        let e2 = try { process_rt_accumulate(hist, cur, cur, out_d, ooff)?; 0u64 } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e2 == 1u64
+        w34_out("w34 use_velocity: depth_vs_vel_diff=${diff_dv} both_vs_vel_diff=${diff_vvt}\n")
+        ctx.set_velocity(vz.view_of(), false)?
+        sh_grad.release(ctx)?
+        sh_s.release(ctx)?
+        quad.release(ctx)?
+        grad_tex.release(ctx)?
+        cur.release()?
+        hist.release()?
+        out_d.release()?
+        out_v.release()?
+        out_vt.release()?
+        plain.release()?
+        po.release()?
+        pout.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// TAA on single-sample combined gb+velocity target
+// ---------------------------------------------------------------------------------------------
+
+test "wave34 TAA on combined gb+velocity target: 6 jittered pan frames output sane, cut reset matches fresh" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let aspect = w.to_f32() / h.to_f32()
+        let comb = ctx.target_opts(w34_gb_opts(w, h, true))?
+        let out = ctx.target(w, h)?
+        let painted = w34_rgba_tex(ctx, 16u64, 16u64, 220u8, 180u8, 140u8, 255u8)?
+        let floor = w34_floor(ctx, 3.0, 0.0)?
+        let wall = w34_quad_xy(ctx, -3.0, 3.0, 0.0, 2.5, -1.0)?
+        let chain = ctx.post_chain()?
+        let settings = PostSettings.new()
+        settings.bloom_enabled = false
+        let taa = Taa.new()
+        let o = MeshOpts.default()
+        o.albedo = .Some(painted)
+        o.sun_dir = geom.Vec3.new(0.0, 0.8, 0.6)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.2, 0.2, 0.2]
+        o.roughness = 0.8
+        o.specular = 0.2
+        let prev_vp = geom.Mat4.identity()
+        let prev_mean = 0.0f64
+        let frame = 0u64
+        while frame < 6u64 {
+            let fx = 1.6 + frame.to_f64() * 0.03
+            let cam = w34_cam(fx, 1.3, 3.2, 0.0, 0.4, -0.6)
+            let vp = cam.view_projection(aspect)
+            let jx: f32 = if frame % 2u64 == 0u64 { 0.0 } else { 0.5 }
+            let jy: f32 = if frame % 2u64 == 0u64 { 0.0 } else { -0.5 }
+            let vp_prev_use = if frame == 0u64 { vp } else { prev_vp }
+            let vz = velocity_uniform_floats(vp_prev_use, 0.0, 0.0, jx, jy, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+            ctx.set_velocity(vz.view_of(), true)?
+            comb.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            comb.draw_mesh(floor, cam, o)?
+            comb.draw_mesh(wall, cam, o)?
+            comb.end_frame()?
+            let tc = TaaCam { vp_cur: vp, vp_prev: vp_prev_use, jitter_px: [jx, jy], frame_index: frame, reset: frame == 0u64 }
+            chain.process_taa(comb, comb, out, settings, taa, tc)?
+            let img = out.readback_rgba8()?
+            let sum = 0u64
+            for i in 0..(w * h) {
+                let r = img.rgba[i * 4u64].to_u64()
+                let g = img.rgba[i * 4u64 + 1u64].to_u64()
+                let b = img.rgba[i * 4u64 + 2u64].to_u64()
+                sum += r + g + b
+                assert img.rgba[i * 4u64 + 3u64] == 255u8
+            }
+            let mean = sum.to_f64() / (w * h * 3u64).to_f64()
+            assert mean > 10.0 && mean < 245.0
+            if frame > 0u64 {
+                assert w34_absd(mean - prev_mean) < 20.0
+            }
+            prev_mean = mean
+            prev_vp = vp
+            frame += 1u64
+        }
+        // cut: teleport camera with reset=true; compare against a fresh chain single frame
+        let cam_cut = w34_cam(0.2, 1.0, 2.6, 0.4, 0.2, -0.4)
+        let vp_cut = cam_cut.view_projection(aspect)
+        let vz_cut = velocity_uniform_floats(vp_cut, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_velocity(vz_cut.view_of(), true)?
+        comb.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        comb.draw_mesh(floor, cam_cut, o)?
+        comb.draw_mesh(wall, cam_cut, o)?
+        comb.end_frame()?
+        let tc_cut = TaaCam { vp_cur: vp_cut, vp_prev: vp_cut, jitter_px: [0.0, 0.0], frame_index: 0u64, reset: true }
+        chain.process_taa(comb, comb, out, settings, taa, tc_cut)?
+        let cut_img = out.readback_rgba8()?
+        let chain2 = ctx.post_chain()?
+        let taa2 = Taa.new()
+        let out2 = ctx.target(w, h)?
+        chain2.process_taa(comb, comb, out2, settings, taa2, tc_cut)?
+        let ref_img = out2.readback_rgba8()?
+        let max_d = 0u64
+        for i in 0..cut_img.rgba.len() {
+            let a = cut_img.rgba[i].to_u64()
+            let b = ref_img.rgba[i].to_u64()
+            let d = if a > b { a - b } else { b - a }
+            if d > max_d {
+                max_d = d
+            }
+        }
+        assert max_d <= 2u64
+        w34_out("w34 TAA combined: 6 frames mean=${prev_mean} cut_max_diff=${max_d}\n")
+        ctx.set_velocity(vz_cut.view_of(), false)?
+        chain.release(ctx)?
+        chain2.release(ctx)?
+        out.release()?
+        out2.release()?
+        painted.release(ctx)?
+        floor.release(ctx)?
+        wall.release(ctx)?
+        comb.release()?
+        ctx.drop()
+    }
+}

@@ -530,6 +530,36 @@ pub struct MeshOpts {
     /// the pure packer are unchanged). No mirror pass is encoded here: the
     /// caller renders the mirrored scene with `oblique_clip` and binds it.
     pub planar_reflect: bool
+    /// RT glass reflection receiver draw (v0.34.0; default `false`). When
+    /// `true` the mesh is drawn with the RT reflection receiver pipeline
+    /// (`g3d_mesh_refl_fs`, 512² argument-buffer slices from the context's
+    /// bound `RtScene`, KL1 depth gate `|z_f - scene z| > 0.02 m` discard):
+    /// one ray per front-most receiver fragment is traced and shaded through
+    /// the bound RT scene's hit materials, with a miss returning the analytic
+    /// env along the reflected direction. Draw flag bit **4096**; requires a
+    /// bound `RtScene` with hit data (`GpuContext.set_rt_scene` of an
+    /// `rt_scene_hits` build) and a receiver depth pre-pass, otherwise the
+    /// draw fails `.BadInput`. Works on `Rgba16f` targets (typically half-res).
+    /// Combine with `GpuContext.rt_refl_begin`. The bound RT scene must be a
+    /// 512²-slice build (`rt_scene_hits_opts(..., RtMaterialOpts.hi_res())`).
+    /// Default `false` = exact v0.33 path (byte-identical).
+    pub rt_reflect: bool
+    /// Samples the context's bound reflection texture
+    /// (`GpuContext.set_rt_reflect`) by screen UV in the lit fragment and adds
+    /// `tex.rgb * tint * (0.04 + 0.96 * (1 - N·V)^5) * strength` (v0.34.0;
+    /// default `false`). Extra-flag bit **524288**; strength rides the bridge
+    /// lane (0 when unbound → inert). Opt-in RT glass receiver composite;
+    /// not combined with a bound planar plane gate or `bindless_textures`
+    /// (`.BadInput`). Default `false` = exact v0.33 output.
+    pub rt_sample: bool
+    /// Adds the AO record's `gba` GI radiance (or the context GI texture when
+    /// `GpuContext.set_gi` is bound) scaled by the target's `set_ao_texture`
+    /// `gi_k` to the ambient + hemisphere terms (v0.34.0; default `false`).
+    /// Extra-flag bit **1048576**; inert when `gi_k == 0` (byte-identical).
+    /// Requires `MeshOpts.ao = true` and a bound AO record (`set_ao_texture`
+    /// or `AoPass.compute_gb`); never scales direct sun, specular or emissive.
+    /// Not combined with a bound planar plane gate (`.BadInput`).
+    pub gi: bool
     /// v0.22.0: sample the albedo from the context's tier-2 argument-buffer
     /// **bindless table** (`GpuContext.bindless_init` / `bindless_set_texture`)
     /// at `bindless_slot` instead of the fixed albedo texture slot. Opt-in
@@ -689,6 +719,9 @@ pub fn MeshOpts.default() -> MeshOpts {
         pane_sheen_strength: 0.0,
         pane_sheen_power: 5.0,
         planar_reflect: false,
+        rt_reflect: false,
+        rt_sample: false,
+        gi: false,
         bindless_textures: false,
         bindless_slot: 0u64,
         decal_depth_equal: false,
@@ -1084,6 +1117,7 @@ pub fn RenderTarget.draw_mesh(
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
         + (if opts.bindless_textures { 1024u64 } else { 0u64 })
+        + (if opts.rt_reflect { 4096u64 } else { 0u64 })
         + (if opts.decal_depth_equal { 2048u64 } else { 0u64 })
         + (match opts.depth_func {
             .LessEqualWrite => 0u64
@@ -1186,6 +1220,7 @@ pub fn RenderTarget.draw_mesh_instanced(
         + (if opts.alpha_to_coverage { 64u64 } else { 0u64 })
         + (if opts.depth_write { 0u64 } else { 128u64 })
         + (if opts.bindless_textures { 1024u64 } else { 0u64 })
+        + (if opts.rt_reflect { 4096u64 } else { 0u64 })
         + (if opts.decal_depth_equal { 2048u64 } else { 0u64 })
         + (match opts.depth_func {
             .LessEqualWrite => 0u64

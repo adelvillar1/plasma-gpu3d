@@ -53,9 +53,10 @@ namespace gpu3d
 pub const CUSTOM_SHADER_MAX_UNIFORM_FLOATS: u64 = 128
 /// Capacity of the diagnostic message buffer (bytes) used for typed shader errors.
 pub const CUSTOM_SHADER_MESSAGE_BYTES: u64 = 2048
-/// Number of optional texture slots a custom shader can bind (v0.15.0):
-/// `texture(0)` and `texture(1)` of the fragment stage.
-pub const CUSTOM_SHADER_TEXTURE_SLOTS: u64 = 2
+/// Number of optional texture slots a custom shader can bind (v0.15.0; 2 slots;
+/// v0.34.0 raises to 4): `texture(0)`..`texture(3)` of the fragment stage with
+/// matching `sampler(0)`..`sampler(3)`.
+pub const CUSTOM_SHADER_TEXTURE_SLOTS: u64 = 4
 /// Sampler kind for a custom-shader texture slot (v0.15.0).
 @derive(Copy, Eq, Show)
 pub enum SamplerKind {

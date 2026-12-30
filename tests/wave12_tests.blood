@@ -393,7 +393,7 @@ test "wave12 pure: softness/look/env/ssr/custom shader defaults and blur referen
     assert SsrMode.Add is .Add && SsrMode.ReplaceEnv is .ReplaceEnv
 
     // CustomShader texture slots + sampler kinds.
-    assert CUSTOM_SHADER_TEXTURE_SLOTS == 2u64
+    assert CUSTOM_SHADER_TEXTURE_SLOTS == 4u64
     assert SamplerKind.Clamp is .Clamp && SamplerKind.Repeat is .Repeat && SamplerKind.Nearest is .Nearest
     assert EnvCaptureStatus.Pending is .Pending && EnvCaptureStatus.Complete is .Complete
 
@@ -1150,9 +1150,9 @@ test "wave12 custom shader: 2 texture slots, sampler kinds, appended float block
         rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt.draw_custom_fullscreen(sh, u_base.view_of())?
         rt.end_frame()?
-        // (validation) slot >= 2 -> BadInput; stale texture/handle -> BadHandle.
+        // (validation) slot >= 4 -> BadInput; stale texture/handle -> BadHandle.
         let bad_slot = try {
-            sh.set_texture(ctx, 2u64, .Some(tex0), .Clamp)?
+            sh.set_texture(ctx, 4u64, .Some(tex0), .Clamp)?
             0u64
         } catch {
             GpuError.BadInput { .. } => 1u64
