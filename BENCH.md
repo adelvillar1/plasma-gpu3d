@@ -1154,3 +1154,7 @@ No new bench scene: v0.34.0 adds opt-in items only and every default path is byt
 - `use_velocity` honoured (KI-111): velocity-path vs depth-path history max diff 0.114 linear, both-true == velocity-only byte-exact.
 - TAA on a single-sample combined G-buffer+velocity target: 6 jittered pan frames mean 191.3 DN, per-frame mean drift < 20 DN, cut reset output == fresh chain frame (max diff 0 DN).
 - Slice-source prep: PNG/raw/BC7 decode round trip max diff 1 DN (BC7), identical RT trace output for PNG/raw twins.
+
+## v0.35.0 — planar mirror clip / projection-row fix (no new bench rows)
+
+No new bench scene: v0.35.0 changes only the CPU-side mirror camera math (`oblique_clip` row scale and `plane_in_view` orientation in `src/camera.blood`); every default (`Camera.mirror = .None`) path and every pixel shader is unchanged, so v0.34.0 defaults stay byte-identical and all 225 prior tests and pinned hashes remain green. The caller-side mirror pass renders the same draws with the same textures (its cost is set by the app pass, not by the fixed math); the fixed row adds four `transform_homogeneous` + one division to `Camera.view_projection` per mirror camera. Correctness numbers live in `tests/wave35_tests.blood` and README v0.35.0.

@@ -1,0 +1,867 @@
+/// Wave 16 Wave-16 KL35 — gpu3d v0.35.0 planar mirror math fix:
+/// - `Camera.mirrored` / `plane_in_view` / `oblique_clip`: the reflected view
+///   clips the half-space below/behind the mirror plane (kept side = world eye
+///   side), `plane_in_view` puts the view-space eye on the clipped (negative)
+///   side, and the Metal oblique row is scaled by the max over the four far
+///   corners so `z_ndc ∈ [0, 1]` over the whole visible range.
+/// - Reflected projection identity, z range, clip both sides, cube render,
+///   winding/handedness and the `PlanarRefl` fragment gate with the fixed
+///   `vp_mirror` (`.None` additive path byte-identical).
+/// Defaults stay byte-identical to v0.34.0 (all 225 prior tests green).
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w35_absf(a: f32) -> f32 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w35_absd(a: f64) -> f64 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w35_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Emissive-only material so the pixel value is the colour.
+priv fn w35_emit(r: f32, g: f32, b: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [r, g, b]
+    o.cull_back = false
+    o
+}
+
+/// Glass material for the planar gate: env reflection on, diffuse/sun off.
+priv fn w35_glass(env_reflect: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [0.0, 0.0, 0.0]
+    o.roughness = 0.0
+    o.specular = 0.5
+    o.metallic = 0.0
+    o.env_reflect = env_reflect
+    o.planar_reflect = true
+    o.cull_back = false
+    o
+}
+
+/// Solid `w x h` RGBA8 texture (sRGB upload).
+priv fn w35_solid_tex(ctx: GpuContext, w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = w * h * 4u64
+    let bytes = Vec.with_capacity<u8>(n)
+    for _ in 0..(w * h) {
+        bytes.push(r)
+        bytes.push(g)
+        bytes.push(b)
+        bytes.push(a)
+    }
+    ctx.texture(bytes.view_of(), w, h, true)?
+}
+
+/// Vertical quad in the plane `z = z`, x in [x0, x1], y in [y0, y1], normal +Z.
+priv fn w35_quad_xy(ctx: GpuContext, x0: f32, x1: f32, y0: f32, y1: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(x0)
+    pos.push(y0)
+    pos.push(z)
+    pos.push(x1)
+    pos.push(y0)
+    pos.push(z)
+    pos.push(x1)
+    pos.push(y1)
+    pos.push(z)
+    pos.push(x0)
+    pos.push(y1)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Axis-aligned cube (6 faces, 24 verts, 36 indices) centred at `(cx, cy, cz)`.
+priv fn w35_cube(ctx: GpuContext, cx: f32, cy: f32, cz: f32, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(72u64)
+    let nrm = Vec.with_capacity<f32>(72u64)
+    let uv = Vec.with_capacity<f32>(48u64)
+    let idx = Vec.with_capacity<u32>(36u64)
+    let dirs: [[f32; 3]; 6] = [
+        [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0], [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]
+    ]
+    for fi in 0..6u64 {
+        let n = dirs[fi]
+        let tx: [f32; 3] = if n[1] != 0.0 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+        let ty: [f32; 3] = [
+            n[1] * tx[2] - n[2] * tx[1],
+            n[2] * tx[0] - n[0] * tx[2],
+            n[0] * tx[1] - n[1] * tx[0]
+        ]
+        // 4 corners of the face: (-tx -ty), (+tx -ty), (+tx +ty), (-tx +ty).
+        let signs_x: [f32; 4] = [-1.0, 1.0, 1.0, -1.0]
+        let signs_y: [f32; 4] = [-1.0, -1.0, 1.0, 1.0]
+        for k in 0..4u64 {
+            let sx = signs_x[k]
+            let sy = signs_y[k]
+            pos.push(cx + n[0] * half + tx[0] * half * sx + ty[0] * half * sy)
+            pos.push(cy + n[1] * half + tx[1] * half * sx + ty[1] * half * sy)
+            pos.push(cz + n[2] * half + tx[2] * half * sx + ty[2] * half * sy)
+            nrm.push(n[0])
+            nrm.push(n[1])
+            nrm.push(n[2])
+            uv.push(sx * 0.5 + 0.5)
+            uv.push(sy * 0.5 + 0.5)
+        }
+        let base = fi * 4u64
+        idx.push(base.to_u32())
+        idx.push((base + 1u64).to_u32())
+        idx.push((base + 2u64).to_u32())
+        idx.push(base.to_u32())
+        idx.push((base + 2u64).to_u32())
+        idx.push((base + 3u64).to_u32())
+    }
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+priv fn w35_rgba16f_target(ctx: GpuContext, w: u64, h: u64) -> RenderTarget needs { gpu3d.GpuMetal } fails { GpuError } {
+    ctx.target_opts(TargetOpts {
+        w: w,
+        h: h,
+        format: .Rgba16f,
+        samples: 1u64,
+        depth_readable: false,
+        depth_only: false,
+        velocity: false,
+        gbuffer: false
+    })?
+}
+
+/// Counts pixels of an Rgba16f readback whose red channel exceeds `thr`.
+priv fn w35_count_r(img: Vec<f32>, thr: f32) -> u64 {
+    let n = img.len() / 4u64
+    let mut_cnt = 0u64
+    for i in 0..n {
+        if img[i * 4u64] > thr {
+            mut_cnt += 1u64
+        }
+    }
+    mut_cnt
+}
+
+/// Mean linear luminance of an Rgba16f readback.
+priv fn w35_mean_luma(img: Vec<f32>) -> f64 {
+    let n = img.len() / 4u64
+    let mut_sum = 0.0f64
+    for i in 0..n {
+        let r = img[i * 4u64].to_f64()
+        let g = img[i * 4u64 + 1u64].to_f64()
+        let b = img[i * 4u64 + 2u64].to_f64()
+        mut_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    mut_sum / n.to_f64()
+}
+
+/// Determinant of the upper-left 3x3 of a column-major Mat4.
+priv fn w35_det3(m: geom.Mat4) -> f64 {
+    let a = m.m[0].to_f64()
+    let b = m.m[4].to_f64()
+    let c = m.m[8].to_f64()
+    let d = m.m[1].to_f64()
+    let e = m.m[5].to_f64()
+    let f = m.m[9].to_f64()
+    let g = m.m[2].to_f64()
+    let h = m.m[6].to_f64()
+    let i = m.m[10].to_f64()
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
+priv fn w35_cam(eye: geom.Vec3, target: geom.Vec3, fov: f32, near: f32, far: f32) -> Camera {
+    Camera.new(eye, target, geom.Vec3.new(0.0, 1.0, 0.0), fov, near, far)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Reflected projection identity (pure)
+// ---------------------------------------------------------------------------------------------
+
+test "wave35 mirror math: reflected projection equals the mirror image of the normal projection (<= 1 px at 640x480)" {
+    provide { std.sys.Host } {
+        let plane: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+        let o = Orbit.new(0.6108652f32, 0.5235988f32, 40.0f32, geom.Vec3.new(0.0, 0.0, 0.0))
+        let cam = orbit_camera(o, 1.2217305f32, 0.1f32, 1000.0f32)
+        let mcam = Camera.mirrored(cam, plane)
+        let aspect = 640.0f32 / 480.0f32
+        let vp_m = Camera.view_projection(mcam, aspect)
+        let mut_n = 0u64
+        let mut_err = 0.0f64
+        let mut_zlo = 2.0f64
+        let mut_zhi = -1.0f64
+        let heights: [f32; 10] = [5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]
+        let xs: [f32; 5] = [-12.0, -6.0, 0.0, 6.0, 12.0]
+        let zs: [f32; 3] = [-12.0, -6.0, 0.0]
+        for hi in 0..10u64 {
+            for xi in 0..5u64 {
+                for zi in 0..3u64 {
+                    let y = heights[hi]
+                    let x = xs[xi]
+                    let z = zs[zi]
+                    let p = geom.Vec3.new(x.to_f64(), y.to_f64(), z.to_f64())
+                    // Mirror pass: point above the plane seen by the mirrored camera.
+                    let a = Camera.project(mcam, aspect, 640.0, 480.0, p)
+                    // Normal camera: the mirror image (reflection about y = 0).
+                    let q = geom.Vec3.new(x.to_f64(), -y.to_f64(), z.to_f64())
+                    let b = Camera.project(cam, aspect, 640.0, 480.0, q)
+                    match (a, b) {
+                        (.Some(ua), .Some(ub)) => {
+                            let inside = ua.0 >= 0.0 && ua.0 < 640.0 && ua.1 >= 0.0 && ua.1 < 480.0
+                                && ub.0 >= 0.0 && ub.0 < 640.0 && ub.1 >= 0.0 && ub.1 < 480.0
+                            if inside {
+                                let dx = w35_absd(ua.0.to_f64() - ub.0.to_f64())
+                                let dy = w35_absd(ua.1.to_f64() - ub.1.to_f64())
+                                let e = if dx > dy { dx } else { dy }
+                                if e > mut_err {
+                                    mut_err = e
+                                }
+                                mut_n += 1u64
+                                let clip = geom.Mat4.transform_homogeneous(vp_m, [x, y, z, 1.0])
+                                let ndc = clip[2].to_f64() / clip[3].to_f64()
+                                if ndc < mut_zlo {
+                                    mut_zlo = ndc
+                                }
+                                if ndc > mut_zhi {
+                                    mut_zhi = ndc
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // At least 50 of the 150 grid points land inside the 640x480 view.
+        assert mut_n >= 50u64
+        // Error <= 1 px (mathematically exact up to f32 rounding).
+        assert mut_err <= 1.0f64
+        // All visible mirror-pass points stay inside the clip range.
+        assert mut_zlo >= -0.001f64 && mut_zhi <= 1.001f64
+        // Second camera / tilted (vertical) plane: mirror plane z = 0, points z > 0.
+        let cam2 = w35_cam(
+            geom.Vec3.new(7.0, 4.0, 16.0),
+            geom.Vec3.new(0.0, 2.0, 0.0),
+            1.0f32,
+            0.1f32,
+            1000.0f32
+        )
+        let pl2: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
+        let mcam2 = Camera.mirrored(cam2, pl2)
+        let a2 = 640.0f32 / 480.0f32
+        let mut_err2 = 0.0f64
+        let pts2: [[f32; 3]; 6] = [[2.0, 3.0, 6.0], [-4.0, 8.0, 12.0], [6.0, 15.0, 25.0], [0.0, 1.0, 2.0], [-8.0, 5.0, 4.0], [3.0, 20.0, 40.0]]
+        let mut_ok2 = 0u64
+        for i in 0..6u64 {
+            let p = pts2[i]
+            let q = geom.Vec3.new(p[0].to_f64(), p[1].to_f64(), -p[2].to_f64())
+            let a = Camera.project(mcam2, a2, 640.0, 480.0, geom.Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+            let b = Camera.project(cam2, a2, 640.0, 480.0, q)
+            match (a, b) {
+                (.Some(ua), .Some(ub)) => {
+                    let dx = w35_absd(ua.0.to_f64() - ub.0.to_f64())
+                    let dy = w35_absd(ua.1.to_f64() - ub.1.to_f64())
+                    let e = if dx > dy { dx } else { dy }
+                    if e > mut_err2 {
+                        mut_err2 = e
+                    }
+                    mut_ok2 += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert mut_ok2 == 6u64
+        assert mut_err2 <= 1.0f64
+        w35_out("w35 reflected_proj n=${mut_n} max_err_px=${mut_err} ndc=[${mut_zlo},${mut_zhi}] tilted_err_px=${mut_err2}\n")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. z_ndc range over eye-to-plane 0.5..50 m and far 1000 m (pure)
+// ---------------------------------------------------------------------------------------------
+
+test "wave35 mirror clip: z_ndc in [0,1] for eye-to-plane 0.5..50 m and far 1000 m" {
+    provide { std.sys.Host } {
+        let plane: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+        let ds: [f32; 7] = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0]
+        let mut_total = 0u64
+        let mut_bad = 0u64
+        let mut_lo = 2.0f64
+        let mut_hi = -1.0f64
+        for di in 0..7u64 {
+            let d = ds[di]
+            // Eye exactly d metres above the plane y = 0, yawed toward the origin.
+            let yaw = 0.5235988f64 // 30 deg
+            let eye = geom.Vec3.new(
+                (0.7f64 * std.f64.sin(yaw) * d.to_f64()),
+                d.to_f64(),
+                (0.7f64 * std.f64.cos(yaw) * d.to_f64())
+            )
+            let cam = w35_cam(eye, geom.Vec3.new(0.0, 0.0, 0.0), 0.9599311f32, 0.05f32, 1000.0f32)
+            let mcam = Camera.mirrored(cam, plane)
+            let aspect = 640.0f32 / 480.0f32
+            let pm = Camera.projection(mcam, aspect)
+            let v = Camera.view(mcam)
+            let pv = plane_in_view(v, plane)
+            assert pv[3] <= 0.0
+            let tan_y = std.f64.tan(cam.fov_y_rad.to_f64() * 0.5).to_f32()
+            let tan_x = tan_y * aspect
+            let grid: [f32; 5] = [-0.8, -0.4, 0.0, 0.4, 0.8]
+            let fracs: [f64; 7] = [0.002, 0.02, 0.1, 0.3, 0.6, 0.9, 0.999]
+            let mut_dcount = 0u64
+            let mut_db = 0u64
+            for gi in 0..5u64 {
+                for gj in 0..5u64 {
+                    let nx = grid[gi]
+                    let ny = grid[gj]
+                    // View-space ray direction (camera at the view origin).
+                    let dx = nx * tan_x
+                    let dy = ny * tan_y
+                    let a = pv[0] * dx + pv[1] * dy + pv[2] * (-1.0)
+                    if a > 1.0e-6 {
+                        let t_hit = (-pv[3] / a).to_f64()
+                        if t_hit > 0.0 && t_hit < 999.5 {
+                            for fi in 0..7u64 {
+                                let t = t_hit + (999.0 - t_hit) * fracs[fi]
+                                let vh: [f32; 4] = [
+                                    (t * (nx * tan_x).to_f64()).to_f32(),
+                                    (t * (ny * tan_y).to_f64()).to_f32(),
+                                    (-t).to_f32(),
+                                    1.0
+                                ]
+                                let clip = geom.Mat4.transform_homogeneous(pm, vh)
+                                if clip[3] > 0.0 {
+                                    let ndc = clip[2].to_f64() / clip[3].to_f64()
+                                    mut_dcount += 1u64
+                                    mut_total += 1u64
+                                    if ndc < mut_lo {
+                                        mut_lo = ndc
+                                    }
+                                    if ndc > mut_hi {
+                                        mut_hi = ndc
+                                    }
+                                    if ndc < -0.001f64 || ndc > 1.001f64 {
+                                        mut_db += 1u64
+                                        mut_bad += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert mut_dcount > 0u64
+            assert mut_db == 0u64
+        }
+        assert mut_bad == 0u64
+        assert mut_lo < 0.05f64
+        assert mut_hi > 0.9f64
+        assert mut_hi <= 1.001f64
+        // Pure oblique_clip axis-aligned sweep: plane z = -D in view space,
+        // far 1000; z_ndc 0 on the plane and <= 1 up to the far plane.
+        let mut_pbad = 0u64
+        let mut_pfar = 0.0f64
+        let mut_old_far = 0.0f64
+        let depths: [f32; 7] = [0.0, 0.5, 1.0, 5.0, 20.0, 50.0, 100.0]
+        for di in 0..7u64 {
+            let d = depths[di]
+            let proj = geom.Mat4.perspective(0.9f32, 1.0f32, 0.05f32, 1000.0f32)
+            let pl: [f32; 4] = [0.0, 0.0, -1.0, -d]
+            let m = oblique_clip(proj, pl)
+            let ts: [f32; 6] = [d, d * 1.01 + 0.001, 100.0, 300.0, 700.0, 1000.0]
+            for ti in 0..6u64 {
+                let t = ts[ti]
+                if t < d {
+                    continue
+                }
+                let clip = geom.Mat4.transform_homogeneous(m, [0.0, 0.0, -t, 1.0])
+                let ndc = clip[2].to_f64() / clip[3].to_f64()
+                if ndc < -0.001f64 || ndc > 1.001f64 {
+                    mut_pbad += 1u64
+                }
+                if ti == 0u64 || ti == 5u64 {
+                    if ti == 5u64 && ndc > mut_pfar {
+                        mut_pfar = ndc
+                    }
+                }
+            }
+            // Old Lengyel form (row2 = plane * 2 / dot) at far: > 1 (factor 2).
+            let inv = geom.Mat4.inverse(proj)
+            let q: [f32; 4] = match inv {
+                .Some(mi) => geom.Mat4.transform_homogeneous(mi, [1.0, 1.0, 1.0, 1.0])
+                .None => [0.0, 0.0, 0.0, 0.0]
+            }
+            let dot = pl[0] * q[0] + pl[1] * q[1] + pl[2] * q[2] + pl[3] * q[3]
+            let old_ndc = 2.0f32 * (pl[2] * (-1000.0f32) + pl[3]) / (dot * 1000.0f32)
+            let o = w35_absd(old_ndc.to_f64())
+            if o > mut_old_far {
+                mut_old_far = o
+            }
+        }
+        assert mut_pbad == 0u64
+        assert mut_pfar > 0.98f64 && mut_pfar <= 1.001f64
+        // Old form is ~2x over the range on axis-aligned planes (far ndc ≈ 2).
+        assert mut_old_far > 1.8f64
+        w35_out("w35 ndc_range samples=${mut_total} bad=${mut_bad} range=[${mut_lo},${mut_hi}] oblique_far=${mut_pfar} old_far=${mut_old_far}\n")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Clip both sides: above-plane quad renders, below-plane quad clipped (GPU)
+// ---------------------------------------------------------------------------------------------
+
+test "wave35 mirror clip: above-plane quad renders, below-plane quad is clipped in the mirror pass" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 128u64
+        let h = 96u64
+        let plane: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+        let cam = w35_cam(
+            geom.Vec3.new(2.0, 6.0, 11.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            1.0f32,
+            0.1f32,
+            1000.0f32
+        )
+        let mcam = Camera.mirrored(cam, plane)
+        let above = w35_quad_xy(ctx, -1.0, 1.0, 1.5, 3.5, -3.0)?
+        let below = w35_quad_xy(ctx, -1.0, 1.0, -3.5, -1.5, -3.0)?
+        let red = w35_emit(1.0, 0.0, 0.0)
+        let rt = w35_rgba16f_target(ctx, w, h)?
+        // Above only.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(above, mcam, red)?
+        rt.end_frame()?
+        let img_a = rt.readback_rgba16f()?
+        let n_a = w35_count_r(img_a, 0.5f32)
+        // Below only: mapped behind the mirror -> clipped (z_ndc < 0).
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(below, mcam, red)?
+        rt.end_frame()?
+        let img_b = rt.readback_rgba16f()?
+        let n_b = w35_count_r(img_b, 0.5f32)
+        // Both: the below quad adds nothing.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(above, mcam, red)?
+        rt.draw_mesh(below, mcam, red)?
+        rt.end_frame()?
+        let img_c = rt.readback_rgba16f()?
+        let n_c = w35_count_r(img_c, 0.5f32)
+        assert n_a > 20u64
+        assert n_b == 0u64
+        assert n_c == n_a
+        w35_out("w35 clip above_px=${n_a} below_px=${n_b} both_px=${n_c}\n")
+        rt.release()?
+        above.release(ctx)?
+        below.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Render: reflected cube appears at expected pixel, below-plane cube absent,
+//    mirror target non-empty (mean luminance well above clear)
+// ---------------------------------------------------------------------------------------------
+
+test "wave35 mirror render: reflected cube at expected pixel, below cube absent, mirror target non-empty" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 96u64
+        let h = 72u64
+        let plane: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+        let cam = w35_cam(
+            geom.Vec3.new(1.5, 5.0, 8.0),
+            geom.Vec3.new(0.0, 1.8, 0.0),
+            1.0f32,
+            0.1f32,
+            1000.0f32
+        )
+        let mcam = Camera.mirrored(cam, plane)
+        let aspect = w.to_f32() / h.to_f32()
+        let half = 2.4f32
+        let above = w35_cube(ctx, 0.0, 2.7, -4.0, half)?
+        let below = w35_cube(ctx, 0.0, -2.7, -4.0, half)?
+        let mat = w35_emit(1.0, 0.2, 0.1)
+        let clear: [f32; 4] = [0.02, 0.02, 0.03, 1.0]
+        let clear_luma = 0.2126 * 0.02 + 0.7152 * 0.02 + 0.0722 * 0.03
+        let rt = w35_rgba16f_target(ctx, w, h)?
+        // Expected pixel of the cube centre via the mirror camera projection and
+        // the normal camera on the reflected centre.
+        let centre = geom.Vec3.new(0.0, 3.0, -4.0)
+        let uv_m = Camera.project(mcam, aspect, w.to_f32(), h.to_f32(), centre)
+        let uv_p = Camera.project(cam, aspect, w.to_f32(), h.to_f32(), geom.Vec3.new(0.0, -3.0, -4.0))
+        let mut_px = 0u64
+        let mut_py = 0u64
+        let mut_uv_err = 99.0f64
+        match (uv_m, uv_p) {
+            (.Some(a), .Some(b)) => {
+                mut_px = a.0.to_u64()
+                mut_py = a.1.to_u64()
+                let dx = w35_absd(a.0.to_f64() - b.0.to_f64())
+                let dy = w35_absd(a.1.to_f64() - b.1.to_f64())
+                mut_uv_err = if dx > dy { dx } else { dy }
+            }
+            _ => { assert false }
+        }
+        assert mut_uv_err <= 1.0f64
+        assert mut_px > 2u64 && mut_px < w - 2u64 && mut_py > 2u64 && mut_py < h - 2u64
+        // Above cube only -> mirror target non-empty, mean luma well above clear.
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(above, mcam, mat)?
+        rt.end_frame()?
+        let img_a = rt.readback_rgba16f()?
+        let n_a = w35_count_r(img_a, 0.3f32)
+        let mean_a = w35_mean_luma(img_a)
+        let at = (mut_py * w + mut_px) * 4u64
+        let probe_r = img_a[at]
+        let probe_g = img_a[at + 1u64]
+        let probe_b = img_a[at + 2u64]
+        assert n_a > 100u64
+        assert mean_a > clear_luma * 2.5
+        assert probe_r > 0.5f32 && probe_g < 0.5f32 && probe_b < 0.4f32
+        // Below cube only -> clipped entirely; mirror target stays clear.
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(below, mcam, mat)?
+        rt.end_frame()?
+        let img_b = rt.readback_rgba16f()?
+        let n_b = w35_count_r(img_b, 0.3f32)
+        let mean_b = w35_mean_luma(img_b)
+        let probe_rb = img_b[at]
+        assert n_b == 0u64
+        assert w35_absd(mean_b - clear_luma) < 0.001f64
+        assert probe_rb < 0.05f32
+        // Both -> unchanged from the above-only render.
+        rt.begin_frame(clear, 1.0)?
+        rt.draw_mesh(above, mcam, mat)?
+        rt.draw_mesh(below, mcam, mat)?
+        rt.end_frame()?
+        let img_c = rt.readback_rgba16f()?
+        let n_c = w35_count_r(img_c, 0.3f32)
+        assert n_c == n_a
+        w35_out("w35 mirror_render mean_luma=${mean_a} clear_luma=${clear_luma} bright_px=${n_a} probe=(${mut_px},${mut_py}) rgb=${probe_r},${probe_g},${probe_b} uv_err=${mut_uv_err} below_px=${n_b} below_mean=${mean_b}\n")
+        rt.release()?
+        above.release(ctx)?
+        below.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Reflected camera orientation: det -1, plane_in_view side, winding kept
+// ---------------------------------------------------------------------------------------------
+
+test "wave35 mirror camera: mirrored view det -1, plane_in_view keeps eye-side world positive, away half-space kept" {
+    provide { std.sys.Host } {
+        let o = Orbit.new(0.6981317f32, 0.34906585f32, 25.0f32, geom.Vec3.new(0.0, 0.0, 0.0))
+        let cam = orbit_camera(o, 0.9f32, 0.1f32, 1000.0f32)
+        // Ordinary view is right-handed (+1); mirror view has det -1.
+        let det0 = w35_det3(Camera.view(cam))
+        assert w35_absd(det0 - 1.0) < 1.0e-3
+        // Tilted plane (general orientation): normal unit, d from a point on it.
+        let nl = std.f32.sqrt(0.3f32 * 0.3f32 + 0.9f32 * 0.9f32 + 0.3f32 * 0.3f32)
+        let nx = 0.3f32 / nl
+        let ny = 0.9f32 / nl
+        let nz = 0.3f32 / nl
+        let qx = 1.0f32
+        let qy = 2.0f32
+        let qz = -3.0f32
+        let d = -(nx * qx + ny * qy + nz * qz)
+        let plane: [f32; 4] = [nx, ny, nz, d]
+        let mcam = Camera.mirrored(cam, plane)
+        let v = Camera.view(mcam)
+        let det1 = w35_det3(v)
+        assert w35_absd(det1 + 1.0) < 1.0e-3
+        let pv = plane_in_view(v, plane)
+        // Kept side positive, view-space eye (origin) on the clipped side.
+        assert pv[3] < -1.0e-3f32
+        let eye = cam.eye
+        let s_eye = nx * eye.x.to_f32() + ny * eye.y.to_f32() + nz * eye.z.to_f32() + d
+        let sign_eye = if s_eye > 0.0 { 1.0f32 } else { -1.0f32 }
+        let mut_same_ok = 0u64
+        let mut_opp_ok = 0u64
+        let ks: [f32; 4] = [0.5, 2.0, 5.0, 12.0]
+        let s_abs = w35_absf(s_eye)
+        for i in 0..4u64 {
+            let k = ks[i]
+            // Same side as the eye (above the mirror plane): further away.
+            let pa = geom.Vec3.new(
+                eye.x + (nx * k * sign_eye).to_f64(),
+                eye.y + (ny * k * sign_eye).to_f64(),
+                eye.z + (nz * k * sign_eye).to_f64()
+            )
+            // Opposite side (below / behind the mirror): past the plane.
+            let back = s_abs + k
+            let pb = geom.Vec3.new(
+                eye.x - (nx * back * sign_eye).to_f64(),
+                eye.y - (ny * back * sign_eye).to_f64(),
+                eye.z - (nz * back * sign_eye).to_f64()
+            )
+            let va = geom.Mat4.transform_homogeneous(v, [pa.x.to_f32(), pa.y.to_f32(), pa.z.to_f32(), 1.0])
+            let vb = geom.Mat4.transform_homogeneous(v, [pb.x.to_f32(), pb.y.to_f32(), pb.z.to_f32(), 1.0])
+            let fa = pv[0] * va[0] + pv[1] * va[1] + pv[2] * va[2] + pv[3] * va[3]
+            let fb = pv[0] * vb[0] + pv[1] * vb[1] + pv[2] * vb[2] + pv[3] * vb[3]
+            if fa > 0.0 {
+                mut_same_ok += 1u64
+            }
+            if fb < 0.0 {
+                mut_opp_ok += 1u64
+            }
+        }
+        assert mut_same_ok == 4u64
+        assert mut_opp_ok == 4u64
+        // oblique_clip keeps the away side: front plane z = -5 in view space.
+        let proj = geom.Mat4.perspective(0.9f32, 1.0f32, 0.1f32, 1000.0f32)
+        let m = oblique_clip(proj, [0.0, 0.0, -1.0, -5.0])
+        let away = geom.Mat4.transform_homogeneous(m, [0.0, 0.0, -6.0, 1.0])
+        let between = geom.Mat4.transform_homogeneous(m, [0.0, 0.0, -4.0, 1.0])
+        let onp = geom.Mat4.transform_homogeneous(m, [0.0, 0.0, -5.0, 1.0])
+        let ndc_away = away[2] / away[3]
+        let ndc_between = between[2] / between[3]
+        assert ndc_away > 0.0f32 && ndc_away <= 1.0f32
+        assert ndc_between < 0.0f32
+        assert w35_absf(onp[2]) < 1.0e-3f32
+        // Default camera (mirror .None): view/projection are the ordinary matrices.
+        let vp_plain = geom.Mat4.mul(geom.Mat4.look_at(cam.eye, cam.target, cam.up), geom.Mat4.perspective(cam.fov_y_rad, 1.0f32, cam.near, cam.far))
+        let _ = vp_plain
+        let p_plain = Camera.projection(cam, 1.0f32)
+        let p_expect = geom.Mat4.perspective(cam.fov_y_rad, 1.0f32, cam.near, cam.far)
+        let mut_pdiff = 0.0f32
+        for i in 0..16u64 {
+            let dd = w35_absf(p_plain.m[i] - p_expect.m[i])
+            if dd > mut_pdiff {
+                mut_pdiff = dd
+            }
+        }
+        assert mut_pdiff == 0.0f32
+        w35_out("w35 mirror_camera det_plain=${det0} det_mirror=${det1} pv_eye=${pv[3]} same_ok=${mut_same_ok} opp_ok=${mut_opp_ok} ndc_away=${ndc_away} ndc_between=${ndc_between}\n")
+    }
+}
+
+test "wave35 mirror winding: reflect pass flips the reflected camera's winding (culled without, drawn with)" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let plane: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+        let cam = w35_cam(
+            geom.Vec3.new(2.0, 6.0, 11.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            1.0f32,
+            0.1f32,
+            1000.0f32
+        )
+        let mcam = Camera.mirrored(cam, plane)
+        // Triangle above the plane, CCW seen from the camera (+Z side).
+        let pos = Vec.with_capacity<f32>(9u64)
+        pos.push(-1.0)
+        pos.push(1.5)
+        pos.push(-3.0)
+        pos.push(1.0)
+        pos.push(1.5)
+        pos.push(-3.0)
+        pos.push(0.0)
+        pos.push(3.5)
+        pos.push(-3.0)
+        let nrm = Vec.with_capacity<f32>(9u64)
+        for _ in 0..3u64 {
+            nrm.push(0.0)
+            nrm.push(0.0)
+            nrm.push(1.0)
+        }
+        let uv = Vec.with_capacity<f32>(6u64)
+        uv.push(0.0)
+        uv.push(0.0)
+        uv.push(1.0)
+        uv.push(0.0)
+        uv.push(0.5)
+        uv.push(1.0)
+        let idx = Vec.with_capacity<u32>(3u64)
+        idx.push(0u32)
+        idx.push(1u32)
+        idx.push(2u32)
+        let tri = ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+        let o = w35_emit(1.0, 0.0, 0.0)
+        o.cull_back = true
+        let rt = w35_rgba16f_target(ctx, w, h)?
+        // Control: ordinary camera, no flip -> front-facing, drawn.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(tri, cam, o)?
+        rt.end_frame()?
+        let img_ctrl = rt.readback_rgba16f()?
+        let n_ctrl = w35_count_r(img_ctrl, 0.5f32)
+        // Mirror camera without the flip -> winding reversed, culled.
+        assert !ctx.reflect_pass_on()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(tri, mcam, o)?
+        rt.end_frame()?
+        let img_no = rt.readback_rgba16f()?
+        let n_no = w35_count_r(img_no, 0.5f32)
+        // Mirror camera with set_reflect_pass(true) -> drawn.
+        ctx.set_reflect_pass(true)?
+        assert ctx.reflect_pass_on()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(tri, mcam, o)?
+        rt.end_frame()?
+        let img_yes = rt.readback_rgba16f()?
+        let n_yes = w35_count_r(img_yes, 0.5f32)
+        ctx.set_reflect_pass(false)?
+        assert !ctx.reflect_pass_on()
+        assert n_ctrl > 10u64
+        assert n_no == 0u64
+        assert n_yes == n_ctrl || n_yes > 10u64
+        w35_out("w35 mirror_winding ctrl_px=${n_ctrl} mirror_nofilp_px=${n_no} mirror_flip_px=${n_yes}\n")
+        rt.release()?
+        tri.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. PlanarRefl fragment gate with the fixed vp_mirror + real mirror target
+// ---------------------------------------------------------------------------------------------
+
+test "wave35 planar gate: fixed mirror vp_mirror keeps the env replacement gate; real mirror target sampled" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let aspect = w.to_f32() / h.to_f32()
+        let cam = Camera.new(
+            geom.Vec3.new(0.0, 0.0, 4.0),
+            geom.Vec3.new(0.0, 0.0, 0.0),
+            geom.Vec3.new(0.0, 1.0, 0.0),
+            0.9f32,
+            0.1f32,
+            200.0f32
+        )
+        let plane: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
+        let mcam = Camera.mirrored(cam, plane)
+        let vp = Camera.view_projection(cam, aspect)
+        let vp_m = Camera.view_projection(mcam, aspect)
+        // The corrected vp_mirror differs from the main camera's VP.
+        let mut_vpd = 0.0f32
+        for i in 0..16u64 {
+            let dd = w35_absf(vp_m.m[i] - vp.m[i])
+            if dd > mut_vpd {
+                mut_vpd = dd
+            }
+        }
+        assert mut_vpd > 0.1f32
+        ctx.set_env([0.0, 0.0, 0.8], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?
+        let mirror = w35_solid_tex(ctx, 8u64, 8u64, 255u8, 0u8, 0u8, 255u8)?
+        let glass = w35_glass(1.0)
+        let coplanar = w35_quad_xy(ctx, -1.0, 1.0, -1.0, 1.0, 0.0)?
+        let off_plane = w35_quad_xy(ctx, -1.0, 1.0, -1.0, 1.0, 0.3)?
+        let rt = w35_rgba16f_target(ctx, w, h)?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        // No planar binding: pure env (near black at this view).
+        ctx.clear_planar()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(coplanar, cam, glass)?
+        rt.end_frame()?
+        let env_only = rt.readback_rgba16f()?
+        assert env_only[px] < 0.01f32
+        // plane = .None: v0.32 additive hook with the fixed vp_mirror (unchanged).
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp_m, tex: mirror, strength: 1.0, plane: .None, epsilon_m: 0.0 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(coplanar, cam, glass)?
+        rt.end_frame()?
+        let additive = rt.readback_rgba16f()?
+        assert additive[px] > 0.02f32
+        // plane = .Some: coplanar fragment replaces the env term with the mirror.
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp_m, tex: mirror, strength: 1.0, plane: .Some(plane), epsilon_m: 0.1 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(coplanar, cam, glass)?
+        rt.end_frame()?
+        let gated = rt.readback_rgba16f()?
+        assert gated[px] > 0.015f32
+        assert gated[px] < additive[px] - 0.005f32
+        assert gated[px + 1u64] < 0.01f32
+        // 0.3 m off-plane parallel fragment keeps env (epsilon 0.1); eps 0.5 admits.
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(off_plane, cam, glass)?
+        rt.end_frame()?
+        let off = rt.readback_rgba16f()?
+        assert off[px] < 0.01f32
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp_m, tex: mirror, strength: 1.0, plane: .Some(plane), epsilon_m: 0.5 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(off_plane, cam, glass)?
+        rt.end_frame()?
+        let off_eps = rt.readback_rgba16f()?
+        assert off_eps[px] > 0.015f32
+        // Real mirror target: a yellow quad between the camera and the glass
+        // reflects to the centre pixel of the mirror pass; the gated coplanar
+        // glass receiver samples it (yellow replaces the blue env).
+        let mt = w35_rgba16f_target(ctx, w, h)?
+        let src = w35_quad_xy(ctx, -0.5, 0.5, -0.5, 0.5, 2.0)?
+        let yellow = w35_emit(1.0, 1.0, 0.0)
+        mt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        mt.draw_mesh(src, mcam, yellow)?
+        mt.end_frame()?
+        let mimg = mt.readback_rgba16f()?
+        let mut_mbright = 0u64
+        for i in 0..(w * h) {
+            if mimg[i * 4u64] > 0.5f32 && mimg[i * 4u64 + 1u64] > 0.5f32 {
+                mut_mbright += 1u64
+            }
+        }
+        assert mut_mbright > 50u64
+        let mtex = mt.color_texture()?
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp_m, tex: mtex, strength: 1.0, plane: .Some(plane), epsilon_m: 0.1 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(coplanar, cam, glass)?
+        rt.end_frame()?
+        let real = rt.readback_rgba16f()?
+        let rr = real[px]
+        let rg = real[px + 1u64]
+        let rb = real[px + 2u64]
+        let er = env_only[px]
+        let eb = env_only[px + 2u64]
+        assert rr > 0.012f32 && rg > 0.012f32
+        assert rr > er + 0.01f32
+        assert rg > 0.012f32
+        // Mirror yellow has no blue; env blue is replaced.
+        assert rb < eb + 0.005f32
+        w35_out("w35 planar_gate env=${env_only[px]} additive=${additive[px]} gated=${gated[px]} off=${off[px]} off_eps=${off_eps[px]} vp_diff=${mut_vpd} mirror_bright=${mut_mbright} real_rgb=${rr},${rg},${rb} env_b=${eb}\n")
+        ctx.clear_planar()
+        ctx.set_env([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])?
+        mirror.release(ctx)?
+        coplanar.release(ctx)?
+        off_plane.release(ctx)?
+        src.release(ctx)?
+        mt.release()?
+        rt.release()?
+        ctx.drop()
+    }
+}

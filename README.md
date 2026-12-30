@@ -54,10 +54,16 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.34.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.35.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.35.0 fixes the **planar mirror math** (every default path untouched → byte-identical to v0.34.0; all 225 prior tests and pinned hashes green; 232 tests):
+- **Correct oblique near-plane row (`oblique_clip`).** The Metal clip row is now `plane · (1 / M)` where `M` is the largest `(plane·v) / w` over the four far-plane clip corners `(±1, ±1, 1, 1)` (view-space points `inverse(proj) · corner`, `w = row3·v`), with the plane first oriented so its kept half-space is the side **away from the view-space eye** (`plane[3] > 0` is negated; `plane·v > 0` kept, origin `<= 0`). `z_ndc = (plane·v) / (M · w)` is `0` on the clip plane, `1` at the farthest far-plane corner, and in `[0, 1]` over the whole visible frustum for any eye-to-plane distance (0.5–50 m tested) and far (1000 m tested), monotone along each view ray. The v0.33.0 Lengyel form `row2 = plane · 2 / dot(plane, q)` sampled a single far corner `q = inverse(proj) · (sign(a), sign(b), 1, 1)`: on an oblique plane that corner is not the extreme, so `dot(plane, q)` could be small (huge `z_ndc`, so everything beyond ~2× the eye-to-plane distance was clipped) or of the wrong sign (wrong half-space kept); both broke the planar mirror pass.
+- **`plane_in_view` sign fixed.** The view-space plane is oriented with the **kept half-space positive**: the view-space eye (origin) is on the clipped side `c[3] <= 0`, world geometry on the main camera's side of the mirror (the reflected world) evaluates `> 0`, and geometry below/behind the mirror evaluates `< 0`. v0.33.0 flipped the sign the other way (view-space eye positive).
+- **`Camera.mirrored` / `Camera.mirror_matrix` keep their shape:** `view = look_at · mirror_matrix(plane)` (det −1, screen-aligned reflected image), `projection = oblique_clip(perspective, plane_in_view(view, plane))`, and `set_reflect_pass(true)` still flips front-face winding for the mirrored pass. With the fixed row and sign the mirror camera renders the reflected world: a world point `p` on the eye side projects to exactly the plain-camera pixel of its reflection `M·p` (0 px error at 640×480), geometry below/behind the mirror is clipped, and the `PlanarRefl { plane: .Some, epsilon_m }` fragment gate works unchanged with `vp_mirror = Camera.view_projection(Camera.mirrored(cam, plane), aspect)` (`.None` additive path byte-identical).
+- Verification (`tests/wave35_tests.blood`, 7): reflected-projection identity over 146 visible points (max err 0.0 px; tilted plane 6/6 points, 0.0 px); `z_ndc` range sweep over eye-to-plane 0.5/1/2/5/10/20/50 m × far 1000 (1,225 samples, bad 0, range [0.0113, 0.9466]; pure oblique far 1.000 vs old Lengyel 2.000); clip quad counts above 92 / below 0 / both 92 px; reflected cube at the expected pixel (probe (51,50) rgb 1.0/0.20/0.10, uv err 0.0 px, mirror target mean luma 0.0619 vs clear 0.0207 = 2.98×, bright px 831, below cube 0 px, mean 0.0207); handedness det +1 / −1, `plane_in_view` eye −16.5 with 4/4 same-side positive and 4/4 opposite-side negative, `reflect_pass` mirror winding 0 → 12 px (control 18 px); planar gate env 0 / additive 0.03998 / gated 0.01999 / off-plane 0 / ε 0.5 0.01999 with the fixed `vp_mirror`, and a real mirror target sampling yellow at the gated receiver pixel (0.01999, 0.01999, 0.0) vs env blue 0.0079. Limits/KI: KI-119 (mirror clip / row fixed). No new bench row (default path and pixel shaders untouched; pure CPU camera math only — the caller's mirror pass becomes valid, its cost is unchanged).
 
 v0.34.0 adds the **Wave 16 Phase L34 renderer-v2 data contracts** (every default path untouched → byte-identical to v0.33.0; all 214 prior tests and pinned hashes green — the two `wave12` slot-count expectations were updated 2 → 4 for the mandated `CUSTOM_SHADER_TEXTURE_SLOTS = 4`; 225 tests):
 - **Deferred ambient `AoPass.compute_gb(pass, rt, cam, ao, gb: GbAoOpts)`** (`src/ao.blood`, separate lazy MSL module `kG3DGbAoSource`): half-res G-buffer AO from `rt.gb_normal()` + depth with an internal half-res history target and a full-res `Rgba16f` record (`r` = AO factor, `gba` = GI radiance) bound like `AoPass.compute` (`MeshOpts.ao` scales ambient + hemisphere only). **Tangent-plane occluder rule baked in**: a tap only counts when the depth surface `Q` satisfies `dot(Q - P, N) > AO_GB_TANGENT_BIAS_M = 0.02 m` and `|Q - P| < radius - bias_m` (the naive sphere rule darkened 26.5 % of res_street in the 0X1 spike; 12.5 → 2.1 DN). `GbAoOpts { ssgi, gi_intensity, radius_m, history }` (defaults `false, 0.22, 2.0, false`; `radius_m ∈ (0, 16]`). **Facade/glazing strength guard**: applied AO strength is `clamp(ao.strength · min(1, 2.0 / radius_m), 0, 1)` (`ao_gb_effective_strength` pure). `history = true` reprojects the half-res history through `rt`'s velocity attachment (`uv_prev = uv - velocity`, 3×3 clamp, current weight 0.30); `AoPass.reset_gb` clears it on cuts. Fails `.UnsupportedFormat` for non-G-buffer / non-`depth_readable` / `history` without velocity targets, `.BadInput` for invalid `ao`/`gb`, `.FrameState` before a completed frame.
@@ -1687,6 +1693,14 @@ sh.release(ctx)?;
   tris; 0S2 extent-only day+night byte-identical, +0.0035 ms) — see
   [BENCH.md](BENCH.md) §v0.17.0 (loaded, annotated).
 
+### v0.35.0: planar mirror clip / projection-row fix (`src/camera.blood`, `tests/wave35_tests.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `oblique_clip(proj, plane) -> geom.Mat4` (fixed v0.35.0) | View-space near-plane replacement: orients `plane` so the kept half-space (away from the view-space eye) is positive (`plane[3] > 0` negated), maps the plane to `z_ndc = 0`, and scales row 2 by `1 / M` where `M` is the max `(plane·v)/w` over the four far-plane clip corners `(±1, ±1, 1, 1)` → `z_ndc ∈ [0, 1]` over the whole visible frustum (0 at the plane, 1 at the farthest far corner, monotone along each ray). Replaces the v0.33.0 Lengyel single-corner `plane·2/dot` row, which clipped past ~2× the eye-to-plane distance and could keep the wrong half-space on oblique planes. Returns `proj` unchanged for singular/non-finite/degenerate (`M <= 1e-12`) input. |
+| `plane_in_view(view, plane) -> [f32;4]` (sign fixed v0.35.0) | Transforms the world plane by `(view⁻¹)ᵀ` and orients it so the kept half-space is positive and the view-space eye is on the clipped side (`c[3] <= 0`). For `Camera.mirrored` the positive side is the world geometry on the main camera's side of the mirror (the reflected world); below-mirror geometry is negative. |
+| `Camera.mirrored(cam, plane)`, `Camera.mirror_matrix(plane)`, `Camera.view`, `Camera.projection` | Unchanged API. `view = look_at · mirror_matrix(plane)` (det −1); `projection = oblique_clip(perspective, plane_in_view(view, plane))`; `Camera.mirrored` normalises the plane via `mirror_plane_norm` (a zero normal leaves an ordinary camera). Mirror pass = reflected world on the eye side; `set_reflect_pass(true)` still flips winding. |
+
 ### v0.33.0: decal plane-clip fix, `RenderTarget.color_texture`, planar fragment gate + mirror pass (`src/camera.blood`, `src/context.blood`, `src/draw.blood`, `src/gpu3d_metal.m`, `src/metal_ffi.blood`, `tests/wave33_tests.blood`)
 
 | Signature | Meaning |
@@ -2800,7 +2814,7 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   Display-only sharpen is a separate pass over `Srgba8` (`amount 0` exact copy)
   and is never fed back into history. Cost and quality gates live in 0AA3b; do
   not enable it by default here.
-- **Planar reflection (v0.19.0; gated + mirror helpers v0.33.0):** a *hook* — gpu3d samples a caller-bound
+- **Planar reflection (v0.19.0; gated + mirror helpers v0.33.0; mirror math fixed v0.35.0):** a *hook* — gpu3d samples a caller-bound
   mirrored-scene texture at the fragment's **screen UV** with a Schlick Fresnel
   weight, so it is correct only for a flat mirror plane roughly facing the
   camera; there is no reflection-matrix ray, no parallax, no roughness blur, no
@@ -2810,10 +2824,15 @@ with `capture_frame` and half-alpha frames via `capture_png`.
   the sky can only appear if the caller renders the dome into the mirror. The
   caller must render the mirrored scene itself (`Camera.mirrored(cam, plane)`
   and/or `oblique_clip(proj, plane)`), call `set_reflect_pass(true)` around the
-  mirror draws and keep `tex` alive while bound. `vp_mirror` is stored for
-  inspection only. Strength rides `probe_pad0.x` (0 when unbound); the gate
-  plane/ε ride `probe_pad2` / `probe_pad0.w` / `probe_pad1.w`, so the pure
-  uniform packer is unchanged (KI-85 / KI-114).
+  mirror draws and keep `tex` alive while bound. **v0.35.0** fixes that mirror
+  camera: `oblique_clip` keeps the half-space away from the view-space eye
+  (the reflected world for a mirrored view) and scales its row by the far-corner
+  maximum so `z_ndc ∈ [0, 1]` over the whole visible range, and `plane_in_view`
+  puts the view-space eye on the clipped side (kept half-space positive).
+  `vp_mirror` is stored for inspection only (the shader samples screen UV).
+  Strength rides `probe_pad0.x` (0 when unbound); the gate plane/ε ride
+  `probe_pad2` / `probe_pad0.w` / `probe_pad1.w`, so the pure uniform packer is
+  unchanged (KI-85 / KI-114 / KI-119).
 - **FrameBatch (v0.16.0):** while a batch is open all passes of a frame share
   ONE `MTLCommandBuffer` (one commit + one `waitUntilCompleted` in
   `FrameBatch.end`); per-pass GPU ms come from up to `G3D_MAX_SPANS = 64`
@@ -3156,13 +3175,13 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 214 tests: 214 passed (dev)
+blood test .                                                # 232 tests: 232 passed (dev)
 blood test . --release -k "release bench" --show-output     # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-214 tests, all headless (no window except the bridge tests' headless pkg/ui
+232 tests, all headless (no window except the bridge tests' headless pkg/ui
 window):
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
@@ -3610,11 +3629,13 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 - `tests/wave34_tests.blood` (11, v0.34.0, headless Metal): `wave34 pure` (GbAoOpts defaults/validation, tangent rule, strength guard, slice-source raw validation); `wave34 gb_texture`; `wave34 custom textures` (4 slots); `wave34 set_ao_texture` (AO ratio 0.5, GI `gba` 0.5, GI texture 1.0, sun untouched); `wave34 compute_gb` (corner min 0.515, flat 1.0, background 1.0); `wave34 compute_gb history` (pan lag 2334 px, reset 0, convergence); `wave34 rt opt-in` (typed errors, rt_sample Δ0.16, rt_blend 0.80 / 0.20+0.45); `wave34 rt slice source` (PNG == raw, BC7 max diff 1, trace twins identical); `wave34 rt receiver draw` (rays = hits = 900, draws 1, rt_sample Δ0.063); `wave34 use_velocity honoured` (depth vs velocity 0.114, both-true == velocity-only exact); `wave34 TAA on combined gb+velocity target` (6 frames, cut reset max diff 0).
 
+- `tests/wave35_tests.blood` (7, v0.35.0, headless Metal): `wave35 mirror math: reflected projection equals the mirror image of the normal projection (<= 1 px at 640x480)` (146 visible points max err 0.0 px, ndc [0.0808, 0.7271]; tilted plane 6/6 0.0 px); `wave35 mirror clip: z_ndc in [0,1] for eye-to-plane 0.5..50 m and far 1000 m` (1225 samples, 0 bad, range [0.0113, 0.9466], pure oblique far 1.000, old Lengyel far 2.000); `wave35 mirror clip: above-plane quad renders, below-plane quad is clipped` (92 / 0 / 92 px); `wave35 mirror render: reflected cube at expected pixel, below cube absent, mirror target non-empty` (probe (51,50) rgb 1.0, 0.20, 0.10; uv err 0.0 px; mean luma 0.0619 vs clear 0.0207; bright 831 px; below 0 px, mean 0.0207); `wave35 mirror camera: mirrored view det -1, plane_in_view keeps eye-side world positive, away half-space kept` (det +1 / −1, pv eye −16.5, 4/4 + 4/4, away ndc 0.1675, between −0.2513); `wave35 mirror winding: reflect pass flips the reflected camera's winding` (control 18, mirror no-flip 0, flip 12 px); `wave35 planar gate: fixed mirror vp_mirror keeps the env replacement gate; real mirror target sampled` (env 0, additive 0.03998, gated 0.01999, off 0, ε 0.5 0.01999, vp diff 3.90, mirror bright 64 px, real rgb 0.01999, 0.01999, 0.0 vs env blue 0.0079).
+
 ## File tree
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.34.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.35.0, entry "gpu3d.main",
                            deps geom/png/golden/texbake/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -3635,7 +3656,7 @@ gpu3d/
     rt.blood               RtPart, RtScene, RtStats, RtSceneInfo, RtSliceSource, rt_part, rt_scene/refit/stats/release, set_rt_scene, rt_supports/msl (v0.16.0; slice-source prep v0.34)
     context.blood          GpuContext, RenderTarget, TargetFormat, TargetOpts, EnvSky/set_env, ShaderStage, GpuError, frame lifecycle
     buffers.blood          PointCloud, Mesh, Texture, InstanceBatch, MipMode, TextureOpts upload/release
-    camera.blood           Orbit, Camera (mirror plane v0.33.0), orbit_camera, mirror_plane_norm/mirror_matrix/Camera.mirrored/plane_in_view, project, screen_ray (pure)
+    camera.blood           Orbit, Camera (mirror plane v0.33.0, mirror math fixed v0.35.0), orbit_camera, mirror_plane_norm/mirror_matrix/Camera.mirrored/plane_in_view/oblique_clip, project, screen_ray (pure)
     pack.blood             pack_points/mesh, mesh_uniform_floats (192), point_uniform_floats, instance_batch_new/add/data_valid, CylSpin + cyl_spin_*, ortho_projection, QuadTransform, sRGB helpers (pure)
     draw.blood             PointOpts (model, cyl_spin), MeshOpts (cutout, double_sided, alpha_to_coverage, material v2/v3: ORM, detail, aerial, wind, backlight_floor; v0.14.0: detail2/parallax, leaf_transmission, ssr; v0.16.0: probes, alpha_from_orm; v0.17.0: depth_write, pane_sheen + params), Aerial.new/new_sky, QuadOpts, QuadBlend, draw_points/mesh/mesh_instanced/textured_quad
     ssr.blood              Ssr, SsrPass, ssr_pass/compute/release/gpu_ms_last, SSR defaults (v0.14.0 scene-post SSR)
@@ -3679,6 +3700,7 @@ gpu3d/
     wave33_tests.blood     8 v0.33.0 tests (decal_view_z pure, pitched decal gate, decal on velocity/combined targets, color_texture, planar gate, planar+velocity, mirror camera, reflect-pass winding)
     wave34_tests.blood     11 v0.34.0 tests (G-buffer AO/GI, gb_texture, 4 custom slots, RT receiver/rt_sample/rt_blend, slice source, use_velocity, TAA combined)
     wave34_tests.blood     11 v0.34.0 tests (compute_gb corner/flat/background + history/reset, set_ao_texture GI/AO, gb_texture, 4 custom slots, rt_sample/rt_blend, receiver draw + stats, RT slice source twins, use_velocity honoured, TAA on combined target)
+    wave35_tests.blood     7 v0.35.0 tests (reflected projection 0 px, z_ndc range 0.5..50 m / far 1000, clip above/below quad, reflected cube render + mirror mean luma, mirror camera det/plane side, reflect-pass winding, planar gate with fixed vp_mirror + real mirror target)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

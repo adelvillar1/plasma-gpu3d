@@ -79,14 +79,16 @@ pub fn Orbit.eye(o: Orbit) -> geom.Vec3 {
 /// A perspective camera: eye and look-at target in world space, up vector,
 /// vertical field of view in radians and near/far clip distances.
 ///
-/// **v0.33.0 planar mirror:** the optional `mirror` plane is `.None` by
-/// default (`Camera.new`), so an ordinary camera is unchanged. A camera from
-/// `Camera.mirrored(cam, plane)` renders the **reflected world**: `view()`
-/// becomes `look_at * mirror_matrix(plane)` (the reflected image stays
-/// screen-aligned with the main camera's pixels, so a mirror pass can be
+/// **v0.33.0 planar mirror (fixed v0.35.0):** the optional `mirror` plane is
+/// `.None` by default (`Camera.new`), so an ordinary camera is unchanged. A
+/// camera from `Camera.mirrored(cam, plane)` renders the **reflected world**:
+/// `view()` becomes `look_at * mirror_matrix(plane)` (the reflected image
+/// stays screen-aligned with the main camera's pixels, so a mirror pass can be
 /// sampled at the same screen UV) and `projection()` replaces the near plane
-/// with the mirror plane through `oblique_clip`, so geometry behind the mirror
-/// is clipped away.
+/// with the mirror plane through `oblique_clip`, so geometry below/behind the
+/// mirror plane (the half-space opposite the eye) is clipped and geometry on
+/// the eye side (the reflected world) is kept with `z_ndc ∈ [0, 1]` over the
+/// whole visible range (v0.35.0).
 pub struct Camera {
     /// World-space eye position.
     pub eye: geom.Vec3
@@ -139,11 +141,14 @@ pub fn mirror_matrix(plane: [f32; 4]) -> geom.Mat4 {
 }
 
 /// The same camera rendering the mirrored world about `plane` (`[a,b,c,d]`,
-/// unit normal — pass it through `mirror_plane_norm`). `view()` becomes
-/// `look_at * mirror_matrix(plane)` (screen-aligned reflection) and
-/// `projection()` clips at the mirror plane (`oblique_clip`), so the mirror
-/// pass sees exactly the reflected half-space (v0.33.0). Byte-identical to
-/// `cam` when the plane is degenerate (zero normal).
+/// unit normal — normalised here through `mirror_plane_norm`, so callers may
+/// pass an unnormalised plane; a degenerate normal leaves the camera ordinary).
+/// `view()` becomes `look_at * mirror_matrix(plane)` (screen-aligned
+/// reflection) and `projection()` clips at the mirror plane (`oblique_clip`),
+/// so the mirror pass sees exactly the reflected half-space: world geometry on
+/// the eye's side of the plane is kept and geometry below/behind the mirror is
+/// clipped (v0.35.0). Byte-identical to `cam` when the plane is degenerate
+/// (zero normal).
 pub fn Camera.mirrored(cam: Camera, plane: [f32; 4]) -> Camera {
     let c = cam
     c.mirror = .Some(mirror_plane_norm(plane))
@@ -151,9 +156,15 @@ pub fn Camera.mirrored(cam: Camera, plane: [f32; 4]) -> Camera {
 }
 
 /// Transforms the world plane `[a,b,c,d]` into the view space of `view`
-/// (`(M^-1)^T * plane`), flipping its sign so the view-space eye (origin) sits
-/// on the positive side `oblique_clip` keeps. Degenerate input returns a zero
-/// plane (the clip helper then leaves the projection unchanged). v0.33.0.
+/// (`(M^-1)^T * plane`) and orients it so the **kept half-space is positive**:
+/// `c·(x, y, z, 1) > 0` is the side away from the view-space eye (the side
+/// `oblique_clip` keeps), and the view-space eye (origin) is on the clipped
+/// (non-positive) side `c[3] <= 0`. For a mirrored view (`Camera.mirrored`)
+/// the positive side is exactly the world geometry on the main camera's side
+/// of the mirror, i.e. the reflected world; geometry below/behind the mirror
+/// plane evaluates negative (v0.35.0 — v0.33.0 flipped the sign the other way,
+/// leaving the view-space eye positive). Degenerate input returns a zero plane
+/// (the clip helper then leaves the projection unchanged).
 pub fn plane_in_view(view: geom.Mat4, plane: [f32; 4]) -> [f32; 4] {
     match geom.Mat4.inverse(view) {
         .Some(inv) => {
@@ -161,7 +172,7 @@ pub fn plane_in_view(view: geom.Mat4, plane: [f32; 4]) -> [f32; 4] {
             let c1 = inv.m[4] * plane[0] + inv.m[5] * plane[1] + inv.m[6] * plane[2] + inv.m[7] * plane[3]
             let c2 = inv.m[8] * plane[0] + inv.m[9] * plane[1] + inv.m[10] * plane[2] + inv.m[11] * plane[3]
             let c3 = inv.m[12] * plane[0] + inv.m[13] * plane[1] + inv.m[14] * plane[2] + inv.m[15] * plane[3]
-            if c3 < 0.0 {
+            if c3 > 0.0 {
                 [-c0, -c1, -c2, -c3]
             } else {
                 [c0, c1, c2, c3]
@@ -193,7 +204,8 @@ pub fn Camera.view(cam: Camera) -> geom.Mat4 {
 /// `[-1, 1]`, clip z in `[0, 1]`, near maps to 0 and far to 1). `aspect` is
 /// `width / height` in pixels. With `Camera.mirror = .Some(plane)` the near
 /// plane is replaced by the mirror plane (`oblique_clip`), so a mirrored pass
-/// draws only the reflected half-space (v0.33.0).
+/// draws only the reflected half-space with `z_ndc ∈ [0, 1]` over the visible
+/// range (v0.35.0).
 pub fn Camera.projection(cam: Camera, aspect: f32) -> geom.Mat4 {
     let p = geom.Mat4.perspective(cam.fov_y_rad, aspect, cam.near, cam.far)
     match cam.mirror {
@@ -240,22 +252,31 @@ pub fn Camera.view_projection_jitter(cam: Camera, aspect: f32, w: f32, h: f32, j
     geom.Mat4.mul(Camera.projection_jitter(cam, aspect, w, h, jx, jy), cam.view())
 }
 
-priv fn sign1(v: f32) -> f32 {
-    if v >= 0.0 { 1.0 } else { -1.0 }
-}
-
-/// Lengyel oblique near-plane clip matrix (v0.19.0): replaces the projection's
-/// third row so the near plane coincides with the world-space plane
-/// `plane = [a, b, c, d]` (`a*x + b*y + c*z + d = 0`). Used by the planar
-/// reflection hook: render the mirrored scene with
-/// `oblique_clip(mirror_proj, glass_plane)` so geometry behind the mirror plane
-/// is clipped away.
+/// Oblique near-plane clip matrix (v0.19.0; **fixed v0.35.0**): replaces the
+/// projection's z row so the near plane coincides with the view-space plane
+/// `plane = [a, b, c, d]` (`a*x + b*y + c*z + d = 0`), keeping the half-space
+/// `plane·v > 0` **away from the view-space eye** (the eye at the origin is
+/// moved to the clipped side; `plane[3] > 0` is negated first) and mapping the
+/// plane to `z_ndc = 0`.
 ///
-/// `q = inverse(proj) * (sign(a), sign(b), 1, 1)`,
-/// `c = plane * (2 / dot(plane, q))`, and the new third row is `c - row3`.
-/// Returns `proj` unchanged for a singular projection, a non-finite plane, or a
-/// vanishing `dot(plane, q)` (total, no trap). Column-major `geom.Mat4`: row 2
-/// lives at indices `m[2], m[6], m[10], m[14]`.
+/// **v0.35.0 row scale:** the new row is `plane * (1 / M)` where `M` is the
+/// largest `(plane·v) / w` over the four far-plane clip corners
+/// `(±1, ±1, 1, 1)` (view points `inverse(proj) * corner`, `w = row3·v`), so
+/// `z_ndc = (plane·v) / (M · w)` stays in `[0, 1]` over the whole visible
+/// frustum (0 on the clip plane, 1 at the farthest far-plane corner, monotone
+/// along each view ray). The v0.33.0 Lengyel form `row2 = plane * 2 /
+/// dot(plane, q)` sampled a single far corner `q = inverse(proj) * (sign(a),
+/// sign(b), 1, 1)`: for an oblique plane that corner is not the extreme, so
+/// `dot` could be small or of the wrong sign and `z_ndc` exceeded 1 after
+/// ~2× the eye-to-plane distance (or the wrong half-space was kept), which
+/// clipped the reflected scene to a thin slab in the planar mirror pass.
+///
+/// Used by the planar reflection hook: `Camera.mirrored(cam, plane)` already
+/// passes the view-space plane through `plane_in_view`; callers using the raw
+/// matrix form can hand it a view-space plane directly. Returns `proj`
+/// unchanged for a singular projection, a non-finite plane, or when the kept
+/// half-space does not reach the far plane (`M <= 1e-12`; total, no trap).
+/// Column-major `geom.Mat4`: row 2 lives at indices `m[2], m[6], m[10], m[14]`.
 pub fn oblique_clip(proj: geom.Mat4, plane: [f32; 4]) -> geom.Mat4 {
     let fin = plane[0] - plane[0] == 0.0
     let fin = fin && plane[1] - plane[1] == 0.0
@@ -268,19 +289,45 @@ pub fn oblique_clip(proj: geom.Mat4, plane: [f32; 4]) -> geom.Mat4 {
         .Some(m) => m
         .None => return proj
     }
-    let q = geom.Mat4.transform_homogeneous(inv, [sign1(plane[0]), sign1(plane[1]), 1.0, 1.0])
-    let dot = plane[0] * q[0] + plane[1] * q[1] + plane[2] * q[2] + plane[3] * q[3]
-    if !(dot > 1.0e-12) && !(dot < -1.0e-12) {
+    // Orient the plane so the kept half-space (away from the view-space eye) is
+    // positive: the eye value plane·(0,0,0,1) = plane[3] is made <= 0.
+    let sgn: f32 = if plane[3] > 0.0 { -1.0 } else { 1.0 }
+    let p0 = plane[0] * sgn
+    let p1 = plane[1] * sgn
+    let p2 = plane[2] * sgn
+    let p3 = plane[3] * sgn
+    // Row 3 of `proj` (the clip-w row) at m[3], m[7], m[11], m[15].
+    let w0 = proj.m[3]
+    let w1 = proj.m[7]
+    let w2 = proj.m[11]
+    let w3 = proj.m[15]
+    let sx: [f32; 2] = [-1.0, 1.0]
+    let sy: [f32; 2] = [-1.0, 1.0]
+    let mut_max: f64 = -1.0e30
+    for ix in 0..2u64 {
+        for iy in 0..2u64 {
+            let vh = geom.Mat4.transform_homogeneous(inv, [sx[ix], sy[iy], 1.0, 1.0])
+            let w = w0 * vh[0] + w1 * vh[1] + w2 * vh[2] + w3 * vh[3]
+            if w > 1.0e-12 {
+                let d = p0 * vh[0] + p1 * vh[1] + p2 * vh[2] + p3 * vh[3]
+                let r = d.to_f64() / w.to_f64()
+                if r > mut_max {
+                    mut_max = r
+                }
+            }
+        }
+    }
+    if !(mut_max > 1.0e-12) {
         return proj
     }
-    let s = 2.0 / dot
+    let s = (1.0 / mut_max).to_f32()
     let out = proj
     // Metal clip z is in [0, w] (near = 0), so the plane maps to clip z = 0 by
-    // setting row 2 to `c` (the GL variant subtracts row 3 to reach z = -w).
-    out.m[2] = plane[0] * s
-    out.m[6] = plane[1] * s
-    out.m[10] = plane[2] * s
-    out.m[14] = plane[3] * s
+    // setting row 2 to `plane / M` (the GL variant subtracts row 3).
+    out.m[2] = p0 * s
+    out.m[6] = p1 * s
+    out.m[10] = p2 * s
+    out.m[14] = p3 * s
     out
 }
 
