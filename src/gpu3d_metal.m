@@ -105,9 +105,14 @@ int64_t gpu3d_ctx_archive_enable(uint64_t ch, const uint8_t *path, size_t path_l
     float jitter_x;
     float jitter_y;
     // v0.19.0: planar reflection binding (texture object id 0 = off).
+    // v0.33.0: + world plane + epsilon gate + mirrored-pass winding flag.
     uint64_t planar_tex_id;
     float planar_strength;
     float planar_vp[16];
+    float planar_plane[4];
+    float planar_eps;
+    uint32_t planar_plane_on;
+    uint32_t reflect_pass;
     id<MTLSamplerState> sampler;
     id<MTLSamplerState> sampler_repeat;
     id<MTLSamplerState> sampler_shadow;
@@ -1432,6 +1437,22 @@ static NSString *const kG3DMslSource =
     "            }\n"
     "            float3 Fenv = F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(1.0 - ndv, 5.0);\n"
     "            env_c = sky * Fenv * env_reflect;\n"
+    "            // v0.33.0: gated planar reflection REPLACES the env term on fragments\n"
+    "            // lying on the bound mirror plane (probe_pad2 = world plane [a,b,c,d],\n"
+    "            // probe_pad1.w = plane present, probe_pad0.w = epsilon metres). The\n"
+    "            // mirror pass is rendered with Camera.mirrored(cam, plane) so the\n"
+    "            // reflection is screen-aligned and sampled at this fragment's pixel;\n"
+    "            // off-plane fragments (or normal disagreement) keep the env term.\n"
+    "            if (((xflags & 32768) != 0) && u.probe_pad0.x > 0.0 && u.probe_pad1.w > 0.5) {\n"
+    "                float3 pn = u.probe_pad2.xyz;\n"
+    "                float wd = dot(in.wpos, pn) + u.probe_pad2.w;\n"
+    "                if (dot(n_shade, pn) > 0.6 && abs(wd) < max(u.probe_pad0.w, 0.0)) {\n"
+    "                    float2 zsz = float2(float(planar_tex.get_width()), float(planar_tex.get_height()));\n"
+    "                    float2 zuv = in.pos.xy / max(zsz, float2(1.0));\n"
+    "                    float3 plan = planar_tex.sample(planar_samp, zuv).rgb;\n"
+    "                    env_c = mix(env_c, plan * Fenv * env_reflect, clamp(u.probe_pad0.x, 0.0, 1.0));\n"
+    "                }\n"
+    "            }\n"
     "            // v0.15.0: Fresnel weight is normalised (no env_reflect boost) in\n"
     "            // Add mode; ReplaceEnv (flag 512) keeps the boosted weight and\n"
     "            // routes the whole env term through the SSR pass (omitted here).\n"
@@ -1465,7 +1486,9 @@ static NSString *const kG3DMslSource =
     "    // v0.19.0 planar reflection hook (extra-flag bit 32768): sample the bound\n"
     "    // mirrored-scene texture by screen UV with a Schlick Fresnel weight and the\n"
     "    // context strength (probe_pad0.x stamped by the bridge; 0 when unbound).\n"
-    "    if (((xflags & 32768) != 0) && u.probe_pad0.x > 0.0) {\n"
+    "    // v0.33.0: with a bound mirror plane the replacement happens in the env\n"
+    "    // branch above; this additive hook runs only for the plane = .None case.\n"
+    "    if (((xflags & 32768) != 0) && u.probe_pad0.x > 0.0 && u.probe_pad1.w <= 0.5) {\n"
     "        float2 psz = float2(float(planar_tex.get_width()), float(planar_tex.get_height()));\n"
     "        float2 puv = in.pos.xy / max(psz, float2(1.0));\n"
     "        float3 Vp = normalize(u.mat_params3.xyz - in.wpos);\n"
@@ -2727,16 +2750,26 @@ static NSString *const kG3DGbVelSource =
     @"    return o;\n"
     @"}\n";
 
-// v0.30.0: depth-equal decal fragment (separate module: base + this source).
-// Samples the context's bound 1x scene depth at the fragment's screen position,
-// reconstructs the scene view-space z from the perspective projection row: the
-// combined VP row 2 is `A_p * Vrow2 + B_p * Vrow3`, so with `A = VP[2][2]`,
-// `V = u.view[3][2]` (view translation z) the projection bias is
-// `B_p = VP[3][2] - A * V` and `z_scene = -B_p / (depth + A)` (Metal [0,1]
-// depth, w = -z). Discards when the fragment's own view z differs by more than
-// the epsilon in uniform lane probe_pad0.y (181). The
-// caller binds the depth texture at texture(12) / sampler(10) and enables the
-// path with probe_pad0.z (182); depth compare is less_equal without a write.
+// v0.30.0 depth-equal decal fragment (separate module: base + this source).
+// Samples the context's bound 1x scene depth at the fragment's screen position
+// and reconstructs the scene view-space z from the **effective** projection
+// row-2 of the combined VP: with W = I (affine view) the projection row-2 is
+// `[0,0,A_p,B_p]`, so VP row 2 = `A_p * V_row2 + B_p * V_row3` and
+// `A_p = dot(VP_row2.xyz, V_row2.xyz)`, `B_p = VP_row2.w - A_p * V_row2.w`
+// (V_row3 = [0,0,0,1]). `z_scene = -B_p / (depth + A_p)` (Metal [0,1] depth,
+// w = -z). The v0.30 form used `VP[2][2]`/`VP[3][2]` directly, which equals
+// the projection row only for a camera looking straight down -Z (KI-W15-2 /
+// v0.33.0 fix: correct for pitched/yawed cameras). Discards when the
+// fragment's own view z differs by more than the epsilon in uniform lane
+// probe_pad0.y (181). The caller binds the depth texture at texture(12) /
+// sampler(10) and enables the path with probe_pad0.z (182); depth compare is
+// less_equal without a write.
+//
+// v0.33.0: velocity / combined-target variants. A decal draw writes colour
+// only; on a velocity or combined G-buffer+velocity target the extra
+// attachments are declared in the PSO with a `MTLColorWriteMaskNone` write
+// mask and the fragment returns zeros for them, so the receiving surface's
+// velocity / G-buffer values are preserved (KI-113).
 static NSString *const kG3DDecalSource =
     @"\n"
     @"// ---- gpu3d v0.30.0: depth-equal decal fragment ----\n"
@@ -2773,8 +2806,10 @@ static NSString *const kG3DDecalSource =
     @"    float2 dsz = float2(float(decal_depth_tex.get_width()), float(decal_depth_tex.get_height()));\n"
     @"    float2 duv = in.pos.xy / max(dsz, float2(1.0));\n"
     @"    float d = decal_depth_tex.sample(decal_depth_samp, duv).r;\n"
-    @"    float A = u.view_proj[2][2];\n"
-    @"    float B = u.view_proj[3][2] - A * u.view[3][2];\n"
+    @"    float4 vp_r2 = float4(u.view_proj[0][2], u.view_proj[1][2], u.view_proj[2][2], u.view_proj[3][2]);\n"
+    @"    float4 v_r2 = float4(u.view[0][2], u.view[1][2], u.view[2][2], u.view[3][2]);\n"
+    @"    float A = dot(vp_r2.xyz, v_r2.xyz);\n"
+    @"    float B = vp_r2.w - A * v_r2.w;\n"
     @"    float zs = -B / (d + A);\n"
     @"    float zf = (u.view * float4(in.wpos, 1.0)).z;\n"
     @"    if (abs(zf - zs) > u.probe_pad0.y) { discard_fragment(); }\n"
@@ -2783,6 +2818,126 @@ static NSString *const kG3DDecalSource =
     @"                          detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
     @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
     @"                          planar_tex, planar_samp);\n"
+    @"}\n"
+    @"// v0.33.0: decal on a velocity-only target — colour only; attachment 1\n"
+    @"// (RG16F velocity) keeps the receiving surface's value (write mask none).\n"
+    @"struct G3DDecalVelOut {\n"
+    @"    float4 c0 [[color(0)]];\n"
+    @"    float4 c1 [[color(1)]];\n"
+    @"};\n"
+    @"fragment G3DDecalVelOut g3d_mesh_decal_vel_fs(G3DMeshOut in [[stage_in]],\n"
+    @"                            bool is_front [[front_facing]],\n"
+    @"                            constant G3DMeshUniforms &u [[buffer(1)]],\n"
+    @"                            constant float4 &mf [[buffer(2)]],\n"
+    @"                            texture2d<float> albedo_tex [[texture(0)]],\n"
+    @"                            texture2d<float> emissive_tex [[texture(1)]],\n"
+    @"                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                            texture2d<float> shadow_near_tex [[texture(13)]],\n"
+    @"                            texture2d<float> ao_tex [[texture(3)]],\n"
+    @"                            texture2d<float> normal_tex [[texture(4)]],\n"
+    @"                            texture2d<float> orm_tex [[texture(5)]],\n"
+    @"                            texture2d<float> env_sharp_tex [[texture(6)]],\n"
+    @"                            texture2d<float> env_rough_tex [[texture(7)]],\n"
+    @"                            texture2d<float> detail2_tex [[texture(8)]],\n"
+    @"                            texture2d<float> detail_tex [[texture(9)]],\n"
+    @"                            texture2d<float> probe_tex [[texture(10)]],\n"
+    @"                            sampler samp [[sampler(0)]],\n"
+    @"                            sampler shadow_samp [[sampler(1)]],\n"
+    @"                            sampler shadow_near_samp [[sampler(11)]],\n"
+    @"                            sampler ao_samp [[sampler(2)]],\n"
+    @"                            sampler normal_samp [[sampler(3)]],\n"
+    @"                            sampler orm_samp [[sampler(4)]],\n"
+    @"                            sampler env_samp [[sampler(5)]],\n"
+    @"                            sampler detail2_samp [[sampler(6)]],\n"
+    @"                            sampler detail_samp [[sampler(7)]],\n"
+    @"                            sampler probe_samp [[sampler(8)]],\n"
+    @"                            texture2d<float> planar_tex [[texture(11)]],\n"
+    @"                            sampler planar_samp [[sampler(9)]],\n"
+    @"                            texture2d<float> decal_depth_tex [[texture(12)]],\n"
+    @"                            sampler decal_depth_samp [[sampler(10)]]) {\n"
+    @"    float2 dsz = float2(float(decal_depth_tex.get_width()), float(decal_depth_tex.get_height()));\n"
+    @"    float2 duv = in.pos.xy / max(dsz, float2(1.0));\n"
+    @"    float d = decal_depth_tex.sample(decal_depth_samp, duv).r;\n"
+    @"    float4 vp_r2 = float4(u.view_proj[0][2], u.view_proj[1][2], u.view_proj[2][2], u.view_proj[3][2]);\n"
+    @"    float4 v_r2 = float4(u.view[0][2], u.view[1][2], u.view[2][2], u.view[3][2]);\n"
+    @"    float A = dot(vp_r2.xyz, v_r2.xyz);\n"
+    @"    float B = vp_r2.w - A * v_r2.w;\n"
+    @"    float zs = -B / (d + A);\n"
+    @"    float zf = (u.view * float4(in.wpos, 1.0)).z;\n"
+    @"    if (abs(zf - zs) > u.probe_pad0.y) { discard_fragment(); }\n"
+    @"    G3DDecalVelOut o;\n"
+    @"    o.c0 = g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
+    @"                          normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
+    @"                          detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
+    @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
+    @"                          planar_tex, planar_samp);\n"
+    @"    o.c1 = float4(0.0);\n"
+    @"    return o;\n"
+    @"}\n"
+    @"// v0.33.0: decal on a combined G-buffer + velocity target — colour only;\n"
+    @"// attachments 1..5 (G-buffer) and 6 (velocity) keep the receiver's values.\n"
+    @"struct G3DDecalGbVelOut {\n"
+    @"    float4 c0 [[color(0)]];\n"
+    @"    float4 c1 [[color(1)]];\n"
+    @"    float4 c2 [[color(2)]];\n"
+    @"    float4 c3 [[color(3)]];\n"
+    @"    float4 c4 [[color(4)]];\n"
+    @"    float4 c5 [[color(5)]];\n"
+    @"    float4 c6 [[color(6)]];\n"
+    @"};\n"
+    @"fragment G3DDecalGbVelOut g3d_mesh_decal_gb_vel_fs(G3DMeshOut in [[stage_in]],\n"
+    @"                            bool is_front [[front_facing]],\n"
+    @"                            constant G3DMeshUniforms &u [[buffer(1)]],\n"
+    @"                            constant float4 &mf [[buffer(2)]],\n"
+    @"                            texture2d<float> albedo_tex [[texture(0)]],\n"
+    @"                            texture2d<float> emissive_tex [[texture(1)]],\n"
+    @"                            texture2d<float> shadow_tex [[texture(2)]],\n"
+    @"                            texture2d<float> shadow_near_tex [[texture(13)]],\n"
+    @"                            texture2d<float> ao_tex [[texture(3)]],\n"
+    @"                            texture2d<float> normal_tex [[texture(4)]],\n"
+    @"                            texture2d<float> orm_tex [[texture(5)]],\n"
+    @"                            texture2d<float> env_sharp_tex [[texture(6)]],\n"
+    @"                            texture2d<float> env_rough_tex [[texture(7)]],\n"
+    @"                            texture2d<float> detail2_tex [[texture(8)]],\n"
+    @"                            texture2d<float> detail_tex [[texture(9)]],\n"
+    @"                            texture2d<float> probe_tex [[texture(10)]],\n"
+    @"                            sampler samp [[sampler(0)]],\n"
+    @"                            sampler shadow_samp [[sampler(1)]],\n"
+    @"                            sampler shadow_near_samp [[sampler(11)]],\n"
+    @"                            sampler ao_samp [[sampler(2)]],\n"
+    @"                            sampler normal_samp [[sampler(3)]],\n"
+    @"                            sampler orm_samp [[sampler(4)]],\n"
+    @"                            sampler env_samp [[sampler(5)]],\n"
+    @"                            sampler detail2_samp [[sampler(6)]],\n"
+    @"                            sampler detail_samp [[sampler(7)]],\n"
+    @"                            sampler probe_samp [[sampler(8)]],\n"
+    @"                            texture2d<float> planar_tex [[texture(11)]],\n"
+    @"                            sampler planar_samp [[sampler(9)]],\n"
+    @"                            texture2d<float> decal_depth_tex [[texture(12)]],\n"
+    @"                            sampler decal_depth_samp [[sampler(10)]]) {\n"
+    @"    float2 dsz = float2(float(decal_depth_tex.get_width()), float(decal_depth_tex.get_height()));\n"
+    @"    float2 duv = in.pos.xy / max(dsz, float2(1.0));\n"
+    @"    float d = decal_depth_tex.sample(decal_depth_samp, duv).r;\n"
+    @"    float4 vp_r2 = float4(u.view_proj[0][2], u.view_proj[1][2], u.view_proj[2][2], u.view_proj[3][2]);\n"
+    @"    float4 v_r2 = float4(u.view[0][2], u.view[1][2], u.view[2][2], u.view[3][2]);\n"
+    @"    float A = dot(vp_r2.xyz, v_r2.xyz);\n"
+    @"    float B = vp_r2.w - A * v_r2.w;\n"
+    @"    float zs = -B / (d + A);\n"
+    @"    float zf = (u.view * float4(in.wpos, 1.0)).z;\n"
+    @"    if (abs(zf - zs) > u.probe_pad0.y) { discard_fragment(); }\n"
+    @"    G3DDecalGbVelOut o;\n"
+    @"    o.c0 = g3d_mesh_shade(in, is_front, u, mf, albedo_tex, emissive_tex, shadow_tex, shadow_near_tex, ao_tex,\n"
+    @"                          normal_tex, orm_tex, env_sharp_tex, env_rough_tex, detail2_tex,\n"
+    @"                          detail_tex, probe_tex, samp, shadow_samp, shadow_near_samp, ao_samp, normal_samp,\n"
+    @"                          orm_samp, env_samp, detail2_samp, detail_samp, probe_samp,\n"
+    @"                          planar_tex, planar_samp);\n"
+    @"    o.c1 = float4(0.0);\n"
+    @"    o.c2 = float4(0.0);\n"
+    @"    o.c3 = float4(0.0);\n"
+    @"    o.c4 = float4(0.0);\n"
+    @"    o.c5 = float4(0.0);\n"
+    @"    o.c6 = float4(0.0);\n"
+    @"    return o;\n"
     @"}\n";
 
 // v0.25.0: depth-reprojected RT accumulation fragment (appended to base MSL;
@@ -3776,7 +3931,8 @@ static id<MTLRenderPipelineState> g3d_points_pso(G3DContextObj *c, uint32_t fmt_
 static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_kind, BOOL blend_alpha,
                                              uint32_t samples, BOOL alpha_test, BOOL double_sided,
                                              BOOL alpha_to_coverage, BOOL instanced, BOOL velocity,
-                                             BOOL bindless, BOOL gbuffer, BOOL gbvel, BOOL decal) {
+                                             BOOL bindless, BOOL gbuffer, BOOL gbvel, BOOL decal,
+                                             BOOL decal_vel, BOOL decal_gbvel) {
     // v0.10.0: the cutout/double-sided flags are part of the cache key so a
     // material never reuses a stale pipeline (the fragment shader also reads
     // them from float4 mf at buffer(2); cull mode is encoder state).
@@ -3789,11 +3945,11 @@ static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_ki
     // v0.30.0: combined gb+vel (write [[color(6)]]) and the decal depth-equal
     // fragment join the key; each lives in its own MSL module.
     BOOL a2c_eff = alpha_to_coverage && samples > 1u;
-    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u:%d:%d:%d:%d:%d:%d",
+    NSString *key = [NSString stringWithFormat:@"mesh:%u:%d:%d:%d:%d:%u:%d:%d:%d:%d:%d:%d:%d:%d",
                      fmt_kind, blend_alpha ? 1 : 0, alpha_test ? 1 : 0,
                      double_sided ? 1 : 0, a2c_eff ? 1 : 0, samples, instanced ? 1 : 0,
                      velocity ? 1 : 0, bindless ? 1 : 0, gbuffer ? 1 : 0, gbvel ? 1 : 0,
-                     decal ? 1 : 0];
+                     decal ? 1 : 0, decal_vel ? 1 : 0, decal_gbvel ? 1 : 0];
     id<MTLRenderPipelineState> hit = c->pipelines[key];
     if (hit) return hit;
     id<MTLLibrary> lib = decal ? g3d_decal_library(c)
@@ -3806,10 +3962,12 @@ static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_ki
         ? (velocity ? @"g3d_mesh_inst_vel_vs" : @"g3d_mesh_inst_vs")
         : (velocity ? @"g3d_mesh_vel_vs" : @"g3d_mesh_vs");
     pd.vertexFunction = [lib newFunctionWithName:vs_name];
-    NSString *fs_name = decal ? @"g3d_mesh_decal_fs"
+    NSString *fs_name = decal_gbvel ? @"g3d_mesh_decal_gb_vel_fs"
+                        : (decal_vel ? @"g3d_mesh_decal_vel_fs"
+                        : (decal ? @"g3d_mesh_decal_fs"
                         : (gbvel ? @"g3d_mesh_gb_vel_fs"
                         : (velocity ? @"g3d_mesh_vel_fs" : (bindless ? @"g3d_mesh_bindless_fs"
-                          : (gbuffer ? @"g3d_mesh_gb_fs" : @"g3d_mesh_fs"))));
+                          : (gbuffer ? @"g3d_mesh_gb_fs" : @"g3d_mesh_fs"))))));
     pd.fragmentFunction = [lib newFunctionWithName:fs_name];
     if (!pd.vertexFunction || !pd.fragmentFunction) {
         fprintf(stderr, "gpu3d: mesh shader functions missing\n");
@@ -3831,6 +3989,29 @@ static id<MTLRenderPipelineState> g3d_mesh_pso(G3DContextObj *c, uint32_t fmt_ki
     if (gbvel) {
         // v0.30.0 combined target: velocity at attachment 6.
         pd.colorAttachments[6].pixelFormat = MTLPixelFormatRG16Float;
+    }
+    if (decal_vel) {
+        // v0.33.0 decal on a velocity-only target: declare the velocity
+        // attachment (write mask none below) so the PSO matches the pass.
+        pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
+    }
+    if (decal_gbvel) {
+        // v0.33.0 decal on a combined target: declare 1..5 (G-buffer) and 6
+        // (velocity), all write-masked off below.
+        for (NSUInteger gbi = 1u; gbi <= 5u; gbi++) {
+            pd.colorAttachments[gbi].pixelFormat = MTLPixelFormatRGBA16Float;
+        }
+        pd.colorAttachments[6].pixelFormat = MTLPixelFormatRG16Float;
+    }
+    if (decal_vel || decal_gbvel) {
+        // v0.33.0 decal variants: declare every attachment of the target but
+        // disable writes on all except colour 0, so the receiving surface's
+        // velocity / G-buffer values are preserved (KI-113).
+        for (NSUInteger dai = 1u; dai <= 6u; dai++) {
+            if (pd.colorAttachments[dai].pixelFormat != MTLPixelFormatInvalid) {
+                pd.colorAttachments[dai].writeMask = MTLColorWriteMaskNone;
+            }
+        }
     }
     if (fmt_kind != 2u) {
         if (blend_alpha) {
@@ -5867,25 +6048,42 @@ int64_t gpu3d_ctx_jitter(uint64_t ch, float *out, size_t n) {
     return G3D_OK;
 }
 
-// params[0] = strength, params[1..17] = vp_mirror (column-major). tex_id 0 = off.
+// v0.33.0 params: [0] strength, [1..16] vp_mirror (column-major), [17] plane_on,
+// [18] epsilon_m, [19..22] world plane [a,b,c,d]. tex_id 0 = off.
 int64_t gpu3d_ctx_set_planar(uint64_t ch, uint64_t tex_id, const float *params, size_t n) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
-    if (!params || n < 17u) return G3D_E_INPUT;
     if (tex_id != 0u) {
+        if (!params || n < 23u) return G3D_E_INPUT;
         id o = g3d_obj_get(c, tex_id);
         if (![o isKindOfClass:[G3DTextureObj class]]) return G3D_E_HANDLE;
         if (!(params[0] >= 0.0f) || !isfinite(params[0])) return G3D_E_INPUT;
         for (size_t i = 1; i < 17u; i++) {
             if (!isfinite(params[i])) return G3D_E_INPUT;
         }
+        if (!isfinite(params[17]) || !isfinite(params[18]) || params[18] < 0.0f) return G3D_E_INPUT;
+        for (size_t i = 19u; i < 23u; i++) {
+            if (!isfinite(params[i])) return G3D_E_INPUT;
+        }
         c->planar_tex_id = tex_id;
         c->planar_strength = params[0];
         memcpy(c->planar_vp, params + 1, 16u * sizeof(float));
+        c->planar_plane_on = params[17] > 0.5f ? 1u : 0u;
+        c->planar_eps = params[18];
+        c->planar_plane[0] = params[19];
+        c->planar_plane[1] = params[20];
+        c->planar_plane[2] = params[21];
+        c->planar_plane[3] = params[22];
     } else {
         c->planar_tex_id = 0u;
         c->planar_strength = 0.0f;
         memset(c->planar_vp, 0, sizeof(c->planar_vp));
+        c->planar_plane_on = 0u;
+        c->planar_eps = 0.0f;
+        c->planar_plane[0] = 0.0f;
+        c->planar_plane[1] = 0.0f;
+        c->planar_plane[2] = 0.0f;
+        c->planar_plane[3] = 0.0f;
     }
     return G3D_OK;
 }
@@ -5894,6 +6092,21 @@ int64_t gpu3d_ctx_planar_on(uint64_t ch) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return 0;
     return c->planar_tex_id != 0u ? 1 : 0;
+}
+
+// v0.33.0: mirrored-pass winding flip (a reflection view reverses projected
+// triangle orientation; declaring CW front faces keeps the same faces visible).
+int64_t gpu3d_ctx_set_reflect_pass(uint64_t ch, uint64_t on) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    c->reflect_pass = on != 0u ? 1u : 0u;
+    return G3D_OK;
+}
+
+int64_t gpu3d_ctx_reflect_pass(uint64_t ch) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return 0;
+    return c->reflect_pass ? 1 : 0;
 }
 
 // --- v0.30.0: decal depth gate ---------------------------------------------------------------
@@ -6844,6 +7057,27 @@ int64_t gpu3d_target_depth_texture(uint64_t ch, uint64_t tid) {
     return (int64_t)g3d_obj_put(c, to);
 }
 
+// v0.33.0: wrap a target's colour attachment 0 (the single-sample colour
+// texture, or the resolve texture on a 4x MSAA target) as a G3DTextureObj.
+// The wrapper shares the target's texture and never owns/frees it.
+int64_t gpu3d_target_color_texture(uint64_t ch, uint64_t tid) {
+    G3DContextObj *c = g3d_ctx_get(ch);
+    if (!c) return G3D_E_HANDLE;
+    id o = g3d_obj_get(c, tid);
+    if (![o isKindOfClass:[G3DTargetObj class]]) return G3D_E_HANDLE;
+    G3DTargetObj *t = (G3DTargetObj *)o;
+    if (t->tex == nil) return G3D_E_FORMAT;
+    G3DTextureObj *to = [[G3DTextureObj alloc] init];
+    to->tex = t->tex;
+    to->w = t->w;
+    to->h = t->h;
+    to->srgb = (t->fmt_kind == 0u) ? 1u : 0u;
+    to->wrap = 0u;
+    to->mip_mode = 0u;
+    to->mip_levels = 1u;
+    return (int64_t)g3d_obj_put(c, to);
+}
+
 int64_t gpu3d_target_begin(uint64_t ch, uint64_t tid, float r, float g, float b, float a, float depth) {
     G3DContextObj *c = g3d_ctx_get(ch);
     if (!c) return G3D_E_HANDLE;
@@ -7621,15 +7855,32 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
         }
     }
     uu[180] = (c->planar_tex_id != 0u) ? c->planar_strength : 0.0f;
-    BOOL vel = t->has_velocity && c->vel_on != 0u;
+    // v0.33.0: planar gate lanes — 183 = epsilon metres (probe_pad0.w),
+    // 187 = plane present (probe_pad1.w), 188..191 = world plane [a,b,c,d]
+    // (probe_pad2). All zero when unbound / plane = .None, so the v0.32
+    // additive hook stays byte-identical.
+    if (c->planar_tex_id != 0u && c->planar_plane_on != 0u) {
+        uu[183] = c->planar_eps;
+        uu[187] = 1.0f;
+        uu[188] = c->planar_plane[0];
+        uu[189] = c->planar_plane[1];
+        uu[190] = c->planar_plane[2];
+        uu[191] = c->planar_plane[3];
+    }
+    // v0.30.0: depth-equal decal draw (draw flag 2048). v0.33.0: also allowed
+    // on velocity and combined G-buffer+velocity targets (colour-only variants
+    // with every other attachment's write mask disabled); the decal draw always
+    // runs with the velocity flag off so velocity keeps the receiver's value.
+    BOOL decal = (flags & 2048u) != 0;
+    if (decal && bl_req) return G3D_E_INPUT;
+    if (decal && t->has_gbuffer && !t->has_velocity) return G3D_E_INPUT;
+    BOOL vel = t->has_velocity && c->vel_on != 0u && !decal;
     // v0.25.0: G-buffer-lite variant (lit mesh/instanced draw).
     BOOL gb = t->has_gbuffer;
     // v0.30.0: combined G-buffer + velocity (single pass, velocity at [6]).
     BOOL gbvel = gb && vel;
-    // v0.30.0: depth-equal decal draw (draw flag 2048). Not combined with the
-    // bindless / velocity / G-buffer variants.
-    BOOL decal = (flags & 2048u) != 0;
-    if (decal && (gb || vel || bl_req)) return G3D_E_INPUT;
+    BOOL decal_vel = decal && !t->has_gbuffer && t->has_velocity;
+    BOOL decal_gbvel = decal && t->has_gbuffer && t->has_velocity;
     // Decal uniform tail: 181 = epsilon metres, 182 = on (probe_pad0.y/.z).
     if (decal) {
         uu[181] = c->decal_eps;
@@ -7648,7 +7899,7 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     } else {
         pso = g3d_mesh_pso(c, t->fmt_kind, blend_alpha, t->samples,
                            alpha_test, double_sided, a2c, inst != nil, vel, bindless, gb,
-                           gbvel, decal);
+                           gbvel, decal, decal_vel, decal_gbvel);
     }
     if (!pso) return G3D_E_PIPELINE;
     [t->enc setRenderPipelineState:pso];
@@ -7670,7 +7921,9 @@ static int64_t g3d_draw_mesh_common(uint64_t ch, uint64_t tid, uint64_t mid, uin
     // v0.10.0: double_sided disables culling even when cull_back is set.
     [t->enc setCullMode:(double_sided || !cull_back) ? MTLCullModeNone : MTLCullModeBack];
     // Right-handed world-space CCW triangles (seen from the camera) are front faces.
-    [t->enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    // v0.33.0: a mirrored view (Camera.mirrored / set_reflect_pass) reverses
+    // projected winding, so the mirror pass declares CW front faces.
+    [t->enc setFrontFacingWinding:c->reflect_pass ? MTLWindingClockwise : MTLWindingCounterClockwise];
     if (mpipe != nil) {
         float g8[8] = {0,0,0,0,0,0,0,0};
         for (int gi = 0; gi < 8; gi++) g8[gi] = gen[gi];

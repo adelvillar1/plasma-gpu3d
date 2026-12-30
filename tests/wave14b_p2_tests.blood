@@ -651,7 +651,7 @@ test "wave14b p2 planar: flag gating, bound mirror texture sampled with Fresnel,
         assert w14b2_same(img_off, img_plain)
         // On: bind the red mirror texture at strength 8 -> Fresnel 0.04 * 8 = 0.32.
         let vp = cam.view_projection(w.to_f32() / h.to_f32())
-        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 8.0 }))?
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 8.0, plane: .None, epsilon_m: 0.0 }))?
         assert ctx.planar_on()
         let rt2 = ctx.target(w, h)?
         rt2.begin_frame([0.5, 0.5, 0.5, 1.0], 1.0)?

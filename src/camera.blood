@@ -78,6 +78,15 @@ pub fn Orbit.eye(o: Orbit) -> geom.Vec3 {
 
 /// A perspective camera: eye and look-at target in world space, up vector,
 /// vertical field of view in radians and near/far clip distances.
+///
+/// **v0.33.0 planar mirror:** the optional `mirror` plane is `.None` by
+/// default (`Camera.new`), so an ordinary camera is unchanged. A camera from
+/// `Camera.mirrored(cam, plane)` renders the **reflected world**: `view()`
+/// becomes `look_at * mirror_matrix(plane)` (the reflected image stays
+/// screen-aligned with the main camera's pixels, so a mirror pass can be
+/// sampled at the same screen UV) and `projection()` replaces the near plane
+/// with the mirror plane through `oblique_clip`, so geometry behind the mirror
+/// is clipped away.
 pub struct Camera {
     /// World-space eye position.
     pub eye: geom.Vec3
@@ -91,12 +100,75 @@ pub struct Camera {
     pub near: f32
     /// Far clip distance along the view direction (greater than `near`).
     pub far: f32
+    /// Planar-reflection mirror plane `[a, b, c, d]` (unit normal, world space,
+    /// `a*x + b*y + c*z + d = 0`); `.None` = ordinary camera (v0.33.0).
+    pub mirror: Option<[f32; 4]>
 }
 
 /// Builds a camera from its six fields (no validation; `geom.Mat4.perspective`
-/// uses the near/far values as given).
+/// uses the near/far values as given). `mirror` starts `.None`.
 pub fn Camera.new(eye: geom.Vec3, target: geom.Vec3, up: geom.Vec3, fov_y_rad: f32, near: f32, far: f32) -> Camera {
-    Camera { eye: eye, target: target, up: up, fov_y_rad: fov_y_rad, near: near, far: far }
+    Camera { eye: eye, target: target, up: up, fov_y_rad: fov_y_rad, near: near, far: far, mirror: .None }
+}
+
+/// Normalises a mirror plane's normal; a zero/degenerate normal returns the
+/// zero plane (the mirror helpers then behave as an identity / no-op).
+pub fn mirror_plane_norm(plane: [f32; 4]) -> [f32; 4] {
+    let l = std.f32.sqrt(plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2])
+    if !(l > 1e-6) || l != l {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    [plane[0] / l, plane[1] / l, plane[2] / l, plane[3] / l]
+}
+
+/// Reflection matrix about the plane `[a, b, c, d]` (unit normal):
+/// `R p = p - 2 (n·p + d) n`, i.e. `I - 2 n n^T` with translation `-2 d n`
+/// (column-major `geom.Mat4`; determinant -1). The mirror camera uses it to
+/// render the reflected world (v0.33.0).
+pub fn mirror_matrix(plane: [f32; 4]) -> geom.Mat4 {
+    let nx = plane[0]
+    let ny = plane[1]
+    let nz = plane[2]
+    let d = plane[3]
+    geom.Mat4 { m: [
+        1.0 - 2.0 * nx * nx, -2.0 * nx * ny, -2.0 * nx * nz, 0.0,
+        -2.0 * nx * ny, 1.0 - 2.0 * ny * ny, -2.0 * ny * nz, 0.0,
+        -2.0 * nx * nz, -2.0 * ny * nz, 1.0 - 2.0 * nz * nz, 0.0,
+        -2.0 * d * nx, -2.0 * d * ny, -2.0 * d * nz, 1.0
+    ] }
+}
+
+/// The same camera rendering the mirrored world about `plane` (`[a,b,c,d]`,
+/// unit normal — pass it through `mirror_plane_norm`). `view()` becomes
+/// `look_at * mirror_matrix(plane)` (screen-aligned reflection) and
+/// `projection()` clips at the mirror plane (`oblique_clip`), so the mirror
+/// pass sees exactly the reflected half-space (v0.33.0). Byte-identical to
+/// `cam` when the plane is degenerate (zero normal).
+pub fn Camera.mirrored(cam: Camera, plane: [f32; 4]) -> Camera {
+    let c = cam
+    c.mirror = .Some(mirror_plane_norm(plane))
+    c
+}
+
+/// Transforms the world plane `[a,b,c,d]` into the view space of `view`
+/// (`(M^-1)^T * plane`), flipping its sign so the view-space eye (origin) sits
+/// on the positive side `oblique_clip` keeps. Degenerate input returns a zero
+/// plane (the clip helper then leaves the projection unchanged). v0.33.0.
+pub fn plane_in_view(view: geom.Mat4, plane: [f32; 4]) -> [f32; 4] {
+    match geom.Mat4.inverse(view) {
+        .Some(inv) => {
+            let c0 = inv.m[0] * plane[0] + inv.m[1] * plane[1] + inv.m[2] * plane[2] + inv.m[3] * plane[3]
+            let c1 = inv.m[4] * plane[0] + inv.m[5] * plane[1] + inv.m[6] * plane[2] + inv.m[7] * plane[3]
+            let c2 = inv.m[8] * plane[0] + inv.m[9] * plane[1] + inv.m[10] * plane[2] + inv.m[11] * plane[3]
+            let c3 = inv.m[12] * plane[0] + inv.m[13] * plane[1] + inv.m[14] * plane[2] + inv.m[15] * plane[3]
+            if c3 < 0.0 {
+                [-c0, -c1, -c2, -c3]
+            } else {
+                [c0, c1, c2, c3]
+            }
+        }
+        .None => [0.0, 0.0, 0.0, 0.0]
+    }
 }
 
 /// Builds a camera from an orbit state: `eye = orbit.eye()`, up `(0, 1, 0)`.
@@ -105,16 +177,29 @@ pub fn orbit_camera(o: Orbit, fov_y_rad: f32, near: f32, far: f32) -> Camera {
 }
 
 /// Right-handed view matrix (`geom.Mat4.look_at`: camera at `eye` looking down
-/// -Z in view space).
+/// -Z in view space). With `Camera.mirror = .Some(plane)` the view is
+/// `look_at * mirror_matrix(plane)`, i.e. the world is reflected about the
+/// mirror plane and the mirrored image stays screen-aligned with the ordinary
+/// camera (planar reflection, v0.33.0).
 pub fn Camera.view(cam: Camera) -> geom.Mat4 {
-    geom.Mat4.look_at(cam.eye, cam.target, cam.up)
+    let v = geom.Mat4.look_at(cam.eye, cam.target, cam.up)
+    match cam.mirror {
+        .Some(pl) => geom.Mat4.mul(v, mirror_matrix(pl)),
+        .None => v
+    }
 }
 
 /// Metal clip-space perspective projection (`geom.Mat4.perspective`: NDC x/y in
 /// `[-1, 1]`, clip z in `[0, 1]`, near maps to 0 and far to 1). `aspect` is
-/// `width / height` in pixels.
+/// `width / height` in pixels. With `Camera.mirror = .Some(plane)` the near
+/// plane is replaced by the mirror plane (`oblique_clip`), so a mirrored pass
+/// draws only the reflected half-space (v0.33.0).
 pub fn Camera.projection(cam: Camera, aspect: f32) -> geom.Mat4 {
-    geom.Mat4.perspective(cam.fov_y_rad, aspect, cam.near, cam.far)
+    let p = geom.Mat4.perspective(cam.fov_y_rad, aspect, cam.near, cam.far)
+    match cam.mirror {
+        .Some(pl) => oblique_clip(p, plane_in_view(Camera.view(cam), pl)),
+        .None => p
+    }
 }
 
 /// Combined `projection * view`: applies the view matrix first, so

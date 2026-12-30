@@ -1,0 +1,749 @@
+/// Wave 16 Phase 0 KL — gpu3d v0.33.0 verification:
+/// - KL1 decal plane-clip fix (KI-W15-2): the decal gate reconstructs the scene
+///   view-space z from the **effective** projection row-2 of `view_proj`/`view`
+///   (pitched/yawed cameras), the pure `decal_view_z` mirror, and decal draws on
+///   velocity / combined G-buffer+velocity targets (colour only).
+/// - KL2 `RenderTarget.color_texture`.
+/// - KL3 planar fragment gate (`PlanarRefl.plane`/`epsilon_m`) + mirror-pass
+///   support (`Camera.mirrored`, `Camera.mirror_matrix`, `set_reflect_pass`).
+/// Defaults stay byte-identical to v0.32.0 (the pinned-hash tests run unchanged
+/// in the same suite).
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w33_absf(a: f32) -> f32 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w33_absd(a: f64) -> f64 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w33_px(img: png.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * img.w + x) * 4u64
+    [img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64], img.rgba[at + 3u64]]
+}
+
+priv fn w33_out(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Quad in the plane z = `z`, half-size `half`, normal +Z, UV 0..1.
+priv fn w33_quad_z(ctx: GpuContext, half: f32, z: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(half)
+    pos.push(z)
+    pos.push(half)
+    pos.push(-half)
+    pos.push(z)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Horizontal quad in the plane y = `y`, half-size `half`, normal +Y.
+priv fn w33_floor(ctx: GpuContext, half: f32, y: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push(-half)
+    pos.push(y)
+    pos.push(-half)
+    pos.push(-half)
+    pos.push(y)
+    pos.push(half)
+    pos.push(half)
+    pos.push(y)
+    pos.push(-half)
+    pos.push(half)
+    pos.push(y)
+    pos.push(half)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(0.0)
+        nrm.push(1.0)
+        nrm.push(0.0)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Quad whose geometric normal is +Z rotated 60 degrees toward +X
+/// (n = (sin 60, 0, cos 60) = (0.866, 0, 0.5)), centred at the origin.
+priv fn w33_quad_60(ctx: GpuContext, half: f32) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    // u = +Y, v = u x n = (0.5, 0, -0.866); v x u = n (front face outward).
+    let nx = 0.8660254
+    let nz = 0.5
+    let ux = 0.0
+    let uy = 1.0
+    let uz = 0.0
+    let vx = 0.5
+    let vy = 0.0
+    let vz = -0.8660254
+    let pos = Vec.with_capacity<f32>(12u64)
+    pos.push((-ux - vx) * half)
+    pos.push((-uy - vy) * half)
+    pos.push((-uz - vz) * half)
+    pos.push((-ux + vx) * half)
+    pos.push((-uy + vy) * half)
+    pos.push((-uz + vz) * half)
+    pos.push((ux - vx) * half)
+    pos.push((uy - vy) * half)
+    pos.push((uz - vz) * half)
+    pos.push((ux + vx) * half)
+    pos.push((uy + vy) * half)
+    pos.push((uz + vz) * half)
+    let nrm = Vec.with_capacity<f32>(12u64)
+    for _ in 0..4u64 {
+        nrm.push(nx)
+        nrm.push(0.0)
+        nrm.push(nz)
+    }
+    let uv = Vec.with_capacity<f32>(8u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(3u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Single triangle in the z = 0 plane (winding decides front/back).
+priv fn w33_tri(ctx: GpuContext) -> Mesh needs { gpu3d.GpuMetal } fails { GpuError } {
+    let pos = Vec.with_capacity<f32>(9u64)
+    pos.push(-1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(-1.0)
+    pos.push(0.0)
+    pos.push(0.0)
+    pos.push(1.0)
+    pos.push(0.0)
+    let nrm = Vec.with_capacity<f32>(9u64)
+    for _ in 0..3u64 {
+        nrm.push(0.0)
+        nrm.push(0.0)
+        nrm.push(1.0)
+    }
+    let uv = Vec.with_capacity<f32>(6u64)
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(0.5)
+    uv.push(1.0)
+    let idx = Vec.with_capacity<u32>(3u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    ctx.mesh(pos.view_of(), nrm.view_of(), uv.view_of(), idx.view_of())?
+}
+
+/// Emissive-only material so the pixel value *is* the colour.
+priv fn w33_emit(r: f32, g: f32, b: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [r, g, b]
+    o.cull_back = false
+    o
+}
+
+/// Solid `w x h` RGBA8 texture (sRGB upload).
+priv fn w33_solid_tex(ctx: GpuContext, w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    let n = w * h * 4u64
+    let bytes = Vec.with_capacity<u8>(n)
+    for _ in 0..(w * h) {
+        bytes.push(r)
+        bytes.push(g)
+        bytes.push(b)
+        bytes.push(a)
+    }
+    ctx.texture(bytes.view_of(), w, h, true)?
+}
+
+/// Orbit camera at `yaw_deg` / `pitch_deg` (pitch > 0 = eye above the target),
+/// distance `dist` metres, looking at the origin.
+priv fn w33_orbit_cam(yaw_deg: f64, pitch_deg: f64, dist: f64, far: f32) -> Camera {
+    let o = Orbit.new(
+        (yaw_deg * 3.14159265358979 / 180.0).to_f32(),
+        (pitch_deg * 3.14159265358979 / 180.0).to_f32(),
+        dist.to_f32(),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+    )
+    orbit_camera(o, 0.9f32, 0.1, far)
+}
+
+priv fn w33_cam_z() -> Camera {
+    Camera.new(
+        geom.Vec3.new(0.0, 0.0, 4.0),
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        0.9f32,
+        0.1,
+        200.0,
+    )
+}
+
+priv fn w33_mat4_same(a: geom.Mat4, b: geom.Mat4, eps: f64) -> bool {
+    let ok = 1u64
+    for i in 0..16u64 {
+        if w33_absd(a.m[i].to_f64() - b.m[i].to_f64()) > eps {
+            ok = 0u64
+        }
+    }
+    ok == 1u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// KL1 — pure decal reconstruction
+// ---------------------------------------------------------------------------------------------
+
+test "wave33 pure: decal_view_z recovers the effective projection row on a pitched/yawed camera" {
+  provide { std.sys.Host } {
+    let cam = w33_orbit_cam(47.0, 30.0, 50.0, 200.0)
+    let aspect = 64.0f32 / 48.0f32
+    let v = Camera.view(cam)
+    let vp = Camera.view_projection(cam, aspect)
+    let pts: [[f32; 3]; 4] = [[1.0, 0.0, -7.0], [-3.0, 0.0, 2.0], [0.0, 0.0, 0.0], [5.0, 1.5, -12.0]]
+    let max_err = 0.0f64
+    let old_err = 0.0f64
+    for i in 0..4u64 {
+        let p: [f32; 4] = [pts[i][0], pts[i][1], pts[i][2], 1.0]
+        let clip = geom.Mat4.transform_homogeneous(vp, p)
+        let depth = clip[2].to_f64() / clip[3].to_f64()
+        let zview = geom.Mat4.transform_homogeneous(v, p)[2].to_f64()
+        let z = decal_view_z(depth, vp, v)
+        let e = w33_absd(z - zview)
+        if e > max_err {
+            max_err = e
+        }
+        // The v0.30 form (VP[2][2] / VP[3][2] directly) is only right for a
+        // camera looking straight down -Z; on this camera it is clearly wrong.
+        let a_old = vp.m[10].to_f64()
+        let b_old = vp.m[14].to_f64() - a_old * v.m[14].to_f64()
+        let z_old = -b_old / (depth + a_old)
+        let eo = w33_absd(z_old - zview)
+        if eo > old_err {
+            old_err = eo
+        }
+    }
+    assert max_err < 1.0e-3
+    assert old_err > 0.05
+    // Axis-aligned camera: new and old agree (the wave30 `bz = 1` case).
+    let cam2 = w33_cam_z()
+    let v2 = Camera.view(cam2)
+    let vp2 = Camera.view_projection(cam2, aspect)
+    let clip2 = geom.Mat4.transform_homogeneous(vp2, [0.3, 0.2, -2.0, 1.0])
+    let d2 = clip2[2].to_f64() / clip2[3].to_f64()
+    let z2 = geom.Mat4.transform_homogeneous(v2, [0.3, 0.2, -2.0, 1.0])[2].to_f64()
+    let a2_old = vp2.m[10].to_f64()
+    let b2_old = vp2.m[14].to_f64() - a2_old * v2.m[14].to_f64()
+    assert w33_absd(decal_view_z(d2, vp2, v2) - z2) < 1.0e-4
+    assert w33_absd((-b2_old / (d2 + a2_old)) - z2) < 1.0e-4
+    w33_out("w33 decal_view_z max_err=${max_err} old_err=${old_err} axis_ok=1\n")
+  }
+}
+
+test "wave33 decal pitched camera: coplanar passes, 2*epsilon front/behind discard, epsilon 0.5 passes" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let cam = w33_orbit_cam(47.0, 30.0, 50.0, 200.0)
+        // 1x depth pre-pass of the floor at y = 0.
+        let prepass = ctx.depth_target(w, h)?
+        let floor = w33_floor(ctx, 60.0, 0.0)?
+        let o0 = MeshOpts.default()
+        prepass.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        prepass.draw_mesh_depth(floor, cam, o0)?
+        prepass.end_frame()?
+        let dt = prepass.depth_texture()?
+        let main = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 4u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let decal = w33_emit(1.0, 0.0, 0.0)
+        decal.depth_write = false
+        decal.decal_depth_equal = true
+        let coplanar = w33_floor(ctx, 5.0, 0.0)?
+        let in_front = w33_floor(ctx, 5.0, 0.04)?
+        let behind = w33_floor(ctx, 5.0, -0.04)?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        // (a) coplanar within epsilon 0.02 -> drawn
+        ctx.set_decal_depth(.Some(dt), 0.02)?
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(coplanar, cam, decal)?
+        main.end_frame()?
+        let a = main.readback_rgba16f()?
+        assert a[px] > 0.5
+        // (b) 2*epsilon in front -> discarded
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(in_front, cam, decal)?
+        main.end_frame()?
+        let b = main.readback_rgba16f()?
+        assert b[px] < 0.01
+        // (c) 2*epsilon behind -> discarded
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(behind, cam, decal)?
+        main.end_frame()?
+        let c = main.readback_rgba16f()?
+        assert c[px] < 0.01
+        // (d) epsilon 0.5 -> the 0.04 m off-plane quad passes
+        ctx.set_decal_depth(.Some(dt), 0.5)?
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(behind, cam, decal)?
+        main.end_frame()?
+        let d = main.readback_rgba16f()?
+        assert d[px] > 0.5
+        // (e) ungated control: the same behind quad draws with the flag off
+        let plain = w33_emit(1.0, 0.0, 0.0)
+        main.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        main.draw_mesh(behind, cam, plain)?
+        main.end_frame()?
+        let e = main.readback_rgba16f()?
+        assert e[px] > 0.5
+        w33_out("w33 decal pitched coplanar=${a[px]} front=${b[px]} behind=${c[px]} eps05=${d[px]} ungated=${e[px]}\n")
+        ctx.clear_decal_depth()?
+        dt.release(ctx)?
+        coplanar.release(ctx)?
+        in_front.release(ctx)?
+        behind.release(ctx)?
+        floor.release(ctx)?
+        main.release()?
+        prepass.release()?
+        ctx.drop()
+    }
+}
+
+test "wave33 decal on velocity and combined gbuffer+velocity targets writes colour only" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let cam = w33_orbit_cam(47.0, 30.0, 50.0, 200.0)
+        let prepass = ctx.depth_target(w, h)?
+        let floor = w33_floor(ctx, 60.0, 0.0)?
+        let o0 = MeshOpts.default()
+        prepass.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        prepass.draw_mesh_depth(floor, cam, o0)?
+        prepass.end_frame()?
+        let dt = prepass.depth_texture()?
+        let vp = Camera.view_projection(cam, w.to_f32() / h.to_f32())
+        let prev = w33_orbit_cam(47.0, 30.0, 50.5, 200.0)
+        let vp_prev = Camera.view_projection(prev, w.to_f32() / h.to_f32())
+        let vz = velocity_uniform_floats(vp_prev, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        let recv = MeshOpts.default()
+        recv.sun_dir = geom.Vec3.new(0.0, 1.0, 0.0)
+        recv.sun_color = [0.0, 0.5, 0.0]
+        recv.ambient = [0.0, 0.2, 0.0]
+        recv.cull_back = false
+        let decal = w33_emit(1.0, 0.0, 0.0)
+        decal.depth_write = false
+        decal.decal_depth_equal = true
+        let decal_quad = w33_floor(ctx, 5.0, 0.0)?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        let pidx = (h / 2u64) * w + (w / 2u64)
+        // ---- velocity-only target ----
+        let vo = TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false }
+        let vt = ctx.target_opts(vo)?
+        let ctrl = ctx.target_opts(vo)?
+        // control: receiver only (velocity on)
+        ctx.set_velocity(vz.view_of(), true)?
+        ctrl.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        ctrl.draw_mesh(floor, cam, recv)?
+        ctrl.end_frame()?
+        let ctrl_vel = ctrl.readback_velocity()?
+        let ctrl_col = ctrl.readback_rgba16f()?
+        // receiver then decal in the same frame (velocity still on: the library
+        // forces the decal draw's velocity flag off and writes colour only)
+        ctx.set_decal_depth(.Some(dt), 0.02)?
+        vt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        vt.draw_mesh(floor, cam, recv)?
+        vt.draw_mesh(decal_quad, cam, decal)?
+        vt.end_frame()?
+        let vel = vt.readback_velocity()?
+        let col = vt.readback_rgba16f()?
+        assert col[px] > 0.5
+        assert col[px + 1u64] < 0.05
+        assert ctrl_col[px + 1u64] > 0.2
+        assert w33_absf(vel[pidx * 2u64] - ctrl_vel[pidx * 2u64]) < 1.0e-6
+        assert w33_absf(vel[pidx * 2u64 + 1u64] - ctrl_vel[pidx * 2u64 + 1u64]) < 1.0e-6
+        let vmag = w33_absf(vel[pidx * 2u64]) + w33_absf(vel[pidx * 2u64 + 1u64])
+        assert vmag > 1.0e-5
+        // ---- combined G-buffer + velocity target ----
+        let co = TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: true }
+        let gb = ctx.target_opts(co)?
+        let gctrl = ctx.target_opts(co)?
+        ctx.set_velocity(vz.view_of(), true)?
+        gctrl.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        gctrl.draw_mesh(floor, cam, recv)?
+        gctrl.end_frame()?
+        let gn_c = gctrl.gb_normal()?
+        let gv_c = gctrl.readback_velocity()?
+        ctx.set_decal_depth(.Some(dt), 0.02)?
+        gb.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        gb.draw_mesh(floor, cam, recv)?
+        gb.draw_mesh(decal_quad, cam, decal)?
+        gb.end_frame()?
+        let gcol = gb.readback_rgba16f()?
+        let gn = gb.gb_normal()?
+        let gvel = gb.readback_velocity()?
+        assert gcol[px] > 0.5
+        assert gcol[px + 1u64] < 0.05
+        assert w33_absf(gn[px + 1u64] - gn_c[px + 1u64]) < 1.0e-6
+        assert w33_absf(gn[px + 2u64] - gn_c[px + 2u64]) < 1.0e-6
+        assert w33_absf(gvel[pidx * 2u64] - gv_c[pidx * 2u64]) < 1.0e-6
+        assert w33_absf(gvel[pidx * 2u64 + 1u64] - gv_c[pidx * 2u64 + 1u64]) < 1.0e-6
+        w33_out("w33 decal velocity col=${col[px]} vel_du=${vel[pidx * 2u64]} ctrl_du=${ctrl_vel[pidx * 2u64]} gb_nz=${gn[px + 2u64]} gb_ctrl_nz=${gn_c[px + 2u64]}\n")
+        ctx.clear_decal_depth()?
+        dt.release(ctx)?
+        decal_quad.release(ctx)?
+        floor.release(ctx)?
+        vt.release()?
+        ctrl.release()?
+        gb.release()?
+        gctrl.release()?
+        prepass.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// KL2 — color_texture
+// ---------------------------------------------------------------------------------------------
+
+test "wave33 color_texture: round trip, depth_only typed error, released target typed error" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 24u64
+        let src = ctx.target(w, h)?
+        let quad = w33_quad_z(ctx, 1.0, 0.0)?
+        let cam = w33_cam_z()
+        // A: emissive quad (0.2, 0.4, 0.6)
+        src.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        src.draw_mesh(quad, cam, w33_emit(0.2, 0.4, 0.6))?
+        src.end_frame()?
+        let pa = w33_px(src.readback_rgba8()?, w / 2u64, h / 2u64)
+        // B: sample A's colour texture as albedo under full white sun.
+        let dst = ctx.target(w, h)?
+        let tex = src.color_texture()?
+        assert tex.w == w && tex.h == h && tex.srgb
+        let o = MeshOpts.default()
+        o.albedo = .Some(tex)
+        o.sun_dir = geom.Vec3.new(0.0, 0.0, 1.0)
+        o.sun_color = [1.0, 1.0, 1.0]
+        o.ambient = [0.0, 0.0, 0.0]
+        o.roughness = 1.0
+        o.specular = 0.0
+        o.cull_back = false
+        dst.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        dst.draw_mesh(quad, cam, o)?
+        dst.end_frame()?
+        let pb = w33_px(dst.readback_rgba8()?, w / 2u64, h / 2u64)
+        assert pa[0] > 100u8 && pa[2] > 140u8
+        assert pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2]
+        // Fails for a depth-only target (no colour attachment).
+        let dep = ctx.depth_target(8u64, 8u64)?
+        let e_dep = try { let _ = dep.color_texture()?; 0u64 } catch {
+            GpuError.UnsupportedFormat { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_dep == 1u64
+        // Fails for a released target.
+        let gone = ctx.target(8u64, 8u64)?
+        gone.release()?
+        let e_gone = try { let _ = gone.color_texture()?; 0u64 } catch {
+            GpuError.BadHandle { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_gone == 1u64
+        // Releasing the wrapper never frees the target's own attachment.
+        tex.release(ctx)?
+        dst.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        dst.draw_mesh(quad, cam, w33_emit(0.1, 0.2, 0.3))?
+        dst.end_frame()?
+        let pa2 = w33_px(src.readback_rgba8()?, w / 2u64, h / 2u64)
+        assert pa2 == pa
+        w33_out("w33 color_texture px=${pa[0]},${pa[1]},${pa[2]} sample=${pb[0]},${pb[1]},${pb[2]} depth_err=${e_dep} released_err=${e_gone}\n")
+        dep.release()?
+        src.release()?
+        dst.release()?
+        quad.release(ctx)?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// KL3 — planar fragment gate + mirror pass
+// ---------------------------------------------------------------------------------------------
+
+/// Glass material for the planar gate: env reflection on, diffuse/sun off.
+priv fn w33_glass(env_reflect: f32) -> MeshOpts {
+    let o = MeshOpts.default()
+    o.sun_color = [0.0, 0.0, 0.0]
+    o.ambient = [0.0, 0.0, 0.0]
+    o.emissive = [0.0, 0.0, 0.0]
+    o.roughness = 0.0
+    o.specular = 0.5
+    o.metallic = 0.0
+    o.env_reflect = env_reflect
+    o.planar_reflect = true
+    o.cull_back = false
+    o
+}
+
+test "wave33 planar gate: coplanar replaces env, off-plane and 60-degree normals keep env, plane .None additive" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let cam = w33_cam_z()
+        let vp = Camera.view_projection(cam, w.to_f32() / h.to_f32())
+        // Analytic env: black horizon/ground at this view, blue zenith.
+        ctx.set_env([0.0, 0.0, 0.8], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?
+        let mirror = w33_solid_tex(ctx, 8u64, 8u64, 255u8, 0u8, 0u8, 255u8)?
+        let glass = w33_glass(1.0)
+        let coplanar = w33_quad_z(ctx, 1.0, 0.0)?
+        let off_plane = w33_quad_z(ctx, 1.0, 0.3)?
+        let tilted = w33_quad_60(ctx, 1.0)?
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        // No planar binding: pure env (near black at this view).
+        ctx.clear_planar()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(coplanar, cam, glass)?
+        rt.end_frame()?
+        let env_only = rt.readback_rgba16f()?
+        assert env_only[px] < 0.01
+        // plane = .None: v0.32 additive hook (mirror * 0.04 Fresnel).
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 1.0, plane: .None, epsilon_m: 0.0 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(coplanar, cam, glass)?
+        rt.end_frame()?
+        let additive = rt.readback_rgba16f()?
+        assert additive[px] > 0.02
+        // plane = the quad's plane (epsilon 0.1): coplanar fragment takes the mirror.
+        let plane: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 1.0, plane: .Some(plane), epsilon_m: 0.1 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(coplanar, cam, glass)?
+        rt.end_frame()?
+        let gated = rt.readback_rgba16f()?
+        // The env-term replacement (Fenv = 0.02) is smaller than the v0.32
+        // additive hook (Fp = 0.04) — proves the gated path, not the additive one.
+        assert gated[px] > 0.015
+        assert gated[px] < additive[px] - 0.005
+        assert gated[px + 1u64] < 0.01
+        // 0.3 m off-plane parallel fragment keeps the env term (epsilon 0.1).
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(off_plane, cam, glass)?
+        rt.end_frame()?
+        let off = rt.readback_rgba16f()?
+        assert off[px] < 0.01
+        // epsilon 0.5 admits the same 0.3 m offset.
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 1.0, plane: .Some(plane), epsilon_m: 0.5 }))?
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(off_plane, cam, glass)?
+        rt.end_frame()?
+        let off_eps = rt.readback_rgba16f()?
+        assert off_eps[px] > 0.015
+        // 60-degree normal fragment keeps the env term (dot 0.5 < 0.6).
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(tilted, cam, glass)?
+        rt.end_frame()?
+        let tilt = rt.readback_rgba16f()?
+        assert tilt[px] < 0.01
+        // Validation: NaN plane / negative epsilon are BadInput.
+        let e_p = try {
+            ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 1.0, plane: .Some([0.0, 0.0, 0.0, 0.0 / 0.0]), epsilon_m: 0.5 }))?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_p == 1u64
+        let e_eps = try {
+            ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 1.0, plane: .Some(plane), epsilon_m: -0.1 }))?
+            0u64
+        } catch {
+            GpuError.BadInput { .. } => 1u64
+            _ => 2u64
+        }
+        assert e_eps == 1u64
+        w33_out("w33 planar env=${env_only[px]} additive=${additive[px]} gated=${gated[px]} off=${off[px]} tilt=${tilt[px]} bad_plane=${e_p} bad_eps=${e_eps}\n")
+        ctx.clear_planar()
+        ctx.set_env([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])?
+        mirror.release(ctx)?
+        coplanar.release(ctx)?
+        off_plane.release(ctx)?
+        tilted.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "wave33 planar + velocity / gb_vel draws render the planar term" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 64u64
+        let h = 48u64
+        let cam = w33_cam_z()
+        let vp = Camera.view_projection(cam, w.to_f32() / h.to_f32())
+        let vz = velocity_uniform_floats(vp, 0.0, 0.0, 0.0, 0.0, 1.0 / w.to_f32(), 1.0 / h.to_f32(), true)
+        ctx.set_env([0.0, 0.0, 0.8], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?
+        let mirror = w33_solid_tex(ctx, 8u64, 8u64, 255u8, 0u8, 0u8, 255u8)?
+        let glass = w33_glass(1.0)
+        let quad = w33_quad_z(ctx, 1.0, 0.0)?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        let plane: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
+        ctx.set_planar(.Some(PlanarRefl { vp_mirror: vp, tex: mirror, strength: 1.0, plane: .Some(plane), epsilon_m: 0.5 }))?
+        // velocity target
+        let vt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: false })?
+        ctx.set_velocity(vz.view_of(), true)?
+        vt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        vt.draw_mesh(quad, cam, glass)?
+        vt.end_frame()?
+        let vcol = vt.readback_rgba16f()?
+        assert vcol[px] > 0.015
+        assert vcol[px + 1u64] < 0.01
+        // combined gb+vel target
+        let gb = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: true, depth_only: false, velocity: true, gbuffer: true })?
+        ctx.set_velocity(vz.view_of(), true)?
+        gb.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        gb.draw_mesh(quad, cam, glass)?
+        gb.end_frame()?
+        let gcol = gb.readback_rgba16f()?
+        assert gcol[px] > 0.015
+        assert gcol[px + 1u64] < 0.01
+        let gn = gb.gb_normal()?
+        assert w33_absf(gn[px + 2u64] - 1.0) < 0.02
+        w33_out("w33 planar vel_col=${vcol[px]} gbvel_col=${gcol[px]} gb_nz=${gn[px + 2u64]}\n")
+        ctx.clear_planar()
+        ctx.set_env([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])?
+        mirror.release(ctx)?
+        quad.release(ctx)?
+        vt.release()?
+        gb.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// KL3 — mirror camera + winding flip
+// ---------------------------------------------------------------------------------------------
+
+test "wave33 mirror camera: matrix involutive, view composition, mirror plane clips, degenerate plane identity" {
+  provide { std.sys.Host } {
+    let cam = w33_cam_z()
+    let plane: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
+    let m = mirror_matrix(plane)
+    let mm = geom.Mat4.mul(m, m)
+    assert w33_mat4_same(mm, geom.Mat4.identity(), 1.0e-5)
+    // view(mirrored) == view(cam) * mirror_matrix
+    let mc = Camera.mirrored(cam, plane)
+    let expect = geom.Mat4.mul(Camera.view(cam), m)
+    assert w33_mat4_same(Camera.view(mc), expect, 1.0e-4)
+    // The mirror camera's projection is oblique-clipped at the plane: a point
+    // on the plane maps to clip z ~ 0.
+    let aspect = 64.0f32 / 48.0f32
+    let vp = Camera.view_projection(mc, aspect)
+    let on_plane = geom.Mat4.transform_homogeneous(vp, [1.0, 2.0, 0.0, 1.0])
+    assert w33_absd(on_plane[2].to_f64() / on_plane[3].to_f64()) < 1.0e-3
+    // Degenerate plane: zero-normal mirror is an ordinary camera.
+    let zero = Camera.mirrored(cam, [0.0, 0.0, 0.0, 0.0])
+    assert w33_mat4_same(Camera.view(zero), Camera.view(cam), 1.0e-6)
+    assert w33_mat4_same(Camera.projection(zero, aspect), Camera.projection(cam, aspect), 1.0e-6)
+    // normalised plane helper
+    let n = mirror_plane_norm([0.0, 0.0, 4.0, 2.0])
+    assert w33_absf(n[2] - 1.0) < 1.0e-6 && w33_absf(n[3] - 0.5) < 1.0e-6
+    w33_out("w33 mirror involutive=1 clip_z=${on_plane[2] / on_plane[3]} norm=${n[2]},${n[3]}\n")
+  }
+}
+
+test "wave33 set_reflect_pass flips front-face winding (culled without, drawn with)" {
+    provide { std.sys.Host, gpu3d.GpuMetal } {
+        let ctx = GpuContext.new()?
+        let w = 32u64
+        let h = 24u64
+        let cam = w33_cam_z()
+        let tri = w33_tri(ctx)?
+        let o = w33_emit(1.0, 0.0, 0.0)
+        o.cull_back = true
+        let rt = ctx.target_opts(TargetOpts { w: w, h: h, format: .Rgba16f, samples: 1u64, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?
+        let px = ((h / 2u64) * w + (w / 2u64)) * 4u64
+        assert !ctx.reflect_pass_on()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(tri, cam, o)?
+        rt.end_frame()?
+        let normal = rt.readback_rgba16f()?
+        ctx.set_reflect_pass(true)?
+        assert ctx.reflect_pass_on()
+        rt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        rt.draw_mesh(tri, cam, o)?
+        rt.end_frame()?
+        let flipped = rt.readback_rgba16f()?
+        ctx.set_reflect_pass(false)?
+        assert !ctx.reflect_pass_on()
+        // Exactly one of the two orientations is front-facing under culling.
+        let a_on = if normal[px] > 0.5 { 1u64 } else { 0u64 }
+        let b_on = if flipped[px] > 0.5 { 1u64 } else { 0u64 }
+        assert a_on + b_on == 1u64
+        w33_out("w33 reflect_pass normal_drawn=${a_on} flipped_drawn=${b_on}\n")
+        tri.release(ctx)?
+        rt.release()?
+        ctx.drop()
+    }
+}

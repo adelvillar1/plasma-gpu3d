@@ -1099,3 +1099,49 @@ v030 gb_vel plain=0.7787500508129597/1.2443166924640536 gb=1.3511666329577565/3.
 - **Combined target cost:** G-buffer + velocity in one pass is **+0.20 ms min vs the G-buffer-only target** (+0.77 ms vs the plain colour target) at 6 overdraw draws; the v0.25 G-buffer baseline row measured +0.027 ms for the five attachments alone on its lighter scene, so the extra `RG16F` attachment plus the velocity vertex path is the +0.2 ms. Absolute minima (1.55 ms) move with host load (avg columns are 1.6–2.5× the minima under load 78).
 - **Decal pass:** one depth-equal decal draw = **0.34 ms min / 0.35 ms avg** at 1280×880 into a 4× MSAA target, including the per-fragment depth sample + view-z reconstruction (the 1× prepass that produces the gate depth is not counted).
 - Determinism: the decal test draws the same frame twice and reads identical RGBA16F; combined-target TAA output is byte-identical to the separate velocity path (12,288 bytes) in `tests/wave30_tests.blood`.
+
+## v0.31.0 — compressed textures (no new scene; opt-in, defaults byte-identical)
+
+No bench scene was added: BC7/BC5/BC4 upload is a first-frame/upload-path
+feature whose cost is texture decode + `replaceRegion` per pre-baked level
+(measured in the app pass), and every default render path is byte-identical to
+v0.30.0 (all 199 prior tests and pinned hashes unchanged). Evidence is the
+correctness row instead: BC7/BC5/BC4 solid-block textures render at **PSNR 99.0
+dB / max diff 0** against their RGBA8 twins; `.bcn` container round trip 107 B
+deterministic; bindless BCn draw max diff 0; RT material slices reject a BCn
+source `.UnsupportedFormat`; `normal_xy_only` on-vs-off 0 → 192 DN under a +Z
+sun. 203/203 tests. Limits: KI-105..107.
+
+## v0.32.0 — two-cascade shadows + `ToneCurve`/`ToneLook` (no new scene; opt-in, defaults byte-identical)
+
+No new bench scene: both features are opt-in and the default `.AcesR160` /
+`cascades = 1` paths are byte-identical to v0.31.0 (all 203 prior tests and
+pinned hashes unchanged; 206/206). The cost of a second cascade is one extra
+depth encoder + command buffer per shadow pass and +16 MiB at 2048² (KI-109);
+the shadow-map GPU time is reported by `ShadowMap.gpu_ms` (sums both passes)
+and measured in the app pass, where the cascade A/B lives. Correctness rows:
+cascade selection (inside near == near-only map, outside == far-only map, maps
+differ by 16 px, shadow 137 DN), config validation, ACES default byte-identical,
+AgX ramp monotone 16 → 243 DN, `Some(identity)` == `.None` (diff 0), look diff
+54 DN.
+
+## v0.33.0 — decal plane-clip fix, `color_texture`, planar gate (no new scene; defaults byte-identical)
+
+No new bench scene: every default render path is byte-identical to v0.32.0
+(all 206 prior tests and pinned hashes unchanged; 214/214). The decal draw cost
+is unchanged from v0.30 (0.34 ms min for one depth-equal decal draw at
+1280×880, measured on a loaded host — BENCH §v0.30.0); the v0.33 change is the
+view-z reconstruction (two row dots instead of two scalar reads, immeasurable)
+and an added PSO variant only for decal draws into velocity/combined targets.
+The planar gate is three extra comparisons + one texture sample inside the env
+branch only when `plane = .Some` and the draw has bit 32768; `plane = .None`
+takes the exact v0.32 additive path (no new instructions on non-planar draws).
+
+Correctness rows (`tests/wave33_tests.blood`, 8 tests, release):
+`decal_view_z` max err 0.00055 m on a yaw 47° / 30°-down / 50 m camera (the
+v0.30 form errs 3.52 m); coplanar decal 1.0, 2ε front/behind 0.0, ε 0.5 1.0;
+decal on a velocity target keeps the receiver's velocity (0.05008 bit-equal)
+and on a combined target keeps the G-buffer; `color_texture` round trip
+124,170,203; planar coplanar 0.01999 (env replacement) vs additive 0.03998,
+off-plane 0.3 m / 60° normal 0.0, ε 0.5 admits 0.3 m; mirror matrix involutive,
+plane → clip z 0; `set_reflect_pass` flips exactly one winding.

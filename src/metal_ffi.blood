@@ -56,9 +56,13 @@ pub extern service GpuMetal {
     fn gpu3d_ctx_velocity_on(ctx: u64) -> i64 = "gpu3d_ctx_velocity_on"
     fn gpu3d_ctx_set_jitter(ctx: u64, jx: f32, jy: f32) -> i64 = "gpu3d_ctx_set_jitter"
     fn gpu3d_ctx_jitter(ctx: u64, mut out: [f32]) -> i64 = "gpu3d_ctx_jitter"
-    // v0.19.0: planar reflection hook (params[0] = strength, params[1..17] = vp_mirror).
+    // v0.19.0: planar reflection hook (params[0] = strength, params[1..17] = vp_mirror;
+    // v0.33.0 appends params[17] = plane_on, [18] = epsilon_m, [19..23] = plane [a,b,c,d]).
     fn gpu3d_ctx_set_planar(ctx: u64, tex_id: u64, params: [f32]) -> i64 = "gpu3d_ctx_set_planar"
     fn gpu3d_ctx_planar_on(ctx: u64) -> i64 = "gpu3d_ctx_planar_on"
+    // v0.33.0: mirrored-pass winding flip (context state, lit mesh draws only).
+    fn gpu3d_ctx_set_reflect_pass(ctx: u64, on: u64) -> i64 = "gpu3d_ctx_set_reflect_pass"
+    fn gpu3d_ctx_reflect_pass(ctx: u64) -> i64 = "gpu3d_ctx_reflect_pass"
     // v0.20.0: classic MTLBinaryArchive pipeline cache + async RT warm.
     fn gpu3d_ctx_archive_enable(ctx: u64, path: [u8]) -> i64 = "gpu3d_ctx_archive_enable"
     fn gpu3d_ctx_archive_save(ctx: u64) -> i64 = "gpu3d_ctx_archive_save"
@@ -143,6 +147,8 @@ pub extern service GpuMetal {
     // v0.30.0: wrap a target's velocity/depth attachment as a Texture object.
     fn gpu3d_target_velocity_texture(ctx: u64, id: u64) -> i64 = "gpu3d_target_velocity_texture"
     fn gpu3d_target_depth_texture(ctx: u64, id: u64) -> i64 = "gpu3d_target_depth_texture"
+    // v0.33.0: wrap a target's colour attachment 0 as a Texture object.
+    fn gpu3d_target_color_texture(ctx: u64, id: u64) -> i64 = "gpu3d_target_color_texture"
     // v0.30.0: decal depth-equal gate (1x scene depth + epsilon metres).
     fn gpu3d_ctx_set_decal_depth(ctx: u64, tex_id: u64, epsilon_m: f32) -> i64 = "gpu3d_ctx_set_decal_depth"
     fn gpu3d_ctx_decal_on(ctx: u64) -> i64 = "gpu3d_ctx_decal_on"

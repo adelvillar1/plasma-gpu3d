@@ -814,15 +814,25 @@ pub fn RenderTarget.readback_velocity(rt: RenderTarget) -> Vec<f32> needs { gpu3
 
 // --- v0.19.0: planar reflection hook ------------------------------------------
 
-/// Planar reflection binding for `GpuContext.set_planar` (v0.19.0): a mirrored
-/// scene render (`tex`, typically a half-res `Rgba16f`/`Srgba8` target produced
-/// by rendering the scene with a mirrored camera and `oblique_clip`) sampled by
-/// screen UV in the lit/glass path with a Fresnel weight.
+/// Planar reflection binding for `GpuContext.set_planar` (v0.19.0; v0.33.0
+/// adds the per-fragment plane gate): a mirrored scene render (`tex`,
+/// typically a half-res `Rgba16f`/`Srgba8` target produced by rendering the
+/// scene with `Camera.mirrored(cam, plane)` — or `oblique_clip` — and read
+/// back through `RenderTarget.color_texture`) sampled by screen UV in the
+/// lit/glass path with a Fresnel weight.
 ///
 /// `vp_mirror` is the mirrored camera's view-projection (the caller renders the
 /// mirror pass with it; gpu3d stores it for inspection and does not re-render).
 /// `tex` must stay alive while bound. `strength` scales the Fresnel-weighted
 /// addition (`>= 0`, finite; recommended 0.5–1.0).
+///
+/// **`plane` + `epsilon_m` (v0.33.0):** when `plane = .Some([a,b,c,d])` (world
+/// plane, unit normal), a fragment whose normal agrees with the plane
+/// (`dot(N, n) > 0.6`) and whose distance to it is `< epsilon_m` metres takes
+/// the mirror sample **in place of** the env term (weighted by the same Fresnel
+/// weight and `strength`); every other fragment keeps the env term. When
+/// `plane = .None` the v0.32 additive behaviour is unchanged (byte-identical
+/// with the defaults). `epsilon_m` is ignored when `plane` is `.None`.
 @derive(Copy)
 pub struct PlanarRefl {
     /// Mirrored camera view-projection (column-major).
@@ -831,24 +841,42 @@ pub struct PlanarRefl {
     pub tex: Texture
     /// Reflection strength multiplier (`>= 0`).
     pub strength: f32
+    /// World reflection plane `[a, b, c, d]` with a unit normal (v0.33.0);
+    /// `.None` = v0.32 additive hook.
+    pub plane: Option<[f32; 4]>
+    /// Per-fragment plane-distance gate in metres (v0.33.0; ignored when
+    /// `plane` is `.None`).
+    pub epsilon_m: f32
 }
 
 /// Binds a planar reflection texture (v0.19.0; default none). Meshes with
-/// `MeshOpts.planar_reflect = true` sample `tex` at the fragment's screen UV,
-/// add `tex.rgb * (0.04 + 0.96 * (1 - N·V)^5) * strength` to the shaded colour.
-/// No mirror pass is encoded by gpu3d: the caller renders the mirrored scene
-/// into `tex` (with `oblique_clip(proj, plane)` as the projection) and binds it
-/// here before the lit draws. Pass `.None` to clear.
+/// `MeshOpts.planar_reflect = true` sample `tex` at the fragment's screen UV.
+/// With `plane = .None` they add
+/// `tex.rgb * (0.04 + 0.96 * (1 - N·V)^5) * strength` (v0.32 behaviour); with
+/// `plane = .Some(..)` fragments on the plane (normal agreement and
+/// `|plane·wpos| < epsilon_m`) replace the env term with the mirror sample
+/// weighted by the same Fresnel term (v0.33.0). No mirror pass is encoded by
+/// gpu3d: the caller renders the mirrored scene into `tex` (with
+/// `Camera.mirrored(cam, plane)` and/or `oblique_clip(proj, plane)` as the
+/// projection), calls `set_reflect_pass(true)` for that pass, and binds the
+/// result here before the lit draws. Pass `.None` to clear.
 ///
-/// Fails `.BadInput` for a non-finite matrix or a NaN/negative strength,
-/// `.BadHandle` for a stale texture/context.
+/// Fails `.BadInput` for a non-finite matrix/plane, a NaN/negative strength or
+/// a NaN/negative epsilon, `.BadHandle` for a stale texture/context.
 pub fn GpuContext.set_planar(ctx: GpuContext, planar: Option<PlanarRefl>) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
     let tid = 0u64
-    let strength = 0.0
+    let strength: f32 = 0.0
     let vp = geom.Mat4.identity()
+    // v0.33.0: [plane_on, epsilon_m, nx, ny, nz, d] after the 17 v0.32 floats.
+    let plane_on: f32 = 0.0
+    let eps: f32 = 0.0
+    let pn: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     match planar {
         .Some(p) => {
             if p.strength - p.strength != 0.0 || p.strength < 0.0 {
+                fail .BadInput
+            }
+            if p.epsilon_m - p.epsilon_m != 0.0 || p.epsilon_m < 0.0 {
                 fail .BadInput
             }
             for i in 0..16u64 {
@@ -860,14 +888,33 @@ pub fn GpuContext.set_planar(ctx: GpuContext, planar: Option<PlanarRefl>) -> () 
             tid = p.tex.id
             strength = p.strength
             vp = p.vp_mirror
+            eps = p.epsilon_m
+            match p.plane {
+                .Some(pl) => {
+                    for i in 0..4u64 {
+                        if pl[i] - pl[i] != 0.0 {
+                            fail .BadInput
+                        }
+                    }
+                    plane_on = 1.0
+                    pn = pl
+                }
+                .None => {}
+            }
         }
         .None => {}
     }
-    let params = Vec.with_capacity<f32>(17u64)
+    let params = Vec.with_capacity<f32>(23u64)
     params.push(strength)
     for i in 0..16u64 {
         params.push(vp.m[i])
     }
+    params.push(plane_on)
+    params.push(eps)
+    params.push(pn[0])
+    params.push(pn[1])
+    params.push(pn[2])
+    params.push(pn[3])
     let rc = GpuMetal.gpu3d_ctx_set_planar(ctx.handle, tid, params)
     if rc < 0i64 {
         fail map_error(rc)
@@ -876,8 +923,8 @@ pub fn GpuContext.set_planar(ctx: GpuContext, planar: Option<PlanarRefl>) -> () 
 
 /// Clears the planar reflection binding (`set_planar(.None)`).
 pub fn GpuContext.clear_planar(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } {
-    let params = Vec.with_capacity<f32>(17u64)
-    for _ in 0..17u64 {
+    let params = Vec.with_capacity<f32>(23u64)
+    for _ in 0..23u64 {
         params.push(0.0)
     }
     let _ = GpuMetal.gpu3d_ctx_set_planar(ctx.handle, 0u64, params)
@@ -886,6 +933,23 @@ pub fn GpuContext.clear_planar(ctx: GpuContext) -> () needs { gpu3d.GpuMetal } {
 /// True when a planar reflection texture is bound (`set_planar(.Some(..))`).
 pub fn GpuContext.planar_on(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
     GpuMetal.gpu3d_ctx_planar_on(ctx.handle) == 1i64
+}
+
+/// Sets the mirrored-pass winding flip (v0.33.0): call `true` around every draw
+/// of a mirrored render (a reflection-view render reverses projected triangle
+/// orientation, so the pass declares clockwise front faces to keep the same
+/// faces visible with back-face culling on) and `false` afterwards. Context
+/// state; only the lit mesh/instanced draw path reads it.
+pub fn GpuContext.set_reflect_pass(ctx: GpuContext, on: bool) -> () needs { gpu3d.GpuMetal } fails { GpuError } {
+    let rc = GpuMetal.gpu3d_ctx_set_reflect_pass(ctx.handle, if on { 1u64 } else { 0u64 })
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+}
+
+/// True when the mirrored-pass winding flip is active (`set_reflect_pass`).
+pub fn GpuContext.reflect_pass_on(ctx: GpuContext) -> bool needs { gpu3d.GpuMetal } {
+    GpuMetal.gpu3d_ctx_reflect_pass(ctx.handle) == 1i64
 }
 
 // --- v0.25.0: G-buffer-lite MRT accessors + RGBA16F readback ------------------
@@ -1014,6 +1078,37 @@ pub fn RenderTarget.velocity_texture(rt: RenderTarget) -> Texture needs { gpu3d.
         w: rt.w,
         h: rt.h,
         srgb: false,
+        mip_levels: 1u64,
+        mip_mode: .None,
+        format: .Rgba8,
+        block_bytes: 4u64,
+        level_bytes: rt.w * rt.h * 4u64,
+    }
+}
+
+/// Adds the target's colour attachment 0 as a `Texture` handle (v0.33.0): the
+/// single-sample colour texture itself (the resolve texture on a 4× MSAA
+/// target), usable wherever a `Texture` is accepted — e.g. bind a rendered
+/// mirror pass as `PlanarRefl.tex` or sample a scene target. The wrapper shares
+/// the target's texture and does not own it: releasing the wrapper never frees
+/// the target's attachment. For an `Rgba16f` target `Texture.format` reports the
+/// closest `TexFormat` (`.Rgba8`) and `block_bytes`/`level_bytes` are the
+/// `w*h*4` accounting placeholder — the actual attachment keeps its HDR format.
+/// Fails `.UnsupportedFormat` for a `depth_only` target (no colour attachment),
+/// `.BadHandle` for a stale target.
+pub fn RenderTarget.color_texture(rt: RenderTarget) -> Texture needs { gpu3d.GpuMetal } fails { GpuError } {
+    if rt.depth_only {
+        fail .UnsupportedFormat
+    }
+    let rc = GpuMetal.gpu3d_target_color_texture(rt.ctx.handle, rt.id)
+    if rc < 0i64 {
+        fail map_error(rc)
+    }
+    Texture {
+        id: rc.to_u64(),
+        w: rt.w,
+        h: rt.h,
+        srgb: rt.format is .Srgba8,
         mip_levels: 1u64,
         mip_mode: .None,
         format: .Rgba8,

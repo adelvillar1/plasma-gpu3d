@@ -1538,3 +1538,34 @@ pub fn RenderTarget.draw_mesh_threadgroups(
         fail map_error(rc)
     }
 }
+
+/// Reconstructs the scene's view-space z from the depth-equal decal gate
+/// (v0.33.0; the pure mirror of the `g3d_mesh_decal_fs` shader math).
+///
+/// `depth` is the sampled Metal `[0, 1]` depth of the scene at the fragment's
+/// screen position; `view_proj` is the **un-jittered** combined view-projection
+/// of the frame that wrote that depth and `view` its view matrix (both
+/// column-major `geom.Mat4`). The effective projection row-2 is recovered from
+/// the bound matrices — `A = dot(VP_row2.xyz, V_row2.xyz)`,
+/// `B = VP_row2.w - A * V_row2.w` — and the result is `-B / (depth + A)`
+/// metres. This is correct for pitched/yawed cameras (the old
+/// `VP[2][2]`/`VP[3][2]` derivation only matched a camera looking straight down
+/// -Z). Returns `0.0` for a vanishing denominator. Row 2 of a column-major
+/// `geom.Mat4` lives at indices `m[2], m[6], m[10], m[14]`.
+pub fn decal_view_z(depth: f64, view_proj: geom.Mat4, view: geom.Mat4) -> f64 {
+    let vp0 = view_proj.m[2].to_f64()
+    let vp1 = view_proj.m[6].to_f64()
+    let vp2 = view_proj.m[10].to_f64()
+    let vp3 = view_proj.m[14].to_f64()
+    let v0 = view.m[2].to_f64()
+    let v1 = view.m[6].to_f64()
+    let v2 = view.m[10].to_f64()
+    let v3 = view.m[14].to_f64()
+    let a = vp0 * v0 + vp1 * v1 + vp2 * v2
+    let b = vp3 - a * v3
+    let den = depth + a
+    if den > -1.0e-12 && den < 1.0e-12 {
+        return 0.0
+    }
+    -b / den
+}
