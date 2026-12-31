@@ -1,0 +1,258 @@
+// gpu3d — pure CPU builders for streak/light-trail ribbons and axis-aligned
+// box / car instance records (v0.37.0). No services, no GPU: every function
+// here is deterministic f64 math → f32 buffers the app uploads itself
+// (`pack_mesh` + `GpuContext.mesh`, or `GpuContext.instance_batch`).
+namespace gpu3d
+
+/// A flat ribbon mesh built by `streak_ribbon` (v0.37.0): `2n` vertices for
+/// `n` trail samples, `2` triangles per non-degenerate segment.
+///
+/// - `positions`: `3` per vertex `(x, y, z)`; every vertex sits at `y = y_m`.
+/// - `normals`: `3` per vertex, all `(0, 1, 0)` (+Y up).
+/// - `uvs`: `2` per vertex — `u = i / (n - 1)` where sample `i` counts from the
+///   newest trail sample (`u = 0`) to the oldest (`u = 1`), and `v = 0` on the
+///   left edge (`p_i + perp * w / 2`) / `v = 1` on the right edge.
+/// - `indices`: `u32` triangle list, wound so every face normal is +Y.
+/// - `tris`: triangle count (`indices.len() / 3`); `0` = empty ribbon.
+pub struct StreakMesh {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub uvs: Vec<f32>
+    pub indices: Vec<u32>
+    pub tris: u64
+}
+
+/// An empty `StreakMesh` (every array length 0, `tris == 0`): what
+/// `streak_ribbon` returns for degenerate input.
+pub fn streak_mesh_empty() -> StreakMesh {
+    StreakMesh {
+        positions: Vec.with_capacity<f32>(0u64),
+        normals: Vec.with_capacity<f32>(0u64),
+        uvs: Vec.with_capacity<f32>(0u64),
+        indices: Vec.with_capacity<u32>(0u64),
+        tris: 0u64
+    }
+}
+
+/// Appends one axis-aligned box instance to an `instance_batch_new()` builder
+/// (v0.37.0). The box spans `±0.5 * size` in its own local space, so the
+/// record's model matrix is
+///
+/// `Translate(cx, cy, cz) * RotY(yaw_rad) * Scale(sx, sy, sz)`
+///
+/// column-major, plus the linear RGB `tint` and `uv_flip = false` — the same
+/// 20-float record as `instance_batch_add` (`INSTANCE_FLOATS`).
+///
+/// `yaw_rad` is an XZ-plane yaw: the box's local `+X` axis maps to
+/// `(cos yaw, 0, sin yaw)`, so `yaw = 0` keeps the local axes and
+/// `yaw = π/2` turns local `+X` onto world `+Z` (the `atan2(dz, dx)` heading
+/// a trail/car app computes from a velocity). It is implemented as
+/// `geom.Mat4.rotation_y(-yaw)` because `geom`'s `rotation_y` is right-handed
+/// about `+Y` (`+Z → +X`). `instance_batch_add_car` uses the same convention.
+pub fn instance_batch_add_box(mut b: Vec<f32>, cx: f64, cy: f64, cz: f64,
+    sx: f64, sy: f64, sz: f64, yaw_rad: f64, tint: [f32; 3]) -> () {
+    let t = geom.Mat4.translation(geom.Vec3.new(cx, cy, cz))
+    let r = geom.Mat4.rotation_y(-yaw_rad.to_f32())
+    let s = geom.Mat4.scale(geom.Vec3.new(sx, sy, sz))
+    instance_batch_add(mut b, geom.Mat4.mul(t, geom.Mat4.mul(r, s)), tint, false)
+}
+
+/// Appends one car/boat body box instance grounded at `y0` (v0.37.0): the box
+/// is centered at `(x, y0 + height_m / 2, z)`, `length_m` along the heading
+/// direction, `height_m` up and `width_m` across it.
+///
+/// `heading_rad` is the travel direction in the x/z plane with `0 = +X`
+/// (`(cos heading, 0, sin heading)` — the same XZ-plane yaw as
+/// `instance_batch_add_box`). Degenerate sizes (`length_m`, `width_m` or
+/// `height_m` ≤ 0) are passed through: `instance_data_valid` rejects a record
+/// with a singular 3x3, which is the caller's contract check.
+pub fn instance_batch_add_car(mut b: Vec<f32>, x: f64, z: f64, y0: f64,
+    length_m: f64, width_m: f64, height_m: f64, heading_rad: f64, tint: [f32; 3]) -> () {
+    instance_batch_add_box(mut b, x, y0 + height_m * 0.5, z,
+        length_m, height_m, width_m, heading_rad, tint)
+}
+
+/// Per-sample ribbon width with the `widths_m` fallback rule: the `i`th entry
+/// when present, else the last entry; non-finite or negative widths clamp to
+/// `0` (`0`-width samples still emit their two vertices).
+priv fn streak_width_of(widths_m: [f64], i: u64) -> f64 {
+    let m = widths_m.len()
+    if m == 0u64 {
+        return 0.0
+    }
+    let idx = if i < m { i } else { m - 1u64 }
+    let w = widths_m[idx]
+    if w - w != 0.0 {
+        return 0.0
+    }
+    if w < 0.0 {
+        return 0.0
+    }
+    w
+}
+
+/// Unit XZ tangent at sample `i`: the normalized sum of the nearest
+/// non-coincident unit direction toward a newer sample and toward an older one
+/// (equal to `normalize(p{i+1} - p{i-1})` when both immediate neighbours are
+/// distinct). Zero only when every other sample coincides with `i`.
+priv fn streak_tangent(pts_xz: [f64], n: u64, i: u64) -> [f64; 2] {
+    let px = pts_xz[i * 2u64]
+    let pz = pts_xz[i * 2u64 + 1u64]
+    let ufx: f64 = 0.0
+    let ufz: f64 = 0.0
+    let ubx: f64 = 0.0
+    let ubz: f64 = 0.0
+    let has_f = false
+    let has_b = false
+    // Newer side: first sample ahead that is not coincident with `i`.
+    let j = i + 1u64
+    while j < n && !has_f {
+        let dx = pts_xz[j * 2u64] - px
+        let dz = pts_xz[j * 2u64 + 1u64] - pz
+        let l = std.f64.sqrt(dx * dx + dz * dz)
+        if l > 1.0e-9 {
+            ufx = dx / l
+            ufz = dz / l
+            has_f = true
+        }
+        j += 1u64
+    }
+    // Older side: first sample behind that is not coincident with `i`.
+    let k = i
+    while k > 0u64 && !has_b {
+        k -= 1u64
+        let dx = px - pts_xz[k * 2u64]
+        let dz = pz - pts_xz[k * 2u64 + 1u64]
+        let l = std.f64.sqrt(dx * dx + dz * dz)
+        if l > 1.0e-9 {
+            ubx = dx / l
+            ubz = dz / l
+            has_b = true
+        }
+    }
+    let tx = ufx + ubx
+    let tz = ufz + ubz
+    let l = std.f64.sqrt(tx * tx + tz * tz)
+    if l > 1.0e-9 {
+        return [tx / l, tz / l]
+    }
+    if has_f {
+        return [ufx, ufz]
+    }
+    if has_b {
+        return [ubx, ubz]
+    }
+    [0.0, 0.0]
+}
+
+/// Builds a flat ribbon of quads along a trail polyline (v0.37.0).
+///
+/// `pts_xz` is `[x0, z0, x1, z1, ...]` with the **newest sample first**
+/// (`n = pts_xz.len() / 2` samples; a trailing odd coordinate is ignored).
+/// `widths_m` is the per-sample ribbon width: entry `i` is used for sample `i`
+/// (clamped to `>= 0`, non-finite treated as `0`), and an array shorter than
+/// the point count falls back to its last value (`0` when empty). `y_m` is the
+/// ribbon height; the ribbon lies in the XZ plane at `y = y_m` with every
+/// normal `(0, 1, 0)`.
+///
+/// Vertex layout: `2n` vertices, `(left, right)` per sample —
+/// `left_i = p_i + perp_i * w_i / 2` with `v = 0`, `right_i = p_i - perp_i *
+/// w_i / 2` with `v = 1`, where `perp_i = (-tz, tx)` is the sample tangent
+/// rotated a quarter turn in the XZ plane. `u = i / (n - 1)` runs `0` (newest)
+/// → `1` (oldest), so a shader/app can fade or taper along `u`.
+///
+/// Winding: every quad is `(left_i, left_{i+1}, right_i)` +
+/// `(right_i, left_{i+1}, right_{i+1})`, whose triangle normal is `+Y` for a
+/// non-degenerate, positively-wide segment. A segment whose two samples
+/// coincide (distance `<= 1e-9`) emits no triangles (its two vertices remain,
+/// unreferenced). Degenerate input — `n < 2` (including an empty array) or a
+/// zero total polyline length — returns `streak_mesh_empty()` (`tris == 0`);
+/// it never traps.
+///
+/// Pure f64 → f32, deterministic: identical arguments produce identical
+/// buffers. Upload with `pack_mesh(m.positions.view_of(), m.normals.view_of(),
+/// m.uvs.view_of())` + `GpuContext.mesh` and draw with `blend_alpha`,
+/// `emissive`, `depth_write = false`.
+pub fn streak_ribbon(pts_xz: [f64], widths_m: [f64], y_m: f64) -> StreakMesh {
+    let n = pts_xz.len() / 2u64
+    if n < 2u64 {
+        return streak_mesh_empty()
+    }
+    let total: f64 = 0.0
+    for i in 0..(n - 1u64) {
+        let dx = pts_xz[(i + 1u64) * 2u64] - pts_xz[i * 2u64]
+        let dz = pts_xz[(i + 1u64) * 2u64 + 1u64] - pts_xz[i * 2u64 + 1u64]
+        total += std.f64.sqrt(dx * dx + dz * dz)
+    }
+    if total <= 1.0e-9 {
+        return streak_mesh_empty()
+    }
+    let positions = Vec.with_capacity<f32>(n * 6u64)
+    let normals = Vec.with_capacity<f32>(n * 6u64)
+    let uvs = Vec.with_capacity<f32>(n * 4u64)
+    let indices = Vec.with_capacity<u32>(n * 6u64)
+    let yv = y_m.to_f32()
+    let span = (n - 1u64).to_f64()
+    for i in 0..n {
+        let t = streak_tangent(pts_xz, n, i)
+        let px = pts_xz[i * 2u64]
+        let pz = pts_xz[i * 2u64 + 1u64]
+        let hw = streak_width_of(widths_m, i) * 0.5
+        let ox = -t[1] * hw
+        let oz = t[0] * hw
+        // left edge (v = 0)
+        positions.push((px + ox).to_f32())
+        positions.push(yv)
+        positions.push((pz + oz).to_f32())
+        // right edge (v = 1)
+        positions.push((px - ox).to_f32())
+        positions.push(yv)
+        positions.push((pz - oz).to_f32())
+        for _ in 0..2u64 {
+            normals.push(0.0)
+            normals.push(1.0)
+            normals.push(0.0)
+        }
+        let u = (i.to_f64() / span).to_f32()
+        uvs.push(u)
+        uvs.push(0.0)
+        uvs.push(u)
+        uvs.push(1.0)
+    }
+    let tris: u64 = 0u64
+    for i in 0..(n - 1u64) {
+        let dx = pts_xz[(i + 1u64) * 2u64] - pts_xz[i * 2u64]
+        let dz = pts_xz[(i + 1u64) * 2u64 + 1u64] - pts_xz[i * 2u64 + 1u64]
+        if std.f64.sqrt(dx * dx + dz * dz) > 1.0e-9 {
+            let l0 = (i * 2u64).to_u32()
+            let r0 = l0 + 1u32
+            let l1 = l0 + 2u32
+            let r1 = l0 + 3u32
+            indices.push(l0)
+            indices.push(l1)
+            indices.push(r0)
+            indices.push(r0)
+            indices.push(l1)
+            indices.push(r1)
+            tris += 2u64
+        }
+    }
+    StreakMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        indices: indices,
+        tris: tris
+    }
+}
+
+/// `Option` wrapper over `streak_ribbon` (v0.37.0): `.None` when the ribbon
+/// would be empty (`tris == 0`), `.Some(mesh)` otherwise — for callers that
+/// want to skip the upload of an empty trail.
+pub fn streak_build_checked(pts_xz: [f64], widths_m: [f64], y_m: f64) -> Option<StreakMesh> {
+    let m = streak_ribbon(pts_xz, widths_m, y_m)
+    if m.tris == 0u64 {
+        return .None
+    }
+    .Some(m)
+}

@@ -3,9 +3,13 @@
 // dispatches to gpu3d.bench() when invoked with `-- --bench`).
 // deps: geom (camera/pick matrices), png (readback + round-trip tests),
 //       golden (bridge capture tests), ui (.Blood; external-texture bridge).
+// v0.37.0 (Wave 17 P5 T5.3): pure CPU `src/streak.blood` — streak/light-trail
+//       ribbon quads (`streak_ribbon` / `streak_mesh_empty` /
+//       `streak_build_checked`) and instanced box/car batch helpers
+//       (`instance_batch_add_box` / `instance_batch_add_car`).
 Package {
     name: "gpu3d"
-    version: "0.36.0"
+    version: "0.37.0"
     entry: "gpu3d.main"
     deps: [
         Dep { name: "geom" },

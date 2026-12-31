@@ -54,10 +54,15 @@ contact-shadow mode), runtime-compiled
 custom fullscreen MSL shaders, pixel readback to PNG, and an optional bridge
 that presents a target's texture inside a `pkg/ui` window.
 
-Status: **v0.36.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
+Status: **v0.37.0** (pre-1.0, API may change). Blood 0.0.19, macOS arm64.
 One ObjC/Metal bridge (`src/gpu3d_metal.m`, compiled by Blood FFI, ARC) behind
 Blood handles; pure camera/packing/transform math lives in separate,
 service-free modules.
+
+v0.37.0 adds the **Wave 17 P5 T5.3 generic streak-trail + box-instance CPU builders** (`src/streak.blood`; purely additive — no existing code path touched, every pinned hash unchanged):
+- **Instanced box / car records.** `instance_batch_add_box(mut b, cx, cy, cz, sx, sy, sz, yaw_rad, tint)` and `instance_batch_add_car(mut b, x, z, y0, length_m, width_m, height_m, heading_rad, tint)` append exactly one 20-float `INSTANCE_FLOATS` record (column-major `Translate * RotY * Scale`, linear tint RGB, `uv_flip = false`) to an `instance_batch_new()` builder, so the existing `GpuContext.instance_batch` + `draw_mesh_instanced` path carries boxes/cars without new GPU state. The angle is an XZ-plane yaw: local `+X` → `(cos a, 0, sin a)` (`heading 0 = +X`, `π/2` = `+Z`, i.e. `atan2(dz, dx)`), implemented as `geom.Mat4.rotation_y(-a)`. The car body is centered at `y0 + height_m / 2`.
+- **Streak ribbon quads.** `StreakMesh { positions, normals, uvs, indices, tris }` + `streak_ribbon(pts_xz, widths_m, y_m)` build a flat ribbon along a newest-first polyline: `2n` vertices, `u = i / (n - 1)` (0 newest → 1 oldest), `v = 0/1` across, every vertex at `y = y_m`, every normal `(0, 1, 0)`, quads wound so every triangle normal is `+Y`. Widths are per sample (`widths_m[i]`, clamped `>= 0`; a shorter array falls back to its last value); coincident consecutive samples emit no zero-area triangles; `n < 2` or zero total length returns `streak_mesh_empty()` (`tris == 0`) instead of trapping. Plus `streak_mesh_empty()` and `streak_build_checked(...) -> Option<StreakMesh>`. Upload with `pack_mesh` + `GpuContext.mesh`, draw with `blend_alpha`, `emissive`, `depth_write = false`.
+- Verification: `tests/streak_tests.blood` (15, pure CPU, no GPU): box record shape (20/40 floats, `instance_data_valid`), yaw-0 translation/scale/affine lanes, a hand-computed 90° yaw matrix `[0,0,2,0, 0,1,0,0, -3,0,0,0, 10,-1,4,1]` with local `+X` → `+Z`, car center `y0 + h/2` and heading-90° length/width axes; ribbon 2 samples → 4 verts / 2 tris, 3 samples → 6 verts / 4 tris, `u` 0 → 0.5 → 1 monotone, `v` exactly 0/1, all `y == y_m`, all normals `(0, 1, 0)`, all 6 triangle normals `+Y`, left-right span = `widths_m[i]` ±1e-3 on a straight east-west polyline, widths fallback + negative clamp, coincident samples → 4 tris and no zero-area triangle, empty/single/odd/zero-length → `tris == 0` with empty arrays, determinism (byte-equal buffers), `streak_build_checked` `.Some`/`.None`, and `pack_mesh` interleave 8 floats per vertex. No new bench row (pure CPU builders, no GPU path).
 
 v0.35.0 fixes the **planar mirror math** (every default path untouched → byte-identical to v0.34.0; all 225 prior tests and pinned hashes green; 232 tests):
 - **Correct oblique near-plane row (`oblique_clip`).** The Metal clip row is now `plane · (1 / M)` where `M` is the largest `(plane·v) / w` over the four far-plane clip corners `(±1, ±1, 1, 1)` (view-space points `inverse(proj) · corner`, `w = row3·v`), with the plane first oriented so its kept half-space is the side **away from the view-space eye** (`plane[3] > 0` is negated; `plane·v > 0` kept, origin `<= 0`). `z_ndc = (plane·v) / (M · w)` is `0` on the clip plane, `1` at the farthest far-plane corner, and in `[0, 1]` over the whole visible frustum for any eye-to-plane distance (0.5–50 m tested) and far (1000 m tested), monotone along each view ray. The v0.33.0 Lengyel form `row2 = plane · 2 / dot(plane, q)` sampled a single far corner `q = inverse(proj) · (sign(a), sign(b), 1, 1)`: on an oblique plane that corner is not the extreme, so `dot(plane, q)` could be small (huge `z_ndc`, so everything beyond ~2× the eye-to-plane distance was clipped) or of the wrong sign (wrong half-space kept); both broke the planar mirror pass.
@@ -2270,6 +2275,52 @@ Shading contract (linear light; `albedo` = sampled texture RGB × `tint` × inst
 
 Uniform block tail (floats 124..152, 7 float4s): `124..127` env_zenith.rgb + sun.x; `128..131` env_horizon.rgb + sun.y; `132..135` env_ground.rgb + sun.z; `136..139` mat_params (roughness, specular, metallic, translucency); `140..143` mat_params2 (normal_strength, env_reflect, env_enabled flag, instanced flag); `144..147` mat_params3 (camera eye xyz, has_normal_map); `148..151` spare zeros. `MESH_UNIFORM_FLOATS = 152` (608 bytes); the v0.11 prefix 0..124 including AO at slot 82 and shadow params at 120..124 is unchanged.
 
+## Streaks & box instances (v0.37.0; `src/streak.blood`)
+
+Pure CPU, service-free builders for the night light trails and car/boat boxes the
+P5 app draws. Nothing here touches Metal: upload the ribbon with `pack_mesh` +
+`GpuContext.mesh` and draw it with `blend_alpha`, `emissive`,
+`depth_write = false` (`cull_back = false` recommended), and upload box batches
+with `GpuContext.instance_batch`.
+
+| Signature / type | Meaning |
+| --- | --- |
+| `instance_batch_add_box(mut b: Vec<f32>, cx: f64, cy: f64, cz: f64, sx: f64, sy: f64, sz: f64, yaw_rad: f64, tint: [f32; 3]) -> ()` | Appends exactly one 20-float `INSTANCE_FLOATS` record to an `instance_batch_new()` builder: column-major `Translate(cx, cy, cz) * RotY(yaw_rad) * Scale(sx, sy, sz)` (the box spans ±0.5·size in local space), linear RGB `tint`, `uv_flip = false`. |
+| `instance_batch_add_car(mut b: Vec<f32>, x: f64, z: f64, y0: f64, length_m: f64, width_m: f64, height_m: f64, heading_rad: f64, tint: [f32; 3]) -> ()` | Same record for a grounded car/boat body: center `(x, y0 + height_m/2, z)`, `length_m` along the heading, `height_m` up, `width_m` across. |
+| `StreakMesh { positions, normals, uvs: Vec<f32>, indices: Vec<u32>, tris: u64 }` | Flat +Y ribbon mesh: `2n` vertices for `n` samples, `2` triangles per non-degenerate segment (`tris == indices.len() / 3`). |
+| `streak_ribbon(pts_xz: [f64], widths_m: [f64], y_m: f64) -> StreakMesh` | Builds the ribbon along `pts_xz = [x0, z0, x1, z1, …]` (newest sample first) at height `y_m`. |
+| `streak_mesh_empty() -> StreakMesh`, `streak_build_checked(pts_xz, widths_m, y_m) -> Option<StreakMesh>` | The degenerate result (all arrays length 0, `tris == 0`) and an `Option` wrapper returning `.None` when the ribbon would be empty. |
+
+Yaw / heading convention (both helpers): the angle is an **XZ-plane yaw** — the
+box's local `+X` axis maps to `(cos a, 0, sin a)`, so `a = 0` points along `+X`
+(`heading 0 = +X`) and `π/2` along `+Z`; it is the `atan2(dz, dx)` heading of a
+velocity. Internally `geom.Mat4.rotation_y(-a)`, because `geom`'s `rotation_y`
+is right-handed about `+Y` (`+Z → +X`). `instance_data_valid` accepts every
+record the two helpers write (finite floats, `|det| > 1e-12`); a non-positive
+size is passed through and fails that check.
+
+Ribbon contract:
+
+- `pts_xz` holds `n = pts_xz.len() / 2` samples (a trailing odd coordinate is
+  ignored), newest first. `widths_m[i]` is the ribbon width at sample `i`
+  (clamped `>= 0`, non-finite → `0`); an array shorter than the samples falls
+  back to its last value (`0` when empty).
+- Vertices are `(left, right)` per sample: `left_i = p_i + perp_i·w_i/2` with
+  `v = 0`, `right_i = p_i − perp_i·w_i/2` with `v = 1`, where
+  `perp_i = (−tz, tx)` is the sample tangent turned a quarter turn in the XZ
+  plane (the tangent is the normalized sum of the nearest non-coincident newer
+  and older unit directions). Every vertex sits at `y = y_m` and every normal is
+  `(0, 1, 0)`.
+- UVs: `u = i / (n − 1)` — `0` at the newest sample, `1` at the oldest,
+  monotone — so a shader/app can fade or taper along `u`; `v = 0 / 1` across the
+  ribbon.
+- Winding: `(left_i, left_{i+1}, right_i)` + `(right_i, left_{i+1}, right_{i+1})`,
+  whose triangle normal is `+Y` for a positively wide, non-degenerate segment.
+- Degenerate handling: a segment whose two samples coincide (`<= 1e-9` apart)
+  emits no triangles (its two vertices stay in the buffers, unreferenced);
+  `n < 2` (including an empty array) or zero total polyline length returns
+  `streak_mesh_empty()` — never a trap. f64 in → f32 out, deterministic.
+
 ## Colour-space and format contract (verified end to end)
 
 - **Pipeline is linear.** Shader math, clear values, point colours, `sun_color`,
@@ -3175,14 +3226,33 @@ The same entry dispatches to `gpu3d.bench()` when `--bench` follows `--`
 
 ```sh
 blood check .                                               # ok: check
-blood test .                                                # 232 tests: 232 passed (dev)
-blood test . --release -k "release bench" --show-output     # bench gate in release
+blood test tests --release                                  # 248 tests: 248 passed (package root)
+cd tests && blood test . --release                          # 248 tests: 247 passed, 1 failed (release bench, KI-121)
+blood test tests --release -k "release bench" --show-output  # bench gate in release
 blood run --release gpu3d.main                              # example PNG
 blood run --release gpu3d.main -- --bench                   # bench report + gate
 ```
 
-232 tests, all headless (no window except the bridge tests' headless pkg/ui
+248 tests (15 new in v0.37.0: `tests/streak_tests.blood`), all headless (no
+window except the bridge tests' headless pkg/ui
 window):
+
+- `tests/streak_tests.blood` (15, v0.37.0, pure CPU, no GPU): `instance_batch_add_box`
+  appends 20 floats per call (40 for two) with the tint/`uv_flip` lanes and
+  `instance_data_valid` accepting the batch; yaw-0 record translation `(cx, cy, cz)`,
+  diagonal `(sx, sy, sz)` and affine bottom row; a hand-computed 90° yaw matrix
+  `[0,0,2,0, 0,1,0,0, -3,0,0,0, 10,-1,4,1]` with local `+X` → `+Z`;
+  `instance_batch_add_car` centered at `y0 + height/2` with length on X at
+  heading 0 and length along `+Z` / width along X at heading 90°;
+  `streak_ribbon` 2 samples → 4 verts / 2 tris, 3 samples → 6 verts / 4 tris,
+  `u` 0 → 0.5 → 1 monotone, `v` exactly 0/1 per edge, every vertex at `y == y_m`,
+  every normal `(0, 1, 0)`, all 6 triangle normals `+Y` (normalize to `(0,1,0)`),
+  left-right span = `widths_m[i]` ±1e-3 on a straight east-west polyline,
+  shorter widths array falls back to its last value and a negative width clamps
+  to 0, coincident consecutive samples → 4 tris and no zero-area triangle,
+  empty/single-sample/odd-coordinate/zero-length input → `tris == 0` with empty
+  arrays, determinism (two calls byte-equal), `streak_build_checked` `.Some`/`.None`,
+  and the output interleaves through `pack_mesh` at 8 floats per vertex.
 
 - `tests/pure_tests.blood` (16, no GPU): `srgb8_from_linear`/`linear_from_srgb8`
   curve and every-byte round trip, point/mesh/uniform packing layouts and
@@ -3635,7 +3705,7 @@ Fixtures/evidence: `tests/fixtures/` holds the captured PNGs with provenance in
 
 ```
 gpu3d/
-  package.blood            name "gpu3d", version 0.35.0, entry "gpu3d.main",
+  package.blood            name "gpu3d", version 0.37.0, entry "gpu3d.main",
                            deps geom/png/golden/texbake/ui, ffi gpu3d_* + ObjC bridge
   src/
     gpu3d_metal.m          ObjC/Metal bridge (ARC): context/device/queue, runtime
@@ -3677,6 +3747,7 @@ gpu3d/
     tensor.blood           v0.29.0 MTLTensor wrapper: TensorDtype, Tensor2d/TensorInfo, Mtl4Cmd.blur_tensor3x3, MlPipelineProbe/ml_pipeline_probe (called by tests)
     bench_v28.blood        v0.28.0 MTL4 vs classic CustomShader encode/commit/GPU cost bench scene (called by bench())
     bench_v29.blood        v0.29.0 tensor<> 3x3 box blur 256x256 GPU ms + CPU-reference error bench scene (called by bench())
+    streak.blood           v0.37.0 pure CPU builders: instance_batch_add_box/add_car, StreakMesh, streak_ribbon/streak_mesh_empty/streak_build_checked (no GPU, no services)
   examples/
     render_points.blood    entry main: offscreen 600-point render → PNG (+ --bench dispatch)
   tests/
@@ -3701,6 +3772,7 @@ gpu3d/
     wave34_tests.blood     11 v0.34.0 tests (G-buffer AO/GI, gb_texture, 4 custom slots, RT receiver/rt_sample/rt_blend, slice source, use_velocity, TAA combined)
     wave34_tests.blood     11 v0.34.0 tests (compute_gb corner/flat/background + history/reset, set_ao_texture GI/AO, gb_texture, 4 custom slots, rt_sample/rt_blend, receiver draw + stats, RT slice source twins, use_velocity honoured, TAA on combined target)
     wave35_tests.blood     7 v0.35.0 tests (reflected projection 0 px, z_ndc range 0.5..50 m / far 1000, clip above/below quad, reflected cube render + mirror mean luma, mirror camera det/plane side, reflect-pass winding, planar gate with fixed vp_mirror + real mirror target)
+    streak_tests.blood     15 v0.37.0 pure CPU tests (box/car instance records + yaw convention, ribbon vertex/uv/winding/width/degenerate/determinism contract, pack_mesh interleave)
     bridge_tests.blood     2 headless pkg/ui bridge tests
     bench_tests.blood      release bench gate test
     fixtures/              evidence PNGs + NOTES.md

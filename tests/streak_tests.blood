@@ -1,0 +1,387 @@
+/// Wave 17 P5 T5.3 — gpu3d v0.37.0: generic streak-trail ribbon quads and
+/// instanced box/car batch helpers (`src/streak.blood`). Pure CPU, no GPU:
+/// - `instance_batch_add_box` / `instance_batch_add_car` append exactly one
+///   20-float `INSTANCE_FLOATS` record (column-major model + tint + uv_flip)
+///   that `instance_data_valid` accepts, with the XZ-plane yaw convention
+///   (local +X → (cos yaw, 0, sin yaw)).
+/// - `streak_ribbon` / `streak_mesh_empty` / `streak_build_checked` build the
+///   flat +Y ribbon: 2n vertices, u 0 (newest) → 1 (oldest), v 0/1 across,
+///   every normal (0,1,0), every triangle wound +Y, widths per sample,
+///   coincident samples skipped, degenerate input → empty mesh.
+namespace gpu3d
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn w17_absf(a: f32) -> f32 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w17_absd(a: f64) -> f64 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn w17_nearf(a: f32, b: f32, eps: f32) -> bool {
+    w17_absf(a - b) <= eps
+}
+
+/// Twice the area vector (cross product) of triangle `t` of a `StreakMesh`.
+priv fn w17_tri_normal(m: StreakMesh, t: u64) -> [f32; 3] {
+    let i0 = m.indices[t * 3u64].to_u64() * 3u64
+    let i1 = m.indices[t * 3u64 + 1u64].to_u64() * 3u64
+    let i2 = m.indices[t * 3u64 + 2u64].to_u64() * 3u64
+    let ax = m.positions[i0]
+    let ay = m.positions[i0 + 1u64]
+    let az = m.positions[i0 + 2u64]
+    let e1x = m.positions[i1] - ax
+    let e1y = m.positions[i1 + 1u64] - ay
+    let e1z = m.positions[i1 + 2u64] - az
+    let e2x = m.positions[i2] - ax
+    let e2y = m.positions[i2 + 1u64] - ay
+    let e2z = m.positions[i2 + 2u64] - az
+    [e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x]
+}
+
+/// True when every triangle of `m` is non-degenerate (cross length > 1e-6).
+priv fn w17_no_zero_area(m: StreakMesh) -> bool {
+    let ok = true
+    let nt = m.indices.len() / 3u64
+    for t in 0..nt {
+        let n = w17_tri_normal(m, t)
+        let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2]
+        if l2 <= 1.0e-6 {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Left-right vertex distance (XZ) at sample `i`, and the midpoint XZ.
+priv fn w17_sample_span(m: StreakMesh, i: u64) -> [f32; 3] {
+    let lx = m.positions[i * 6u64]
+    let lz = m.positions[i * 6u64 + 2u64]
+    let rx = m.positions[i * 6u64 + 3u64]
+    let rz = m.positions[i * 6u64 + 5u64]
+    let dx = lx - rx
+    let dz = lz - rz
+    [std.f32.sqrt(dx * dx + dz * dz), (lx + rx) * 0.5, (lz + rz) * 0.5]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instanced box / car helpers
+// ---------------------------------------------------------------------------------------------
+
+test "streak box: one call appends 20 floats, two calls 40, the batch validates" {
+    let b = instance_batch_new()
+    instance_batch_add_box(mut b, 1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 0.0, [1.0, 0.5, 0.25])
+    assert b.len() == INSTANCE_FLOATS
+    assert b.len() == 20u64
+    assert instance_data_valid(b.view_of())
+    // tint (linear RGB) and uv_flip lane of the record
+    assert w17_nearf(b[16u64], 1.0, 1.0e-6)
+    assert w17_nearf(b[17u64], 0.5, 1.0e-6)
+    assert w17_nearf(b[18u64], 0.25, 1.0e-6)
+    assert w17_nearf(b[19u64], 0.0, 1.0e-6)
+    instance_batch_add_box(mut b, -1.0, 0.0, 5.5, 1.0, 1.0, 1.0, 0.7, [0.2, 0.4, 0.6])
+    assert b.len() == 40u64
+    assert b.len() == 2u64 * INSTANCE_FLOATS
+    assert instance_data_valid(b.view_of())
+    // the second record starts at float 20 and carries its own tint
+    assert w17_nearf(b[36u64], 0.2, 1.0e-6)
+    assert w17_nearf(b[39u64], 0.0, 1.0e-6)
+}
+
+test "streak box: yaw 0 record holds translation (cx, cy, cz), diagonal (sx, sy, sz), affine bottom row" {
+    let b = instance_batch_new()
+    instance_batch_add_box(mut b, 10.0, -2.5, 7.25, 2.0, 4.0, 6.0, 0.0, [1.0, 1.0, 1.0])
+    assert b.len() == 20u64
+    assert instance_data_valid(b.view_of())
+    // column-major: translation in m[12..15], w = 1, bottom row 0
+    assert w17_nearf(b[12u64], 10.0, 1.0e-6)
+    assert w17_nearf(b[13u64], -2.5, 1.0e-6)
+    assert w17_nearf(b[14u64], 7.25, 1.0e-6)
+    assert w17_nearf(b[15u64], 1.0, 1.0e-6)
+    assert w17_nearf(b[3u64], 0.0, 1.0e-6)
+    assert w17_nearf(b[7u64], 0.0, 1.0e-6)
+    assert w17_nearf(b[11u64], 0.0, 1.0e-6)
+    // scale on the diagonal, no rotation at yaw 0
+    assert w17_nearf(b[0u64], 2.0, 1.0e-6)
+    assert w17_nearf(b[5u64], 4.0, 1.0e-6)
+    assert w17_nearf(b[10u64], 6.0, 1.0e-6)
+    assert w17_nearf(b[1u64], 0.0, 1.0e-6)
+    assert w17_nearf(b[2u64], 0.0, 1.0e-6)
+    assert w17_nearf(b[4u64], 0.0, 1.0e-6)
+    assert w17_nearf(b[6u64], 0.0, 1.0e-6)
+    assert w17_nearf(b[8u64], 0.0, 1.0e-6)
+    assert w17_nearf(b[9u64], 0.0, 1.0e-6)
+}
+
+test "streak box: yaw 90° turns local +X onto +Z; record equals the hand-computed T * RotY(-yaw) * S" {
+    let b = instance_batch_new()
+    let q = std.f32.PI / 2.0
+    instance_batch_add_box(mut b, 10.0, -1.0, 4.0, 2.0, 1.0, 3.0, q.to_f64(), [1.0, 1.0, 1.0])
+    assert b.len() == 20u64
+    assert instance_data_valid(b.view_of())
+    // RotY(-90°) column-major = [0,0,1,0, 0,1,0,0, -1,0,0,0, 0,0,0,1]; scaled columns
+    // (sx = 2, sy = 1, sz = 3) -> col0 (0,0,2), col1 (0,1,0), col2 (-3,0,0).
+    let want: [f32; 16] = [
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        -3.0, 0.0, 0.0, 0.0,
+        10.0, -1.0, 4.0, 1.0
+    ]
+    for i in 0..16u64 {
+        assert w17_nearf(b[i], want[i], 1.0e-5)
+    }
+    // local +X unit direction maps to +Z.
+    let d = geom.Mat4.transform_dir(geom.Mat4 { m: [
+        b[0], b[1], b[2], b[3],
+        b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11],
+        b[12], b[13], b[14], b[15]
+    ] }, geom.Vec3.new(1.0, 0.0, 0.0))
+    // `transform_dir` keeps the scale (sx = 2), so normalize before comparing.
+    let dl = std.f64.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    assert w17_absd(dl - 2.0) < 1.0e-5
+    assert w17_absd(d.z / dl - 1.0) < 1.0e-5
+    assert w17_absd(d.x / dl) < 1.0e-5
+    assert w17_absd(d.y / dl) < 1.0e-5
+}
+
+test "streak car: box centered at y0 + height/2, length on X at heading 0, batch valid" {
+    let b = instance_batch_new()
+    instance_batch_add_car(mut b, 5.0, -3.0, 0.5, 4.4, 1.8, 1.5, 0.0, [0.9, 0.1, 0.1])
+    assert b.len() == 20u64
+    assert instance_data_valid(b.view_of())
+    assert w17_nearf(b[0u64], 4.4, 1.0e-6)   // length along heading (+X)
+    assert w17_nearf(b[5u64], 1.5, 1.0e-6)   // height
+    assert w17_nearf(b[10u64], 1.8, 1.0e-6)  // width across
+    assert w17_nearf(b[12u64], 5.0, 1.0e-6)
+    assert w17_nearf(b[13u64], 1.25, 1.0e-6) // y0 + height/2
+    assert w17_nearf(b[14u64], -3.0, 1.0e-6)
+    assert w17_nearf(b[16u64], 0.9, 1.0e-6)
+    assert w17_nearf(b[19u64], 0.0, 1.0e-6)
+}
+
+test "streak car: heading 90° puts the length along +Z and the width along X" {
+    let b = instance_batch_new()
+    let q = std.f32.PI / 2.0
+    instance_batch_add_car(mut b, 0.0, 0.0, 2.0, 4.4, 1.8, 1.5, q.to_f64(), [1.0, 1.0, 1.0])
+    assert instance_data_valid(b.view_of())
+    // column 0 = length axis (local +X * length), column 2 = width axis
+    let lx = std.f32.sqrt(b[0u64] * b[0u64] + b[1u64] * b[1u64] + b[2u64] * b[2u64])
+    let lz = std.f32.sqrt(b[8u64] * b[8u64] + b[9u64] * b[9u64] + b[10u64] * b[10u64])
+    assert w17_nearf(lx, 4.4, 1.0e-5)
+    assert w17_nearf(lz, 1.8, 1.0e-5)
+    assert w17_nearf(b[2u64] / lx, 1.0, 1.0e-5)    // length points to +Z
+    assert w17_nearf(b[0u64] / lx, 0.0, 1.0e-5)
+    assert w17_nearf(b[8u64] / lz, -1.0, 1.0e-5)   // width across, perpendicular
+    assert w17_nearf(b[13u64], 2.75, 1.0e-6)       // y0 2.0 + 1.5/2
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streak ribbon
+// ---------------------------------------------------------------------------------------------
+
+test "streak ribbon: 2 samples give 4 vertices, 2 triangles and matching array lengths" {
+    let pts: [f64; 4] = [0.0, 0.0, 10.0, 0.0]
+    let wds: [f64; 2] = [1.0, 1.0]
+    let m = streak_ribbon(pts, wds, 0.25)
+    assert m.positions.len() == 12u64
+    assert m.normals.len() == 12u64
+    assert m.uvs.len() == 8u64
+    assert m.indices.len() == 6u64
+    assert m.tris == 2u64
+    assert m.tris == m.indices.len() / 3u64
+}
+
+test "streak ribbon: 3 samples give 6 vertices and 4 triangles; u 0..1 monotone, v 0/1 edges" {
+    let pts: [f64; 6] = [0.0, 0.0, 5.0, 0.0, 10.0, 2.0]
+    let wds: [f64; 3] = [0.5, 1.0, 1.5]
+    let m = streak_ribbon(pts, wds, 3.0)
+    assert m.positions.len() == 18u64
+    assert m.normals.len() == 18u64
+    assert m.uvs.len() == 12u64
+    assert m.indices.len() == 12u64
+    assert m.tris == 4u64
+    // u: 0 at the newest sample, 0.5, 1 at the oldest; left and right agree
+    assert m.uvs[0u64] == 0.0
+    assert m.uvs[2u64] == 0.0
+    assert w17_nearf(m.uvs[4u64], 0.5, 1.0e-6)
+    assert w17_nearf(m.uvs[6u64], 0.5, 1.0e-6)
+    assert w17_nearf(m.uvs[8u64], 1.0, 1.0e-6)
+    assert w17_nearf(m.uvs[10u64], 1.0, 1.0e-6)
+    let prev: f32 = 0.0
+    for i in 0..3u64 {
+        let u = m.uvs[i * 4u64]
+        assert u >= prev
+        prev = u
+        assert w17_nearf(m.uvs[i * 4u64 + 1u64], 0.0, 1.0e-6)
+        assert w17_nearf(m.uvs[i * 4u64 + 3u64], 1.0, 1.0e-6)
+    }
+    assert m.uvs[8u64] > m.uvs[4u64]
+}
+
+test "streak ribbon: every vertex at y_m, every normal (0,1,0), every triangle wound +Y" {
+    let pts: [f64; 8] = [0.0, 0.0, 4.0, 1.0, 8.0, -1.0, 12.0, 0.5]
+    let wds: [f64; 4] = [0.6, 0.8, 1.0, 0.4]
+    let m = streak_ribbon(pts, wds, 2.75)
+    let nv = m.positions.len() / 3u64
+    assert nv == 8u64
+    for v in 0..nv {
+        assert m.positions[v * 3u64 + 1u64] == 2.75
+        assert w17_nearf(m.normals[v * 3u64], 0.0, 1.0e-6)
+        assert w17_nearf(m.normals[v * 3u64 + 1u64], 1.0, 1.0e-6)
+        assert w17_nearf(m.normals[v * 3u64 + 2u64], 0.0, 1.0e-6)
+    }
+    let nt = m.indices.len() / 3u64
+    assert nt == m.tris
+    assert nt == 6u64
+    for t in 0..nt {
+        let n = w17_tri_normal(m, t)
+        assert n[1] > 0.0
+        let l = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        assert l > 1.0e-6
+        assert w17_nearf(n[1] / l, 1.0, 1.0e-6)
+        assert w17_nearf(n[0] / l, 0.0, 1.0e-6)
+        assert w17_nearf(n[2] / l, 0.0, 1.0e-6)
+    }
+}
+
+test "streak ribbon: left-right span at sample i equals widths_m[i] on a straight east-west polyline" {
+    let pts: [f64; 6] = [0.0, 0.0, 10.0, 0.0, 20.0, 0.0]
+    let wds: [f64; 3] = [0.5, 1.2, 2.0]
+    let m = streak_ribbon(pts, wds, 0.0)
+    for i in 0..3u64 {
+        let s = w17_sample_span(m, i)
+        assert w17_nearf(s[0], wds[i].to_f32(), 1.0e-3)
+        // midpoint stays on the polyline (x = 10*i), centered in z
+        assert w17_nearf(s[1], (i * 10u64).to_f32(), 1.0e-3)
+        assert w17_nearf(s[2], 0.0, 1.0e-3)
+        // ribbon is symmetric about the polyline: left z > 0, right z < 0
+        assert m.positions[i * 6u64 + 2u64] > 0.0
+        assert m.positions[i * 6u64 + 5u64] < 0.0
+    }
+    assert w17_nearf(w17_sample_span(m, 1u64)[0], 1.2, 1.0e-3)
+}
+
+test "streak ribbon: a widths array shorter than the samples falls back to its last value" {
+    let pts: [f64; 8] = [0.0, 0.0, 5.0, 0.0, 10.0, 0.0, 15.0, 0.0]
+    let wds: [f64; 2] = [0.5, 1.5]
+    let m = streak_ribbon(pts, wds, 0.0)
+    assert w17_nearf(w17_sample_span(m, 0u64)[0], 0.5, 1.0e-3)
+    assert w17_nearf(w17_sample_span(m, 1u64)[0], 1.5, 1.0e-3)
+    assert w17_nearf(w17_sample_span(m, 2u64)[0], 1.5, 1.0e-3)
+    assert w17_nearf(w17_sample_span(m, 3u64)[0], 1.5, 1.0e-3)
+    // a negative width clamps to 0 (both edges collapse onto the sample)
+    let neg: [f64; 2] = [-3.0, 1.0]
+    let mn = streak_ribbon(pts, neg, 0.0)
+    assert w17_nearf(w17_sample_span(mn, 0u64)[0], 0.0, 1.0e-6)
+    assert w17_nearf(w17_sample_span(mn, 3u64)[0], 1.0, 1.0e-3)
+}
+
+test "streak ribbon: coincident consecutive samples emit no zero-area triangle" {
+    let pts: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 10.0, 5.0]
+    let wds: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+    let m = streak_ribbon(pts, wds, 0.0)
+    // 2 vertices per sample survive, but segment 0 (p0 == p1) contributes none
+    assert m.positions.len() == 24u64
+    assert m.tris == 4u64
+    assert m.indices.len() == 12u64
+    assert w17_no_zero_area(m)
+    for t in 0..m.tris {
+        let n = w17_tri_normal(m, t)
+        assert n[1] > 0.0
+    }
+}
+
+test "streak ribbon: empty, single-sample, odd-coordinate and zero-length input return an empty mesh" {
+    let none = Vec.with_capacity<f64>(0u64)
+    let m0 = streak_ribbon(none.view_of(), none.view_of(), 1.0)
+    assert m0.tris == 0u64
+    assert m0.positions.len() == 0u64
+    assert m0.normals.len() == 0u64
+    assert m0.uvs.len() == 0u64
+    assert m0.indices.len() == 0u64
+    // one sample
+    let one: [f64; 2] = [1.0, 2.0]
+    let w1: [f64; 1] = [1.0]
+    let m1 = streak_ribbon(one, w1, 0.0)
+    assert m1.tris == 0u64
+    assert m1.positions.len() == 0u64
+    // odd trailing coordinate (n = 1 sample)
+    let odd: [f64; 3] = [1.0, 2.0, 3.0]
+    let m2 = streak_ribbon(odd, w1, 0.0)
+    assert m2.tris == 0u64
+    assert m2.indices.len() == 0u64
+    // two identical samples: zero total length
+    let dup: [f64; 4] = [5.0, 5.0, 5.0, 5.0]
+    let w2: [f64; 2] = [1.0, 1.0]
+    let m3 = streak_ribbon(dup, w2, 0.0)
+    assert m3.tris == 0u64
+    assert m3.positions.len() == 0u64
+    assert m3.uvs.len() == 0u64
+    // streak_mesh_empty matches
+    let e = streak_mesh_empty()
+    assert e.tris == 0u64
+    assert e.positions.len() == 0u64
+    assert e.normals.len() == 0u64
+    assert e.uvs.len() == 0u64
+    assert e.indices.len() == 0u64
+}
+
+test "streak ribbon: deterministic — two identical calls produce equal buffers" {
+    let pts: [f64; 10] = [1.0, 2.0, 3.5, 2.25, 6.0, 3.0, 9.25, 4.75, 12.0, 4.5]
+    let wds: [f64; 5] = [0.4, 0.6, 0.8, 0.9, 1.0]
+    let a = streak_ribbon(pts, wds, 1.5)
+    let b = streak_ribbon(pts, wds, 1.5)
+    assert a.tris == b.tris
+    assert a.positions.len() == b.positions.len()
+    assert a.indices.len() == b.indices.len()
+    for i in 0..a.positions.len() {
+        assert a.positions[i] == b.positions[i]
+    }
+    for i in 0..a.normals.len() {
+        assert a.normals[i] == b.normals[i]
+    }
+    for i in 0..a.uvs.len() {
+        assert a.uvs[i] == b.uvs[i]
+    }
+    for i in 0..a.indices.len() {
+        assert a.indices[i] == b.indices[i]
+    }
+}
+
+test "streak_build_checked: Some with tris > 0 for a real trail, None for degenerate input" {
+    let pts: [f64; 4] = [0.0, 0.0, 10.0, 0.0]
+    let wds: [f64; 2] = [1.0, 1.0]
+    let r = streak_build_checked(pts, wds, 0.0)
+    let tris = 0u64
+    if r is .Some(m) {
+        tris = m.tris
+    }
+    assert tris == 2u64
+    let none = Vec.with_capacity<f64>(0u64)
+    let e = streak_build_checked(none.view_of(), none.view_of(), 0.0)
+    let seen = false
+    if e is .Some(m) {
+        seen = true
+    }
+    assert !seen
+}
+
+test "streak ribbon output packs into pack_mesh (8 floats per vertex, None never)" {
+    let pts: [f64; 8] = [0.0, 0.0, 4.0, 1.0, 8.0, -1.0, 12.0, 0.5]
+    let wds: [f64; 4] = [0.6, 0.8, 1.0, 0.4]
+    let m = streak_ribbon(pts, wds, 1.25)
+    let nv = m.positions.len() / 3u64
+    let packed = pack_mesh(m.positions.view_of(), m.normals.view_of(), m.uvs.view_of())
+    let len = 0u64
+    if packed is .Some(v) {
+        len = v.len()
+    }
+    assert len == nv * 8u64
+    assert nv == 8u64
+    assert len == 64u64
+}
